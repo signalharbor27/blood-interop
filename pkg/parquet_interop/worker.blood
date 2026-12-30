@@ -188,6 +188,25 @@ priv fn find_newline(bytes: [u8]) -> Option<u64> {
     .None
 }
 
+/// Pure NDJSON single-line framing decoder for `OracleWorker`.
+/// Rejects trailing bytes after the first newline, invalid UTF-8, or malformed JSON so a
+/// corrupted/duplicate oracle response can never bleed into the next RPC.
+priv fn decode_worker_reply_line(mut buf: std.bytes.Bytes, nl: u64) -> Result<OracleResponse, str> {
+    let line_slice = buf.view_of()[0u64..nl]
+    let line_str = std.text.from_utf8(line_slice.to_vec()) catch {
+        std.Malformed { .. } => return .Err("oracle stdout non-UTF-8 line"),
+    }
+    if nl + 1u64 < buf.len() {
+        return .Err("oracle stdout emitted unexpected trailing bytes after reply")
+    }
+    buf.clear()
+    let decoded = try std.json.decode<OracleResponse>(line_str)
+    match move decoded {
+        .Ok(r) => .Ok(move r),
+        .Err(_) => .Err("oracle stdout malformed JSON"),
+    }
+}
+
 priv fn OracleWorker.call_json(mut w: OracleWorker, req_json: str) -> Result<OracleResponse, str> {
     if w.broken {
         return .Err("oracle worker retired after prior transport/framing failure")
@@ -201,24 +220,11 @@ priv fn OracleWorker.call_json(mut w: OracleWorker, req_json: str) -> Result<Ora
 
     for _ in 0u64..200u64 {
         if find_newline(w.buf.view_of()) is .Some(nl) {
-            let line_slice = w.buf.view_of()[0u64..nl]
-            let line_str = std.text.from_utf8(line_slice.to_vec()) catch {
-                std.Malformed { .. } => {
-                    w.broken = true
-                    return .Err("oracle stdout non-UTF-8 line")
-                }
-            }
-            if nl + 1u64 < w.buf.len() {
-                w.broken = true
-                return .Err("oracle stdout emitted unexpected trailing bytes after reply")
-            }
-            w.buf.clear()
-            let decoded = try std.json.decode<OracleResponse>(line_str)
-            return match move decoded {
+            return match decode_worker_reply_line(mut w.buf, nl) {
                 .Ok(r) => .Ok(move r),
-                .Err(_) => {
+                .Err(e) => {
                     w.broken = true
-                    .Err("oracle stdout malformed JSON")
+                    .Err(e)
                 }
             }
         }

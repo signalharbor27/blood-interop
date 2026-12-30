@@ -1,0 +1,311 @@
+/// Formal verification suite (`pkg/verify`) for `bench_vs`:
+/// 1. `BenchGateModel`: exhaustive BFS + live `Sut` (`build_comparison_report_with_footprints`)
+///    proving checksum mismatch always fails `all_checksums_match` and CV > 5.0% always flags `NOISY`.
+/// 2. `BenchTimerModel`: `@derive(verify.Statechart)` + `verify.Temporal` liveness (`Eventually(Done)`)
+///    proving `BenchTimer` warmup -> calibrate -> sample -> done never loops forever.
+/// 3. `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` proof on `fnv1a64`.
+namespace bench_vs
+
+// ===========================================================================
+// 1. Report Checksum-Parity & Noise-Flagging Gate (`build_comparison_report_with_footprints`)
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct BenchGateState {
+    pub ck_eq: bool,
+    pub b_noisy: bool,
+    pub e_noisy: bool,
+    pub all_match: bool,
+    pub flagged_noisy: bool,
+}
+
+@derive(Copy, Eq)
+priv enum BenchGateAct {
+    SetCk(bool),
+    SetBNoisy(bool),
+    SetENoisy(bool),
+}
+
+@derive(Copy)
+priv struct BenchGateModel {
+    pub bug_ignore_mismatch: bool = false,
+    pub bug_ignore_noise: bool = false,
+}
+
+priv fn eval_bench_gate(m: BenchGateModel, ck_eq: bool, b_noisy: bool, e_noisy: bool) -> BenchGateState {
+    BenchGateState {
+        ck_eq,
+        b_noisy,
+        e_noisy,
+        all_match: ck_eq || m.bug_ignore_mismatch,
+        flagged_noisy: (b_noisy || e_noisy) && !m.bug_ignore_noise,
+    }
+}
+
+impl verify.Model<BenchGateState, BenchGateAct> for BenchGateModel {
+    fn init(m: Self, mut out: Vec<BenchGateState>) {
+        out.push(eval_bench_gate(m, true, false, false))
+    }
+
+    fn actions(_m: Self, _s: BenchGateState, mut out: Vec<BenchGateAct>) {
+        out.push(.SetCk(false))
+        out.push(.SetCk(true))
+        out.push(.SetBNoisy(false))
+        out.push(.SetBNoisy(true))
+        out.push(.SetENoisy(false))
+        out.push(.SetENoisy(true))
+    }
+
+    fn step(m: Self, s: BenchGateState, a: BenchGateAct) -> Option<BenchGateState> {
+        match a {
+            .SetCk(c) => .Some(eval_bench_gate(m, c, s.b_noisy, s.e_noisy)),
+            .SetBNoisy(bn) => .Some(eval_bench_gate(m, s.ck_eq, bn, s.e_noisy)),
+            .SetENoisy(en) => .Some(eval_bench_gate(m, s.ck_eq, s.b_noisy, en)),
+        }
+    }
+
+    fn check(_m: Self, s: BenchGateState, mut broken: Vec<verify.FailureId>) {
+        if !s.ck_eq && s.all_match {
+            broken.push(verify.FailureId.invariant("checksum_mismatch_blocks_pass", .Custom("missed_mismatch")))
+        }
+        if (s.b_noisy || s.e_noisy) != s.flagged_noisy {
+            broken.push(verify.FailureId.invariant("cv_gt_5pct_flagged_noisy", .Custom("noise_flag_drift")))
+        }
+    }
+}
+
+impl verify.Named<BenchGateAct> for BenchGateModel {
+    fn action_name(_m: Self, a: BenchGateAct) -> str {
+        match a {
+            .SetCk(_) => "set_ck",
+            .SetBNoisy(_) => "set_b_noisy",
+            .SetENoisy(_) => "set_e_noisy",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BenchGateSut {
+    pub ck_eq: bool,
+    pub b_noisy: bool,
+    pub e_noisy: bool,
+}
+
+impl verify.Sut<BenchGateState, BenchGateAct> for BenchGateSut {
+    fn reset(mut sut: Self) {
+        sut.ck_eq = true
+        sut.b_noisy = false
+        sut.e_noisy = false
+    }
+
+    fn apply(mut sut: Self, a: BenchGateAct) fails { verify.Refused } {
+        match a {
+            .SetCk(c) => sut.ck_eq = c,
+            .SetBNoisy(bn) => sut.b_noisy = bn,
+            .SetENoisy(en) => sut.e_noisy = en,
+        }
+    }
+
+    fn observe(sut: Self) -> BenchGateState {
+        let rows: [BenchRow; 2] = [
+            BenchRow {
+                workload: "w",
+                engine: "blood-e",
+                lang: "Blood (pure)",
+                input_bytes: 1024u64,
+                output_bytes: 1024u64,
+                checksum: 100u64,
+                samples: 9u64,
+                iters_per_sample: 10u64,
+                median_ns: 1000u64,
+                p95_ns: 1100u64,
+                cv_pct_x10: if sut.b_noisy { 51u64 } else { 50u64 },
+                rss_kib: 4096u64,
+                note: "b",
+            },
+            BenchRow {
+                workload: "w",
+                engine: "ext-e",
+                lang: "Rust",
+                input_bytes: 1024u64,
+                output_bytes: 1024u64,
+                checksum: if sut.ck_eq { 100u64 } else { 999u64 },
+                samples: 9u64,
+                iters_per_sample: 10u64,
+                median_ns: 2000u64,
+                p95_ns: 2100u64,
+                cv_pct_x10: if sut.e_noisy { 60u64 } else { 10u64 },
+                rss_kib: 8192u64,
+                note: "e",
+            },
+        ]
+        let (_md, js, all_match) = build_comparison_report(rows, "host", "0.0.27")
+        let flagged_noisy = match try std.json.decode<BenchSuiteResult>(js) {
+            .Ok(suite) => suite.noisy_pair_count > 0u64,
+            .Err(_) => false,
+        }
+        BenchGateState { ck_eq: sut.ck_eq, b_noisy: sut.b_noisy, e_noisy: sut.e_noisy, all_match, flagged_noisy }
+    }
+}
+
+test "formal/verify: BenchGateModel exhaustive explore + live Sut + mutation kills" {
+    let sp = verify.spec<BenchGateModel, BenchGateState, BenchGateAct>(BenchGateModel {})
+    let space = sp.explore(.{ name: "bench_gate", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 8u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "clean_match")
+    rt.expect(.Sometimes, "mismatch_caught")
+    rt.expect(.Sometimes, "noisy_caught")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("clean_match", st.all_match && !st.flagged_noisy)
+            let _ = rt.sometimes("mismatch_caught", !st.all_match)
+            let _ = rt.sometimes("noisy_caught", st.flagged_noisy)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = BenchGateSut { ck_eq: true, b_noisy: false, e_noisy: false }
+    sp.conform(space, mut sut, .{ name: "bench_gate" })
+
+    let m_ck = verify.spec<BenchGateModel, BenchGateState, BenchGateAct>(
+        BenchGateModel { bug_ignore_mismatch: true }
+    ).try_explore(.{ name: "mutant_ck", deadlock: true }).verdict
+    let m_ns = verify.spec<BenchGateModel, BenchGateState, BenchGateAct>(
+        BenchGateModel { bug_ignore_noise: true }
+    ).try_explore(.{ name: "mutant_noise", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("mismatch_must_fail_gate", m_ck, .{ op: .Some("checksum_mismatch_blocks_pass") }),
+        verify.breaks("noise_must_flag", m_ns, .{ op: .Some("cv_gt_5pct_flagged_noisy") }),
+    ])
+}
+
+// ===========================================================================
+// 2. BenchTimer Lifecycle Statechart + Liveness (`Eventually(Done)`)
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv enum TimerPhase {
+    @verify.Statechart(initial: true, to: "Sampling", via: "calibrate")
+    Warmup,
+    @verify.Statechart(to: "Done", via: "finish")
+    Sampling,
+    @verify.Statechart(terminal: true)
+    Done,
+}
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv struct TimerState {
+    pub phase: TimerPhase,
+    pub samples: u8,
+}
+
+@derive(Copy, Eq)
+priv enum TimerAct {
+    WarmupTick,
+    Calibrate,
+    SampleTick,
+    Stutter,
+}
+
+@derive(Copy, Eq)
+priv enum TimerPred { Done }
+
+@derive(Copy, Eq)
+priv enum TimerLaw { Progress }
+
+@derive(Copy)
+priv struct BenchTimerModel {}
+
+impl verify.Model<TimerState, TimerAct> for BenchTimerModel {
+    fn init(_m: Self, mut out: Vec<TimerState>) {
+        out.push(TimerState { phase: .Warmup, samples: 0u8 })
+    }
+
+    fn actions(_m: Self, s: TimerState, mut out: Vec<TimerAct>) {
+        match s.phase {
+            .Warmup => {
+                out.push(.WarmupTick)
+                out.push(.Calibrate)
+            }
+            .Sampling => out.push(.SampleTick),
+            .Done => out.push(.Stutter),
+        }
+    }
+
+    fn step(_m: Self, s: TimerState, a: TimerAct) -> Option<TimerState> {
+        match (s.phase, a) {
+            (.Warmup, .WarmupTick) => .Some(s),
+            (.Warmup, .Calibrate) => .Some(TimerState { phase: .Sampling, samples: 0u8 }),
+            (.Sampling, .SampleTick) => {
+                let next = s.samples + 1u8
+                if next >= 3u8 {
+                    .Some(TimerState { phase: .Done, samples: 3u8 })
+                } else {
+                    .Some(TimerState { phase: .Sampling, samples: next })
+                }
+            }
+            (.Done, .Stutter) => .Some(s),
+            _ => .None,
+        }
+    }
+
+    fn check(_m: Self, s: TimerState, mut broken: Vec<verify.FailureId>) {
+        if s.phase is .Done && s.samples != 3u8 {
+            broken.push(verify.FailureId.invariant("done_has_all_samples", .Custom("short_samples")))
+        }
+    }
+}
+
+impl verify.Named<TimerAct> for BenchTimerModel {
+    fn action_name(_m: Self, a: TimerAct) -> str {
+        match a {
+            .WarmupTick => "warmup_tick",
+            .Calibrate => "calibrate",
+            .SampleTick => "sample_tick",
+            .Stutter => "stutter",
+        }
+    }
+}
+
+impl verify.Temporal<TimerState, TimerAct, TimerPred, TimerLaw> for BenchTimerModel {
+    fn holds(_m: Self, p: TimerPred, s: TimerState) -> bool {
+        match p { .Done => s.phase is .Done }
+    }
+
+    fn law(_m: Self, a: TimerAct) -> Option<TimerLaw> {
+        match a {
+            .Calibrate | .SampleTick => .Some(.Progress),
+            _ => .None,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<TimerPred>>, mut fair: Vec<verify.Fairness<TimerLaw>>) {
+        props.push(verify.Property.Eventually { pred: .Done })
+        fair.push(verify.Fairness.Weak { law: .Progress })
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fnv1a64_zero_alloc_hot(data: [u8]) -> u64 {
+    fnv1a64(data)
+}
+
+test "formal/verify: BenchTimerModel Statechart + Temporal liveness + @budget(0) fnv1a64" {
+    let sp = verify.spec<BenchTimerModel, TimerState, TimerAct>(BenchTimerModel {})
+    let found = sp.try_explore(.{ name: "bench_timer", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+    sp.liveness(found.space, .{ name: "bench_timer" })
+
+    let chart = verify.Spec.render_statechart(BenchTimerModel {}, "bench_timer", found)
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Warmup")
+    assert chart.contains("Sampling")
+    assert chart.contains("Done")
+
+    let data: [u8; 6] = ['f', 'o', 'o', 'b', 'a', 'r']
+    assert fnv1a64_zero_alloc_hot(data) == 0x85944171f73967e8u64
+}

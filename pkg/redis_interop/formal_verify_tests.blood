@@ -1,0 +1,262 @@
+/// Formal verification suite (`pkg/verify`) for Blood's `pkg/redis` incremental RESP3 `Decoder`.
+///
+/// Proves via exhaustive BFS (`explore`), `@derive(verify.Statechart)`, live production
+/// `verify.Sut` + `Snapshot` + `Spec.refine_out`, `ReachTracker`, and `verify.breaks` that:
+/// 1. Feeding arbitrary chunk splits (1-byte, 3-byte, full) across consecutive RESP3 frames
+///    always yields the exact expected `Value` count and stays `Synced`.
+/// 2. Protocol violations (bare LF, bulk length > `max_bulk_len`) always fail closed (`Faulted`).
+namespace redis_interop
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv enum DecoderPhase {
+    @verify.Statechart(initial: true, to: "Synced, Faulted", via: "feed")
+    Synced,
+    @verify.Statechart(terminal: true)
+    Faulted,
+}
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv struct RedisDecState {
+    pub phase: DecoderPhase,
+    pub frames_ok: u8,
+}
+
+@derive(Copy, Eq)
+priv enum RedisDecAct {
+    FeedValidOneByte,
+    FeedValidChunk3,
+    FeedBareLf,
+    FeedOversizeBulk,
+    Done,
+}
+
+@derive(Copy)
+priv struct RedisDecModel {
+    pub bug_accept_bare_lf: bool = false,
+}
+
+impl verify.Model<RedisDecState, RedisDecAct> for RedisDecModel {
+    fn init(_m: Self, mut out: Vec<RedisDecState>) {
+        out.push(RedisDecState { phase: .Synced, frames_ok: 0u8 })
+    }
+
+    fn actions(_m: Self, s: RedisDecState, mut out: Vec<RedisDecAct>) {
+        if s.phase is .Faulted || s.frames_ok >= 3u8 {
+            out.push(.Done)
+            return
+        }
+        out.push(.FeedValidOneByte)
+        out.push(.FeedValidChunk3)
+        out.push(.FeedBareLf)
+        out.push(.FeedOversizeBulk)
+    }
+
+    fn step(m: Self, s: RedisDecState, a: RedisDecAct) -> Option<RedisDecState> {
+        if s.phase is .Faulted || s.frames_ok >= 3u8 {
+            return match a { .Done => .Some(s), _ => .None }
+        }
+        match a {
+            .Done => .None,
+            .FeedValidOneByte | .FeedValidChunk3 => .Some(RedisDecState { phase: .Synced, frames_ok: s.frames_ok + 1u8 }),
+            .FeedBareLf => if m.bug_accept_bare_lf {
+                .Some(RedisDecState { phase: .Synced, frames_ok: s.frames_ok + 1u8 })
+            } else {
+                .Some(RedisDecState { phase: .Faulted, frames_ok: s.frames_ok })
+            },
+            .FeedOversizeBulk => .Some(RedisDecState { phase: .Faulted, frames_ok: s.frames_ok }),
+        }
+    }
+
+    fn check(_m: Self, s: RedisDecState, mut broken: Vec<verify.FailureId>) {
+        if s.frames_ok > 3u8 {
+            broken.push(verify.FailureId.invariant("frame_bound", .Custom("exceeded")))
+        }
+    }
+}
+
+impl verify.Named<RedisDecAct> for RedisDecModel {
+    fn action_name(_m: Self, a: RedisDecAct) -> str {
+        match a {
+            .FeedValidOneByte => "feed_valid_1b",
+            .FeedValidChunk3 => "feed_valid_3b",
+            .FeedBareLf => "feed_bare_lf",
+            .FeedOversizeBulk => "feed_oversize_bulk",
+            .Done => "done",
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RedisDecSnap {
+    pub faulted: bool,
+    pub frames_ok: u8,
+}
+
+priv struct RedisDecSut {
+    pub dec: redis.Decoder,
+    pub faulted: bool,
+    pub frames_ok: u8,
+    pub last_matched: bool,
+}
+
+priv fn make_bounded_dec() -> redis.Decoder {
+    redis.Decoder.with_limits(redis.Limits { max_depth: 8u64, max_bulk_len: 16u64, max_line_len: 64u64 })
+}
+
+impl verify.Snapshot<RedisDecSnap> for RedisDecSut {
+    fn save(sut: Self) -> RedisDecSnap {
+        RedisDecSnap { faulted: sut.faulted, frames_ok: sut.frames_ok }
+    }
+    fn restore(mut sut: Self, move snap: RedisDecSnap) {
+        sut.dec = make_bounded_dec()
+        sut.faulted = snap.faulted
+        sut.frames_ok = snap.frames_ok
+        sut.last_matched = false
+    }
+}
+
+priv fn feed_in_chunks(mut dec: redis.Decoder, raw: [u8], step: u64) -> Result<Option<redis.Value>, redis.Error> {
+    let at: u64 = 0u64
+    let out: Option<redis.Value> = .None
+    while at < raw.len() {
+        let end = if at + step > raw.len() { raw.len() } else { at + step }
+        let pos: u64 = 0u64
+        let chunk = raw[at..end]
+        let r: Result<Option<redis.Value>, redis.Error> = try {
+            .Ok(dec.decode_value(chunk, mut pos)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move r {
+            .Ok(.Some(v)) => {
+                out = .Some(move v)
+                break
+            }
+            .Ok(.None) => (),
+            .Err(e) => return .Err(e),
+        }
+        at = end
+    }
+    .Ok(move out)
+}
+
+impl verify.Sut<RedisDecState, RedisDecAct> for RedisDecSut {
+    fn reset(mut sut: Self) {
+        sut.dec = make_bounded_dec()
+        sut.faulted = false
+        sut.frames_ok = 0u8
+        sut.last_matched = false
+    }
+
+    fn apply(mut sut: Self, a: RedisDecAct) fails { verify.Refused } {
+        if sut.faulted || sut.frames_ok >= 3u8 {
+            match a { .Done => return, _ => fail verify.Refused {} }
+        }
+        match a {
+            .Done => fail verify.Refused {},
+            .FeedValidOneByte => {
+                let raw = std.bytes.of_str("*2\r\n$3\r\nfoo\r\n:42\r\n")
+                match feed_in_chunks(mut sut.dec, raw.view_of(), 1u64) {
+                    .Ok(.Some(v)) => {
+                        sut.frames_ok += 1u8
+                        sut.last_matched = v == redis.Value.Array([redis.Value.Bulk(std.bytes.of_str("foo")), redis.Value.Int(42i64)])
+                    }
+                    _ => {
+                        sut.faulted = true
+                        sut.last_matched = false
+                    }
+                }
+            }
+            .FeedValidChunk3 => {
+                let raw = std.bytes.of_str("%1\r\n+k\r\n#t\r\n")
+                match feed_in_chunks(mut sut.dec, raw.view_of(), 3u64) {
+                    .Ok(.Some(v)) => {
+                        sut.frames_ok += 1u8
+                        sut.last_matched = v == redis.Value.Map([redis.MapEntry { key: redis.Value.SimpleString("k"), value: redis.Value.Bool(true) }])
+                    }
+                    _ => {
+                        sut.faulted = true
+                        sut.last_matched = false
+                    }
+                }
+            }
+            .FeedBareLf => {
+                let raw = std.bytes.of_str("+OK\n")
+                match feed_in_chunks(mut sut.dec, raw.view_of(), 2u64) {
+                    .Err(.Protocol(.InvalidLineEnding)) => {
+                        sut.faulted = true
+                        sut.last_matched = true
+                    }
+                    _ => {
+                        sut.last_matched = false
+                    }
+                }
+            }
+            .FeedOversizeBulk => {
+                let raw = std.bytes.of_str("$64\r\nabc")
+                match feed_in_chunks(mut sut.dec, raw.view_of(), 4u64) {
+                    .Err(.Protocol(.MaxBulkLenExceeded)) => {
+                        sut.faulted = true
+                        sut.last_matched = true
+                    }
+                    _ => {
+                        sut.last_matched = false
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> RedisDecState {
+        RedisDecState {
+            phase: if sut.faulted { .Faulted } else { .Synced },
+            frames_ok: sut.frames_ok,
+        }
+    }
+}
+
+test "formal/verify: redis.Decoder Statechart + refine_out + ReachTracker + bare-LF kill" {
+    let sp = verify.spec<RedisDecModel, RedisDecState, RedisDecAct>(RedisDecModel {})
+    let found = sp.try_explore(.{ name: "redis_decoder", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+
+    let chart = verify.Spec.render_statechart(RedisDecModel {}, "redis_decoder", found)
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Synced")
+    assert chart.contains("Faulted")
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "three_frames_synced")
+    rt.expect(.Sometimes, "faulted_reached")
+    for idx in 0u64..found.space.states_len() {
+        if found.space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("three_frames_synced", st.phase is .Synced && st.frames_ok == 3u8)
+            let _ = rt.sometimes("faulted_reached", st.phase is .Faulted)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = RedisDecSut { dec: make_bounded_dec(), faulted: false, frames_ok: 0u8, last_matched: false }
+    sp.refine_out(
+        found.space,
+        mut sut,
+        .{ name: "redis_decoder_refine" },
+        { st: RedisDecState => st },
+        { _prev: RedisDecState, act: RedisDecAct, code: RedisDecSut =>
+            match act {
+                .Done => true,
+                _ => code.last_matched,
+            }
+        },
+    )
+
+    // Mutant model expecting bare LF to stay Synced must fail real redis.Decoder conformance!
+    let mut_sp = verify.spec<RedisDecModel, RedisDecState, RedisDecAct>(RedisDecModel { bug_accept_bare_lf: true })
+    let mut_space = mut_sp.explore(.{ name: "redis_dec_mutant", deadlock: true })
+    let mut_sut = RedisDecSut { dec: make_bounded_dec(), faulted: false, frames_ok: 0u8, last_matched: false }
+    let mut_v = mut_sp.try_conform(mut_space, mut mut_sut, .{ name: "redis_dec_mutant" })
+    verify.assert_all_break([
+        verify.breaks("redis_decoder_rejects_bare_lf", mut_v, .{ op: .Some("feed_bare_lf") }),
+    ])
+}

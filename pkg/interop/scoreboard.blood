@@ -46,7 +46,9 @@ priv fn scoped_cleared_ids(suite: str, oracle_name: str, cleared_ids: [str]) -> 
     out
 }
 
-pub fn MultiSuiteScoreboard.redact_for_public(board: MultiSuiteScoreboard, cleared_ids: [str]) -> MultiSuiteScoreboard {
+pub fn MultiSuiteScoreboard.redact_for_public(board: MultiSuiteScoreboard, cleared_ids: [str]) -> MultiSuiteScoreboard
+    ensures { r => r.redacted && r.suites.len() == board.suites.len() }
+{
     let cleaned: Vec<SuiteReport> = Vec.with_capacity(board.suites.len())
     for s in board.suites {
         let scoped = scoped_cleared_ids(s.suite, s.oracle_name, cleared_ids)
@@ -63,7 +65,9 @@ pub fn MultiSuiteScoreboard.redact_for_public(board: MultiSuiteScoreboard, clear
 
 /// Overall exit code across all suites: `2` if empty or any suite hit an oracle error,
 /// `1` if any suite had a divergence or withheld defect, `0` otherwise.
-pub fn MultiSuiteScoreboard.exit_code(board: MultiSuiteScoreboard) -> u8 {
+pub fn MultiSuiteScoreboard.exit_code(board: MultiSuiteScoreboard) -> u8
+    ensures { r => r <= 2u8 }
+{
     if board.suites.len() == 0u64 {
         return 2u8
     }

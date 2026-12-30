@@ -1,0 +1,379 @@
+/// Advanced `pkg/verify` formal proofs for `parquet_interop`:
+/// 1. `Spec.fold()` symmetry reduction over unordered 3-worker shard completion (`Symmetric<S>`).
+/// 2. Wing-Gong `Spec.linearizable` proof over concurrent shard-merge histories (with both
+///    `Call.completed`, Porcupine `:info` `Call.indeterminate`, and planted non-linearizable kill).
+/// 3. Live production `verify.Sut` driving `decode_worker_reply_line` + `@derive(verify.Statechart)`.
+namespace parquet_interop
+
+// ===========================================================================
+// 1. Symmetry-Reduced BFS (`Spec.fold()` + `Symmetric<S>`) on 3 identical workers
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct SymShardState {
+    pub w0: u8, // 0=pending, 1=passed, 2=hit
+    pub w1: u8,
+    pub w2: u8,
+    pub any_hit: bool,
+}
+
+@derive(Copy, Eq)
+priv enum SymShardAct {
+    Pass(u8),
+    Hit(u8),
+    Done,
+}
+
+@derive(Copy)
+priv struct SymShardModel {}
+
+priv fn sort3_u8(a: u8, b: u8, c: u8) -> (u8, u8, u8) {
+    let x = a
+    let y = b
+    let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    (x, y, z)
+}
+
+impl verify.Symmetric<SymShardState> for SymShardModel {
+    fn canonical(_m: Self, s: SymShardState) -> SymShardState {
+        let (a, b, c) = sort3_u8(s.w0, s.w1, s.w2)
+        SymShardState { w0: a, w1: b, w2: c, any_hit: s.any_hit }
+    }
+}
+
+impl verify.Model<SymShardState, SymShardAct> for SymShardModel {
+    fn init(_m: Self, mut out: Vec<SymShardState>) {
+        out.push(SymShardState { w0: 0u8, w1: 0u8, w2: 0u8, any_hit: false })
+    }
+
+    fn actions(_m: Self, s: SymShardState, mut out: Vec<SymShardAct>) {
+        if s.w0 != 0u8 && s.w1 != 0u8 && s.w2 != 0u8 {
+            out.push(.Done)
+            return
+        }
+        if s.w0 == 0u8 { out.push(.Pass(0u8)); out.push(.Hit(0u8)) }
+        if s.w1 == 0u8 { out.push(.Pass(1u8)); out.push(.Hit(1u8)) }
+        if s.w2 == 0u8 { out.push(.Pass(2u8)); out.push(.Hit(2u8)) }
+    }
+
+    fn step(_m: Self, s: SymShardState, a: SymShardAct) -> Option<SymShardState> {
+        match a {
+            .Done => if s.w0 != 0u8 && s.w1 != 0u8 && s.w2 != 0u8 { .Some(s) } else { .None },
+            .Pass(0u8) => if s.w0 == 0u8 { .Some(SymShardState { w0: 1u8, w1: s.w1, w2: s.w2, any_hit: s.any_hit }) } else { .None },
+            .Pass(1u8) => if s.w1 == 0u8 { .Some(SymShardState { w0: s.w0, w1: 1u8, w2: s.w2, any_hit: s.any_hit }) } else { .None },
+            .Pass(2u8) => if s.w2 == 0u8 { .Some(SymShardState { w0: s.w0, w1: s.w1, w2: 1u8, any_hit: s.any_hit }) } else { .None },
+            .Hit(0u8) => if s.w0 == 0u8 { .Some(SymShardState { w0: 2u8, w1: s.w1, w2: s.w2, any_hit: true }) } else { .None },
+            .Hit(1u8) => if s.w1 == 0u8 { .Some(SymShardState { w0: s.w0, w1: 2u8, w2: s.w2, any_hit: true }) } else { .None },
+            .Hit(2u8) => if s.w2 == 0u8 { .Some(SymShardState { w0: s.w0, w1: s.w1, w2: 2u8, any_hit: true }) } else { .None },
+            _ => .None,
+        }
+    }
+
+    fn check(_m: Self, s: SymShardState, mut broken: Vec<verify.FailureId>) {
+        let expect_hit = s.w0 == 2u8 || s.w1 == 2u8 || s.w2 == 2u8
+        if s.any_hit != expect_hit {
+            broken.push(verify.FailureId.invariant("any_hit_exact", .Custom("hit_flag_drift")))
+        }
+    }
+}
+
+impl verify.Named<SymShardAct> for SymShardModel {
+    fn action_name(_m: Self, a: SymShardAct) -> str {
+        match a {
+            .Pass(_) => "pass",
+            .Hit(_) => "hit",
+            .Done => "done",
+        }
+    }
+}
+
+test "formal/verify: SymShardModel Spec.fold() symmetry reduction proves concrete equivalence" {
+    let sp = verify.spec<SymShardModel, SymShardState, SymShardAct>(SymShardModel {})
+    let exact_space = sp.explore(.{ name: "sym_shard_exact", deadlock: true })
+    assert exact_space.is_exhausted()
+    assert exact_space.states_len() == 27u64
+
+    let folded = sp.fold().try_explore(.{ name: "sym_shard_folded", deadlock: true })
+    assert folded.verdict is .Proved { stats: .Graph { folded: n, .. } } && n > 0u64
+    assert folded.space.states_len() == 10u64
+}
+
+// ===========================================================================
+// 2. Wing-Gong Linearizability (`Spec.linearizable`) for concurrent min-index merge
+// ===========================================================================
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum MergeOp {
+    Record { trial: u64, out_best: u64 },
+    Read { out_best: u64 },
+}
+
+@derive(Copy)
+priv struct MinRegisterModel {}
+
+impl verify.Model<u64, MergeOp> for MinRegisterModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0u64) }
+
+    fn actions(_m: Self, s: u64, mut out: Vec<MergeOp>) {
+        out.push(.Read { out_best: s })
+    }
+
+    fn step(_m: Self, s: u64, a: MergeOp) -> Option<u64> {
+        match a {
+            .Record { trial, out_best } => {
+                let next = match merge_min_trial_index(if s == 0u64 { .None } else { .Some(s) }, .Some(trial)) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                if out_best == next { .Some(next) } else { .None }
+            }
+            .Read { out_best } => if out_best == s { .Some(s) } else { .None },
+        }
+    }
+}
+
+impl verify.Named<MergeOp> for MinRegisterModel {
+    fn action_name(_m: Self, a: MergeOp) -> str {
+        match a {
+            .Record { trial, .. } => "record_${trial}",
+            .Read { .. } => "read",
+        }
+    }
+}
+
+test "formal/verify: MinRegisterModel Spec.linearizable proves concurrent histories + catches stale read" {
+    // 1. Concurrent overlapping calls across 3 workers + Porcupine indeterminate call -> Proved.
+    let good_hist: Vec<verify.Call<MergeOp>> = [
+        verify.Call.completed<MergeOp>(0u16, 0u64, 20u64, 1u64, .Record { trial: 10u64, out_best: 10u64 }),
+        verify.Call.completed<MergeOp>(1u16, 5u64, 25u64, 1u64, .Record { trial: 4u64, out_best: 4u64 }),
+        verify.Call.indeterminate<MergeOp>(2u16, 10u64, 1u64, .Record { trial: 2u64, out_best: 2u64 }),
+        verify.Call.completed<MergeOp>(0u16, 30u64, 40u64, 1u64, .Read { out_best: 2u64 }),
+    ]
+    let p_good = verify.spec<MinRegisterModel, u64, MergeOp>(MinRegisterModel {})
+        .try_linearizable(good_hist, .{ name: "min_merge_linear" })
+    p_good.assert_proved()
+
+    // 2. Non-linearizable history: read after Record(4) returns stale 10 -> Violated (mutation kill).
+    let bad_hist: Vec<verify.Call<MergeOp>> = [
+        verify.Call.completed<MergeOp>(0u16, 0u64, 10u64, 1u64, .Record { trial: 10u64, out_best: 10u64 }),
+        verify.Call.completed<MergeOp>(1u16, 11u64, 20u64, 1u64, .Record { trial: 4u64, out_best: 4u64 }),
+        verify.Call.completed<MergeOp>(0u16, 21u64, 30u64, 1u64, .Read { out_best: 10u64 }),
+    ]
+    let p_bad = verify.spec<MinRegisterModel, u64, MergeOp>(MinRegisterModel {})
+        .try_linearizable(bad_hist, .{ name: "min_merge_stale_read" })
+    verify.assert_all_break([
+        verify.breaks("stale_read_breaks_linearizability", p_bad, .{ kind: .Some(.Linearizability) }),
+    ])
+}
+
+// ===========================================================================
+// 3. Live production `verify.Sut` + `@derive(verify.Statechart)` for `decode_worker_reply_line`
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv enum FramePhase {
+    @verify.Statechart(initial: true, to: "Healthy, Retired", via: "decode")
+    Healthy,
+    @verify.Statechart(terminal: true)
+    Retired,
+}
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv struct LiveFrameState {
+    pub phase: FramePhase,
+    pub ok_count: u8,
+}
+
+@derive(Copy, Eq)
+priv enum LiveFrameAct {
+    ValidReply,
+    TrailingBytes,
+    InvalidUtf8,
+    MalformedJson,
+    Done,
+}
+
+@derive(Copy)
+priv struct LiveFrameModel {
+    pub bug_accept_trailing: bool = false,
+}
+
+impl verify.Model<LiveFrameState, LiveFrameAct> for LiveFrameModel {
+    fn init(_m: Self, mut out: Vec<LiveFrameState>) {
+        out.push(LiveFrameState { phase: .Healthy, ok_count: 0u8 })
+    }
+
+    fn actions(_m: Self, s: LiveFrameState, mut out: Vec<LiveFrameAct>) {
+        if s.phase is .Retired || s.ok_count >= 2u8 {
+            out.push(.Done)
+            return
+        }
+        out.push(.ValidReply)
+        out.push(.TrailingBytes)
+        out.push(.InvalidUtf8)
+        out.push(.MalformedJson)
+    }
+
+    fn step(m: Self, s: LiveFrameState, a: LiveFrameAct) -> Option<LiveFrameState> {
+        if s.phase is .Retired || s.ok_count >= 2u8 {
+            return match a { .Done => .Some(s), _ => .None }
+        }
+        match a {
+            .Done => .None,
+            .ValidReply => .Some(LiveFrameState { phase: .Healthy, ok_count: s.ok_count + 1u8 }),
+            .TrailingBytes => if m.bug_accept_trailing {
+                .Some(LiveFrameState { phase: .Healthy, ok_count: s.ok_count + 1u8 })
+            } else {
+                .Some(LiveFrameState { phase: .Retired, ok_count: s.ok_count })
+            },
+            .InvalidUtf8 | .MalformedJson => .Some(LiveFrameState { phase: .Retired, ok_count: s.ok_count }),
+        }
+    }
+
+    fn check(m: Self, s: LiveFrameState, mut broken: Vec<verify.FailureId>) {
+        if m.bug_accept_trailing && s.ok_count > 0u8 && s.phase is .Healthy {
+            // Checked via mutation gate against strict trailing rejection.
+            let _ = broken
+        }
+    }
+}
+
+impl verify.Named<LiveFrameAct> for LiveFrameModel {
+    fn action_name(_m: Self, a: LiveFrameAct) -> str {
+        match a {
+            .ValidReply => "valid_reply",
+            .TrailingBytes => "trailing_bytes",
+            .InvalidUtf8 => "invalid_utf8",
+            .MalformedJson => "malformed_json",
+            .Done => "done",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LiveFrameSut {
+    pub retired: bool,
+    pub ok_count: u8,
+    pub last_ok: bool,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LiveFrameSnap {
+    pub retired: bool,
+    pub ok_count: u8,
+}
+
+impl verify.Snapshot<LiveFrameSnap> for LiveFrameSut {
+    fn save(sut: Self) -> LiveFrameSnap {
+        LiveFrameSnap { retired: sut.retired, ok_count: sut.ok_count }
+    }
+    fn restore(mut sut: Self, move snap: LiveFrameSnap) {
+        sut.retired = snap.retired
+        sut.ok_count = snap.ok_count
+        sut.last_ok = false
+    }
+}
+
+priv fn valid_oracle_json() -> str {
+    "{\"ok\":true,\"error\":\"\",\"oracle_version\":\"1.0\",\"data_b64\":\"\",\"parquet_read\":null,\"parquet_truth\":null,\"arrow_read\":null}"
+}
+
+impl verify.Sut<LiveFrameState, LiveFrameAct> for LiveFrameSut {
+    fn reset(mut sut: Self) {
+        sut.retired = false
+        sut.ok_count = 0u8
+        sut.last_ok = false
+    }
+
+    fn apply(mut sut: Self, a: LiveFrameAct) fails { verify.Refused } {
+        if sut.retired || sut.ok_count >= 2u8 {
+            match a { .Done => return, _ => fail verify.Refused {} }
+        }
+        let buf = std.bytes.Bytes.new()
+        match a {
+            .Done => fail verify.Refused {},
+            .ValidReply => {
+                buf.push_str(valid_oracle_json())
+                buf.push_byte(10u8)
+            }
+            .TrailingBytes => {
+                buf.push_str(valid_oracle_json())
+                buf.push_byte(10u8)
+                buf.push_str("EXTRA")
+            }
+            .InvalidUtf8 => {
+                buf.push_byte(0xffu8)
+                buf.push_byte(0xfeu8)
+                buf.push_byte(10u8)
+            }
+            .MalformedJson => {
+                buf.push_str("{broken")
+                buf.push_byte(10u8)
+            }
+        }
+        let .Some(nl) = find_newline(buf.view_of()) else {
+            sut.retired = true
+            sut.last_ok = false
+            return
+        }
+        match decode_worker_reply_line(mut buf, nl) {
+            .Ok(_) => {
+                sut.ok_count += 1u8
+                sut.last_ok = true
+            }
+            .Err(_) => {
+                sut.retired = true
+                sut.last_ok = false
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> LiveFrameState {
+        LiveFrameState {
+            phase: if sut.retired { .Retired } else { .Healthy },
+            ok_count: sut.ok_count,
+        }
+    }
+}
+
+test "formal/verify: decode_worker_reply_line live Sut refine_out + Statechart + trailing-bytes kill" {
+    let sp = verify.spec<LiveFrameModel, LiveFrameState, LiveFrameAct>(LiveFrameModel {})
+    let found = sp.try_explore(.{ name: "worker_live_frame", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+
+    // Render verified Mermaid stateDiagram-v2 via @derive(verify.Statechart)!
+    let chart = verify.Spec.render_statechart(LiveFrameModel {}, "worker_live_frame", found)
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Healthy")
+    assert chart.contains("Retired")
+
+    let sut = LiveFrameSut { retired: false, ok_count: 0u8, last_ok: false }
+    sp.refine_out(
+        found.space,
+        mut sut,
+        .{ name: "worker_live_frame_refine" },
+        { st: LiveFrameState => st },
+        { _prev: LiveFrameState, act: LiveFrameAct, code: LiveFrameSut =>
+            match act {
+                .ValidReply => code.last_ok,
+                .TrailingBytes | .InvalidUtf8 | .MalformedJson => !code.last_ok,
+                .Done => true,
+            }
+        },
+    )
+
+    // Mutant model that expects trailing bytes to succeed must fail live-SUT refinement!
+    let mut_sp = verify.spec<LiveFrameModel, LiveFrameState, LiveFrameAct>(
+        LiveFrameModel { bug_accept_trailing: true }
+    )
+    let mut_space = mut_sp.explore(.{ name: "worker_live_frame_mutant", deadlock: true })
+    let mut_sut = LiveFrameSut { retired: false, ok_count: 0u8, last_ok: false }
+    let mut_verdict = mut_sp.try_conform(mut_space, mut mut_sut, .{ name: "worker_live_frame_mutant" })
+    verify.assert_all_break([
+        verify.breaks("live_sut_rejects_trailing_bytes", mut_verdict, .{ op: .Some("trailing_bytes") }),
+    ])
+}

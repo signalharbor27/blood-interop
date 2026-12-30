@@ -21,6 +21,7 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 | `oracles/*-rs/` | 3 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.88+ |
 | `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (`ONLY=`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
 | `docs/ADDING_A_TARGET.md` | Plug-in guide for adding a conformance suite or head-to-head benchmark | docs |
+| `.agents/skills/verify-blood-interop/` | Synced project-local Blood formal verification skill (14/14 packages) | skill |
 
 ## Invariants
 

@@ -157,7 +157,9 @@ priv fn is_cleared(id: str, cleared_ids: [str]) -> bool {
 /// `Outcome.DocumentedNonGoal` remain visible, while any `Divergence`, `SpecAmbiguous`,
 /// `OracleBug`, or `Withheld` entry not explicitly listed in `cleared_ids` (and all `Withheld`
 /// entries unconditionally) is redacted with its id, detail, and oracle ref stripped.
-pub fn SuiteReport.redact_for_public(report: SuiteReport, cleared_ids: [str]) -> SuiteReport {
+pub fn SuiteReport.redact_for_public(report: SuiteReport, cleared_ids: [str]) -> SuiteReport
+    ensures { r => r.redacted && r.counts.total == report.cases.len() && r.cases.len() == report.cases.len() }
+{
     let cleaned: Vec<CaseResult> = Vec.with_capacity(report.cases.len())
     let passed: u64 = 0u64
     let diverged: u64 = 0u64
@@ -222,7 +224,9 @@ pub fn SuiteReport.redact_for_public(report: SuiteReport, cleared_ids: [str]) ->
 
 /// Standard CLI exit code: `0` when all cases pass (or are documented non-goals/spec-ambiguous),
 /// `1` when any divergence or withheld defect was observed, `2` on empty suite or oracle failure.
-pub fn SuiteReport.exit_code(report: SuiteReport) -> u8 {
+pub fn SuiteReport.exit_code(report: SuiteReport) -> u8
+    ensures { r => r <= 2u8 }
+{
     if report.counts.total == 0 || report.counts.oracle_bugs > 0 {
         return 2
     }

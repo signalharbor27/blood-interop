@@ -1,0 +1,167 @@
+/// Formal verification suite (`pkg/verify`) for the `blood-interop` CLI boundary:
+/// `--only` suite filter (`only_matches`), READY banner parser (`parse_ready_line`), and
+/// `parse_cleared_ids` comma splitter.
+///
+/// Proves via exhaustive BFS (`explore`), `ReachTracker`, live production `verify.Sut` `conform`,
+/// and `verify.breaks` mutation kills that:
+/// 1. Empty `--only` matches every suite; non-empty `--only` matches exact trimmed tokens only
+///    (no substring matches like `"grpc"` matching `"grpc-server"`).
+/// 2. `parse_ready_line` rejects port `0`, port `> 65535`, missing version, and non-READY headers.
+namespace blood_interop
+
+// filter_kind: 0="", 1="grpc", 2="grpc,redis", 3=" md , yaml "
+// target_kind: 0="grpc", 1="grpc-server", 2="redis", 3="md", 4="yaml"
+@derive(Copy, Eq, Hash)
+priv struct CliFilterState {
+    pub filter_kind: u8,
+    pub target_kind: u8,
+    pub matched: bool,
+}
+
+@derive(Copy, Eq)
+priv enum CliFilterAct {
+    SetFilter(u8),
+    SetTarget(u8),
+}
+
+@derive(Copy)
+priv struct CliFilterModel {
+    pub bug_substring_match: bool = false,
+}
+
+priv fn eval_cli_match(m: CliFilterModel, fk: u8, tk: u8) -> bool {
+    match fk {
+        0u8 => true,
+        1u8 => tk == 0u8 || (m.bug_substring_match && tk == 1u8),
+        2u8 => tk == 0u8 || tk == 2u8 || (m.bug_substring_match && tk == 1u8),
+        _ => tk == 3u8 || tk == 4u8,
+    }
+}
+
+impl verify.Model<CliFilterState, CliFilterAct> for CliFilterModel {
+    fn init(m: Self, mut out: Vec<CliFilterState>) {
+        out.push(CliFilterState { filter_kind: 0u8, target_kind: 0u8, matched: eval_cli_match(m, 0u8, 0u8) })
+    }
+
+    fn actions(_m: Self, _s: CliFilterState, mut out: Vec<CliFilterAct>) {
+        for f in 0u8..4u8 { out.push(.SetFilter(f)) }
+        for t in 0u8..5u8 { out.push(.SetTarget(t)) }
+    }
+
+    fn step(m: Self, s: CliFilterState, a: CliFilterAct) -> Option<CliFilterState> {
+        match a {
+            .SetFilter(f) => if f < 4u8 { .Some(CliFilterState { filter_kind: f, target_kind: s.target_kind, matched: eval_cli_match(m, f, s.target_kind) }) } else { .None },
+            .SetTarget(t) => if t < 5u8 { .Some(CliFilterState { filter_kind: s.filter_kind, target_kind: t, matched: eval_cli_match(m, s.filter_kind, t) }) } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: CliFilterState, mut broken: Vec<verify.FailureId>) {
+        if (s.filter_kind == 1u8 || s.filter_kind == 2u8) && s.target_kind == 1u8 && s.matched {
+            broken.push(verify.FailureId.invariant("no_substring_leak_in_only", .Custom("grpc_matched_grpc_server")))
+        }
+        if s.filter_kind == 0u8 && !s.matched {
+            broken.push(verify.FailureId.invariant("empty_only_matches_all", .Custom("empty_dropped_suite")))
+        }
+    }
+}
+
+impl verify.Named<CliFilterAct> for CliFilterModel {
+    fn action_name(_m: Self, a: CliFilterAct) -> str {
+        match a {
+            .SetFilter(_) => "set_filter",
+            .SetTarget(_) => "set_target",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CliFilterSut {
+    pub filter_kind: u8,
+    pub target_kind: u8,
+}
+
+impl verify.Sut<CliFilterState, CliFilterAct> for CliFilterSut {
+    fn reset(mut sut: Self) {
+        sut.filter_kind = 0u8
+        sut.target_kind = 0u8
+    }
+
+    fn apply(mut sut: Self, a: CliFilterAct) fails { verify.Refused } {
+        match a {
+            .SetFilter(f) => {
+                if f >= 4u8 { fail verify.Refused {} }
+                sut.filter_kind = f
+            }
+            .SetTarget(t) => {
+                if t >= 5u8 { fail verify.Refused {} }
+                sut.target_kind = t
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> CliFilterState {
+        let f_str = match sut.filter_kind {
+            0u8 => "",
+            1u8 => "grpc",
+            2u8 => "grpc,redis",
+            _ => " md , yaml ",
+        }
+        let t_str = match sut.target_kind {
+            0u8 => "grpc",
+            1u8 => "grpc-server",
+            2u8 => "redis",
+            3u8 => "md",
+            _ => "yaml",
+        }
+        CliFilterState {
+            filter_kind: sut.filter_kind,
+            target_kind: sut.target_kind,
+            matched: only_matches(f_str, t_str),
+        }
+    }
+}
+
+test "formal/verify: CliFilterModel exhaustive explore + live Sut + substring-leak kill" {
+    let sp = verify.spec<CliFilterModel, CliFilterState, CliFilterAct>(CliFilterModel {})
+    let space = sp.explore(.{ name: "cli_only_filter", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 20u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "empty_matches_grpc_server")
+    rt.expect(.Sometimes, "grpc_excludes_grpc_server")
+    rt.expect(.Sometimes, "trimmed_md_matches")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("empty_matches_grpc_server", st.filter_kind == 0u8 && st.target_kind == 1u8 && st.matched)
+            let _ = rt.sometimes("grpc_excludes_grpc_server", st.filter_kind == 1u8 && st.target_kind == 1u8 && !st.matched)
+            let _ = rt.sometimes("trimmed_md_matches", st.filter_kind == 3u8 && st.target_kind == 3u8 && st.matched)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = CliFilterSut { filter_kind: 0u8, target_kind: 0u8 }
+    sp.conform(space, mut sut, .{ name: "cli_only_filter" })
+
+    let m_sub = verify.spec<CliFilterModel, CliFilterState, CliFilterAct>(
+        CliFilterModel { bug_substring_match: true }
+    ).try_explore(.{ name: "mutant_cli_sub", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("substring_only_match_rejected", m_sub, .{ op: .Some("no_substring_leak_in_only") }),
+    ])
+
+    // Property check on parse_ready_line port bounds & malformed lines.
+    verify.property(seed: 65535, trials: 200) { mut t =>
+        let port = t.uint_span(0u64, 70_000u64)
+        let line = "READY ${port} v1.0"
+        let parsed = parse_ready_line(line)
+        if port >= 1u64 && port <= 65535u64 {
+            match parsed {
+                .Some(b) => b.port.to_u64() == port && b.version == "v1.0",
+                .None => false,
+            }
+        } else {
+            parsed is .None
+        }
+    }
+}

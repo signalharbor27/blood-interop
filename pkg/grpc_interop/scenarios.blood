@@ -450,6 +450,36 @@ priv fn case_trailers_only_status_and_details(mut client: interop.v1.InteropServ
     }
 }
 
+priv fn classify_edge_space_result(
+    ctrl_ok: bool,
+    got_ok: bool,
+    code: grpc.Code,
+    msg: str,
+    oracle_ref: str,
+) -> interop.CaseResult {
+    if !ctrl_ok {
+        return interop.CaseResult.divergence("trailers-only-edge-space-msg", "control RPC without edge spaces did not return InvalidArgument('edge space')", oracle_ref)
+    }
+    if got_ok {
+        return interop.CaseResult.divergence("trailers-only-edge-space-msg", "expected InvalidArgument, got Ok", oracle_ref)
+    }
+    if code is .InvalidArgument && msg == " edge space " {
+        interop.CaseResult.pass("trailers-only-edge-space-msg", "edge-space grpc-message preserved verbatim", oracle_ref)
+    } else if code is .Internal && msg.contains("H2Code.Protocol") {
+        interop.CaseResult.spec_ambiguous(
+            "trailers-only-edge-space-msg",
+            "paired control passed; edge 0x20 in grpc-go grpc-message triggered Blood RFC 9113 §8.2.1 rejection -> ${code}: ${msg}",
+            oracle_ref,
+        )
+    } else {
+        interop.CaseResult.divergence(
+            "trailers-only-edge-space-msg",
+            "unexpected failure (not InvalidArgument or H2Code.Protocol): ${code}: ${msg}",
+            oracle_ref,
+        )
+    }
+}
+
 priv fn case_trailers_only_edge_space_message(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
@@ -466,38 +496,21 @@ priv fn case_trailers_only_edge_space_message(mut client: interop.v1.InteropServ
         .Err(st) => st.code is .InvalidArgument && st.message == "edge space",
     }
     if !ctrl_ok {
-        return interop.CaseResult.divergence("trailers-only-edge-space-msg", "control RPC without edge spaces did not return InvalidArgument('edge space')", oracle_ref)
+        return classify_edge_space_result(false, false, .Unknown, "", oracle_ref)
     }
 
     // gRPC over HTTP/2 PROTOCOL-HTTP2.md leaves 0x20 unescaped in grpc-message, so grpc-go sends
     // raw leading/trailing SP bytes, whereas RFC 9113 §8.2.1 forbids edge OWS in HTTP/2 field values.
-    let msg_text = " edge space "
     let req = interop.v1.ErrorRequest {
         code: 3,
-        message: msg_text.clone(),
+        message: " edge space ",
         detail_type_url: "",
         detail_value: [],
     }
     let res = try client.error_status(req)
     match move res {
-        .Ok(_) => interop.CaseResult.divergence("trailers-only-edge-space-msg", "expected InvalidArgument, got Ok", oracle_ref),
-        .Err(st) => {
-            if st.code is .InvalidArgument && st.message == msg_text {
-                interop.CaseResult.pass("trailers-only-edge-space-msg", "edge-space grpc-message preserved verbatim", oracle_ref)
-            } else if st.code is .Internal && st.message.contains("H2Code.Protocol") {
-                interop.CaseResult.spec_ambiguous(
-                    "trailers-only-edge-space-msg",
-                    "paired control passed; edge 0x20 in grpc-go grpc-message triggered Blood RFC 9113 §8.2.1 rejection -> ${st.code}: ${st.message}",
-                    oracle_ref,
-                )
-            } else {
-                interop.CaseResult.divergence(
-                    "trailers-only-edge-space-msg",
-                    "unexpected failure (not InvalidArgument or H2Code.Protocol): ${st.code}: ${st.message}",
-                    oracle_ref,
-                )
-            }
-        }
+        .Ok(_) => classify_edge_space_result(true, true, .Ok, "", oracle_ref),
+        .Err(st) => classify_edge_space_result(true, false, st.code, st.message, oracle_ref),
     }
 }
 

@@ -1,0 +1,123 @@
+/// Formal verification suite (`pkg/verify`) for `toml_interop.handle_ndjson_line`.
+///
+/// Proves via exhaustive BFS (`explore`), `ReachTracker`, live production `verify.Sut` `conform`,
+/// and `verify.breaks` mutation kill that every valid/invalid TOML 1.0/1.1, bad-base64, or
+/// malformed-JSON worker request returns valid JSON with exact `ok`/error discipline.
+namespace toml_interop
+
+// req_kind: 0=Valid1.0, 1=Valid1.1(trailing comma), 2=InvalidToml, 3=BadBase64, 4=BadJson
+@derive(Copy, Eq, Hash)
+priv struct TomlWorkerState {
+    pub req_kind: u8,
+    pub resp_valid_json: bool,
+    pub resp_ok: bool,
+}
+
+@derive(Copy, Eq)
+priv enum TomlWorkerAct {
+    Send(u8),
+}
+
+@derive(Copy)
+priv struct TomlWorkerModel {
+    pub bug_accept_invalid: bool = false,
+}
+
+priv fn eval_toml_state(m: TomlWorkerModel, kind: u8) -> TomlWorkerState {
+    let ok = match kind {
+        0u8 | 1u8 => true,
+        2u8 => m.bug_accept_invalid,
+        _ => false,
+    }
+    TomlWorkerState { req_kind: kind, resp_valid_json: true, resp_ok: ok }
+}
+
+impl verify.Model<TomlWorkerState, TomlWorkerAct> for TomlWorkerModel {
+    fn init(m: Self, mut out: Vec<TomlWorkerState>) {
+        out.push(eval_toml_state(m, 0u8))
+    }
+
+    fn actions(_m: Self, _s: TomlWorkerState, mut out: Vec<TomlWorkerAct>) {
+        for k in 0u8..5u8 { out.push(.Send(k)) }
+    }
+
+    fn step(m: Self, _s: TomlWorkerState, a: TomlWorkerAct) -> Option<TomlWorkerState> {
+        match a { .Send(k) => if k < 5u8 { .Some(eval_toml_state(m, k)) } else { .None } }
+    }
+
+    fn check(_m: Self, s: TomlWorkerState, mut broken: Vec<verify.FailureId>) {
+        if !s.resp_valid_json {
+            broken.push(verify.FailureId.invariant("worker_always_emits_json", .Custom("bad_json")))
+        }
+        if s.req_kind >= 2u8 && s.resp_ok {
+            broken.push(verify.FailureId.invariant("invalid_input_never_ok", .Custom("false_ok")))
+        }
+    }
+}
+
+impl verify.Named<TomlWorkerAct> for TomlWorkerModel {
+    fn action_name(_m: Self, a: TomlWorkerAct) -> str {
+        match a { .Send(_) => "send_toml" }
+    }
+}
+
+@derive(Copy)
+priv struct TomlWorkerSut {
+    pub req_kind: u8,
+}
+
+impl verify.Sut<TomlWorkerState, TomlWorkerAct> for TomlWorkerSut {
+    fn reset(mut sut: Self) { sut.req_kind = 0u8 }
+
+    fn apply(mut sut: Self, a: TomlWorkerAct) fails { verify.Refused } {
+        match a {
+            .Send(k) => {
+                if k >= 5u8 { fail verify.Refused {} }
+                sut.req_kind = k
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> TomlWorkerState {
+        let line = match sut.req_kind {
+            0u8 => std.json.encode(TomlDecodeReq { toml_b64: std.enc.base64_str(std.bytes.of_str("a = 1\n").view_of(), .Standard), spec: "1.0.0" }),
+            1u8 => std.json.encode(TomlDecodeReq { toml_b64: std.enc.base64_str(std.bytes.of_str("t = { a = 1, }\n").view_of(), .Standard), spec: "1.1.0" }),
+            2u8 => std.json.encode(TomlDecodeReq { toml_b64: std.enc.base64_str(std.bytes.of_str("a = = 1\n").view_of(), .Standard), spec: "1.1.0" }),
+            3u8 => std.json.encode(TomlDecodeReq { toml_b64: "!!!not-base64!!!", spec: "1.1.0" }),
+            _ => "{not-json",
+        }
+        let resp_line = handle_ndjson_line(line)
+        match try std.json.decode<TomlDecodeResp>(resp_line) {
+            .Ok(r) => TomlWorkerState { req_kind: sut.req_kind, resp_valid_json: true, resp_ok: r.ok },
+            .Err(_) => TomlWorkerState { req_kind: sut.req_kind, resp_valid_json: false, resp_ok: false },
+        }
+    }
+}
+
+test "formal/verify: TomlWorkerModel exhaustive explore + live Sut + mutation kill" {
+    let sp = verify.spec<TomlWorkerModel, TomlWorkerState, TomlWorkerAct>(TomlWorkerModel {})
+    let space = sp.explore(.{ name: "toml_worker", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 5u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "toml_1_1_ok")
+    rt.expect(.Sometimes, "invalid_rejected")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("toml_1_1_ok", st.req_kind == 1u8 && st.resp_ok)
+            let _ = rt.sometimes("invalid_rejected", st.req_kind == 2u8 && !st.resp_ok)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = TomlWorkerSut { req_kind: 0u8 }
+    sp.conform(space, mut sut, .{ name: "toml_worker" })
+
+    let m_inv = verify.spec<TomlWorkerModel, TomlWorkerState, TomlWorkerAct>(
+        TomlWorkerModel { bug_accept_invalid: true }
+    ).try_explore(.{ name: "mutant_toml", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("invalid_toml_rejected", m_inv, .{ op: .Some("invalid_input_never_ok") }),
+    ])
+}

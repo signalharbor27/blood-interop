@@ -1,0 +1,157 @@
+/// Formal verification suite (`pkg/verify`) for `spanner_interop`'s hand-rolled protobuf
+/// wire encoders and decoders (`wire.blood`).
+///
+/// Proves via exhaustive BFS (`explore`), `ReachTracker`, live production `verify.Sut` `conform`,
+/// and `verify.breaks` mutation kill that:
+/// 1. Encoded `CreateSession` and `ExecuteSql` protobuf messages round-trip their exact string fields.
+/// 2. Truncated or corrupt wire prefixes never falsely match valid payloads and never trap.
+namespace spanner_interop
+
+// msg_kind: 0=CreateSession, 1=ExecuteSql, 2=ResultSet(2 rows), 3=TruncatedLen, 4=Empty
+@derive(Copy, Eq, Hash)
+priv struct WireState {
+    pub msg_kind: u8,
+    pub decoded_ok: bool,
+    pub row_count: u8,
+}
+
+@derive(Copy, Eq)
+priv enum WireAct {
+    EncodeDecode(u8),
+}
+
+@derive(Copy)
+priv struct SpannerWireModel {
+    pub bug_accept_trunc: bool = false,
+}
+
+priv fn eval_wire_state(m: SpannerWireModel, kind: u8) -> WireState {
+    match kind {
+        0u8 | 1u8 => WireState { msg_kind: kind, decoded_ok: true, row_count: 0u8 },
+        2u8 => WireState { msg_kind: kind, decoded_ok: true, row_count: 2u8 },
+        3u8 => WireState { msg_kind: kind, decoded_ok: m.bug_accept_trunc, row_count: 0u8 },
+        _ => WireState { msg_kind: 4u8, decoded_ok: false, row_count: 0u8 },
+    }
+}
+
+impl verify.Model<WireState, WireAct> for SpannerWireModel {
+    fn init(m: Self, mut out: Vec<WireState>) {
+        out.push(eval_wire_state(m, 0u8))
+    }
+
+    fn actions(_m: Self, _s: WireState, mut out: Vec<WireAct>) {
+        for k in 0u8..5u8 {
+            out.push(.EncodeDecode(k))
+        }
+    }
+
+    fn step(m: Self, _s: WireState, a: WireAct) -> Option<WireState> {
+        match a {
+            .EncodeDecode(k) => if k < 5u8 { .Some(eval_wire_state(m, k)) } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: WireState, mut broken: Vec<verify.FailureId>) {
+        if (s.msg_kind == 3u8 || s.msg_kind == 4u8) && s.decoded_ok {
+            broken.push(verify.FailureId.invariant("trunc_or_empty_never_decodes", .Custom("false_decode")))
+        }
+        if s.msg_kind == 2u8 && s.row_count != 2u8 {
+            broken.push(verify.FailureId.invariant("result_set_preserves_rows", .Custom("row_drop")))
+        }
+    }
+}
+
+impl verify.Named<WireAct> for SpannerWireModel {
+    fn action_name(_m: Self, a: WireAct) -> str {
+        match a { .EncodeDecode(_) => "encode_decode" }
+    }
+}
+
+@derive(Copy)
+priv struct SpannerWireSut {
+    pub msg_kind: u8,
+}
+
+impl verify.Sut<WireState, WireAct> for SpannerWireSut {
+    fn reset(mut sut: Self) { sut.msg_kind = 0u8 }
+
+    fn apply(mut sut: Self, a: WireAct) fails { verify.Refused } {
+        match a {
+            .EncodeDecode(k) => {
+                if k >= 5u8 { fail verify.Refused {} }
+                sut.msg_kind = k
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> WireState {
+        match sut.msg_kind {
+            0u8 => {
+                let db = "projects/p/instances/i/databases/d"
+                let wire = encode_create_session(db)
+                let ok = extract_str_field(wire.view_of(), 1u64) == .Some(db)
+                WireState { msg_kind: 0u8, decoded_ok: ok, row_count: 0u8 }
+            }
+            1u8 => {
+                let wire = encode_execute_sql("sessions/s1", "SELECT 42", std.bytes.of_str("tx1").view_of(), 3u64)
+                let ok = extract_str_field(wire.view_of(), 1u64) == .Some("sessions/s1")
+                    && extract_str_field(wire.view_of(), 3u64) == .Some("SELECT 42")
+                WireState { msg_kind: 1u8, decoded_ok: ok, row_count: 0u8 }
+            }
+            2u8 => {
+                let v1 = std.bytes.Bytes.new()
+                pb_str(mut v1, 3u32, "alpha")
+                let v2 = std.bytes.Bytes.new()
+                pb_str(mut v2, 3u32, "beta")
+                let lv = std.bytes.Bytes.new()
+                pb_bytes(mut lv, 1u32, v1.view_of())
+                pb_bytes(mut lv, 1u32, v2.view_of())
+                let rs = std.bytes.Bytes.new()
+                pb_bytes(mut rs, 2u32, lv.view_of())
+                let rows = decode_result_strings(rs.view_of())
+                let ok = rows.len() == 2u64 && rows[0u64] == "alpha" && rows[1u64] == "beta"
+                WireState { msg_kind: 2u8, decoded_ok: ok, row_count: rows.len().to_u8() }
+            }
+            3u8 => {
+                let trunc: [u8; 3] = [0x0au8, 0x50u8, 0x41u8]
+                let ok = extract_str_field(trunc, 1u64) is .Some(_)
+                WireState { msg_kind: 3u8, decoded_ok: ok, row_count: 0u8 }
+            }
+            _ => {
+                let empty: [u8; 0] = []
+                let ok = extract_str_field(empty, 1u64) is .Some(_)
+                WireState { msg_kind: 4u8, decoded_ok: ok, row_count: 0u8 }
+            }
+        }
+    }
+}
+
+test "formal/verify: SpannerWireModel exhaustive explore + live Sut + mutation kill" {
+    let sp = verify.spec<SpannerWireModel, WireState, WireAct>(SpannerWireModel {})
+    let space = sp.explore(.{ name: "spanner_wire", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 5u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "sql_roundtrip_ok")
+    rt.expect(.Sometimes, "result_rows_ok")
+    rt.expect(.Sometimes, "trunc_rejected")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("sql_roundtrip_ok", st.msg_kind == 1u8 && st.decoded_ok)
+            let _ = rt.sometimes("result_rows_ok", st.msg_kind == 2u8 && st.row_count == 2u8)
+            let _ = rt.sometimes("trunc_rejected", st.msg_kind == 3u8 && !st.decoded_ok)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = SpannerWireSut { msg_kind: 0u8 }
+    sp.conform(space, mut sut, .{ name: "spanner_wire" })
+
+    let m_trunc = verify.spec<SpannerWireModel, WireState, WireAct>(
+        SpannerWireModel { bug_accept_trunc: true }
+    ).try_explore(.{ name: "mutant_trunc", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("truncated_protobuf_rejected", m_trunc, .{ op: .Some("trunc_or_empty_never_decodes") }),
+    ])
+}

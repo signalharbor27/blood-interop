@@ -97,7 +97,7 @@ test "exit_code maps clean pass, divergence, withheld, empty suite, and oracle e
     assert SuiteReport.from_cases(meta, move obug).exit_code() == 2
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn escape_cell_zero_alloc_hot(mut out: std.bytes.Bytes, text: str) {
     push_escaped_md_cell(mut out, text)
 }
@@ -110,7 +110,7 @@ test "budget(0): push_escaped_md_cell performs zero heap allocations on pre-size
     assert escape_md_cell("x|y\nz") == "x\\|y z"
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn json_escape_zero_alloc_hot(mut out: std.bytes.Bytes, text: str) {
     push_json_str(mut out, text)
 }

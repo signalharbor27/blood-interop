@@ -53,7 +53,7 @@ Single native `blood-interop` binary: `6.0 MiB`, `449 us` cold-start, `5.2 MiB` 
 
 ## Formal & Empirical Verification
 
-- 10 exhaustive `pkg/verify` BFS models (`space.is_exhausted()`, `ReachTracker` non-vacuity, 8 `verify.Sut` conformance harnesses, 2 liveness checks, 18 `verify.breaks` mutation kills), 5 `@budget(max_heap_allocs: 0)` proofs, and a `std.sys.MemFs` private-JSON proof run uncached under `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_RT_SCRUB=1`.
+- **14/14 Blood packages formally verified** using Blood’s full verification stack (see [.agents/skills/verify-blood-interop/SKILL.md](.agents/skills/verify-blood-interop/SKILL.md)): 22 `pkg/verify` models (`space.is_exhausted()`, `ReachTracker` non-vacuity, 17 live production `verify.Sut` bindings including 3 `Snapshot` + `Spec.refine_out`, `Spec.fold()` symmetry reduction, `Spec.linearizable` Wing-Gong concurrency check, 3 `@derive(verify.Statechart)` diagrams, 3 `verify.Temporal` liveness proofs, and 32 `verify.breaks` mutation kills), 5 compiler `ensures` contracts, and 6 `@budget(max_heap_allocs: 0)` / `max_buffer_copies: 0` proofs — all run uncached under `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_RT_SCRUB=1`.
 - `scripts/prove-empirical.sh` tests the compiled binaries under injected wrong answers, dead oracles, bad `--replay` tokens, `SIGINT` process-group cleanup, and 3x determinism across all 15 suites.
 
 ## Quickstart
@@ -61,7 +61,7 @@ Single native `blood-interop` binary: `6.0 MiB`, `449 us` cold-start, `5.2 MiB` 
 Needs Blood `0.0.27`, Clang 16+ (`BLOOD_CC`), Go 1.26+, and Rust 1.88+ (plus optional `/usr/bin/redis-server` for `redis` and `/tmp/cloud-spanner-emulator/emulator_main` for `spanner`).
 
 ```sh
-# Full check gate (hygiene, blood check/lint, 66 uncached native + scrub tests, Go -race & Rust --locked oracle tests, --opt 3 build)
+# Full check gate (hygiene, blood check/lint, 78 uncached native + scrub tests, Go -race & Rust --locked oracle tests, --opt 3 build)
 BLOOD_CC=clang-18 sh scripts/check.sh
 
 # Run all 15 suites in parallel (public stdout fails closed; raw output in results/private/all.json)

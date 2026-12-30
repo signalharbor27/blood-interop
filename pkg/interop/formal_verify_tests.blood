@@ -147,11 +147,34 @@ impl verify.Named<GateAct> for DisclosureGateModel {
 
 /// Real production SUT driving `SuiteReport.from_cases`, `redact_for_public`,
 /// `to_markdown`, `to_json`, and `exit_code` on every reachable model edge!
+@derive(Copy, Eq, Hash)
+priv struct GateSnap {
+    pub s0: u8,
+    pub s1: u8,
+    pub clear_mask: u8,
+}
+
 @derive(Copy)
 priv struct DisclosureGateSut {
     pub s0: u8,
     pub s1: u8,
     pub clear_mask: u8,
+    pub last_exit: u8,
+    pub last_redacted: bool,
+}
+
+impl verify.Snapshot<GateSnap> for DisclosureGateSut {
+    fn save(sut: Self) -> GateSnap {
+        GateSnap { s0: sut.s0, s1: sut.s1, clear_mask: sut.clear_mask }
+    }
+
+    fn restore(mut sut: Self, move snap: GateSnap) {
+        sut.s0 = snap.s0
+        sut.s1 = snap.s1
+        sut.clear_mask = snap.clear_mask
+        sut.last_exit = 0u8
+        sut.last_redacted = false
+    }
 }
 
 impl verify.Sut<GateState, GateAct> for DisclosureGateSut {
@@ -159,6 +182,8 @@ impl verify.Sut<GateState, GateAct> for DisclosureGateSut {
         sut.s0 = 0u8
         sut.s1 = 0u8
         sut.clear_mask = 0u8
+        sut.last_exit = 0u8
+        sut.last_redacted = false
     }
 
     fn apply(mut sut: Self, a: GateAct) fails { verify.Refused } {
@@ -176,6 +201,24 @@ impl verify.Sut<GateState, GateAct> for DisclosureGateSut {
                 sut.clear_mask = sut.clear_mask ^ (1u8 << bit)
             }
         }
+        // Record per-step production outputs for Spec.refine_out verification.
+        let meta = SuiteMeta {
+            suite: "formal-gate",
+            blood_version: "0.0.27",
+            oracle_name: "formal-oracle",
+            oracle_version: "1.0",
+        }
+        let cases: Vec<CaseResult> = [
+            CaseResult { id: "case-0", outcome: slot_outcome(sut.s0), detail: "d0", oracle_ref: "r0" },
+            CaseResult { id: "case-1", outcome: slot_outcome(sut.s1), detail: "d1", oracle_ref: "r1" },
+        ]
+        let raw = SuiteReport.from_cases(meta, move cases)
+        let cleared: Vec<str> = []
+        if (sut.clear_mask & 1u8) != 0u8 { cleared.push("case-0") }
+        if (sut.clear_mask & 2u8) != 0u8 { cleared.push("case-1") }
+        let pub_rep = raw.redact_for_public(cleared.view_of())
+        sut.last_exit = raw.exit_code()
+        sut.last_redacted = pub_rep.redacted
     }
 
     fn observe(sut: Self) -> GateState {
@@ -265,10 +308,19 @@ test "formal/verify: DisclosureGateModel exhaustive explore + production conform
     }
     assert rt.check_all().len() == 0u64
 
-    // Exhaustive edge-for-edge conformance against real SuiteReport.redact_for_public,
-    // to_markdown, to_json, and exit_code across all 144 reachable states!
-    let sut = DisclosureGateSut { s0: 0u8, s1: 0u8, clear_mask: 0u8 }
+    // Exhaustive edge-for-edge conformance AND concrete Snapshot + per-step output refinement
+    // (`Spec.refine_out`) against real SuiteReport.redact_for_public, to_markdown, to_json, and exit_code!
+    let sut = DisclosureGateSut { s0: 0u8, s1: 0u8, clear_mask: 0u8, last_exit: 0u8, last_redacted: false }
     sp.conform(space, mut sut, .{ name: "disclosure_gate" })
+    sp.refine_out(
+        space,
+        mut sut,
+        .{ name: "disclosure_gate_refine" },
+        { st: GateState => st },
+        { _prev: GateState, _act: GateAct, code: DisclosureGateSut =>
+            code.last_redacted && code.last_exit == model_exit_code(DisclosureGateModel {}, code.s0, code.s1)
+        },
+    )
 
     // Fail-first mutation kill gates: prove every invariant catches its injected defect!
     let m_withheld = verify.spec<DisclosureGateModel, GateState, GateAct>(

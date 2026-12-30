@@ -1,0 +1,134 @@
+/// Formal verification suite (`pkg/verify`) for `url_interop.eval_url` & `handle_ndjson_line`.
+///
+/// Proves via exhaustive BFS (`explore`), `ReachTracker`, live production `verify.Sut` `conform`,
+/// and `verify.breaks` mutation kill that WHATWG URL component extraction (`protocol`, `host`,
+/// `hostname`, `port`, `search`, `hash`) satisfies structural invariants across absolute,
+/// relative+base, default-port, custom-port, and malformed URLs.
+namespace url_interop
+
+// url_kind: 0=AbsCustomPort, 1=AbsDefaultPort, 2=RelativeWithBase, 3=RelativeNoBase(fail), 4=BadScheme(fail)
+@derive(Copy, Eq, Hash)
+priv struct UrlEvalState {
+    pub url_kind: u8,
+    pub ok: bool,
+    pub invariants_ok: bool,
+}
+
+@derive(Copy, Eq)
+priv enum UrlEvalAct {
+    Check(u8),
+}
+
+@derive(Copy)
+priv struct UrlEvalModel {
+    pub bug_accept_relative_no_base: bool = false,
+}
+
+priv fn eval_url_model(m: UrlEvalModel, kind: u8) -> UrlEvalState {
+    let ok = match kind {
+        0u8 | 1u8 | 2u8 => true,
+        3u8 => m.bug_accept_relative_no_base,
+        _ => false,
+    }
+    UrlEvalState { url_kind: kind, ok, invariants_ok: true }
+}
+
+impl verify.Model<UrlEvalState, UrlEvalAct> for UrlEvalModel {
+    fn init(m: Self, mut out: Vec<UrlEvalState>) {
+        out.push(eval_url_model(m, 0u8))
+    }
+
+    fn actions(_m: Self, _s: UrlEvalState, mut out: Vec<UrlEvalAct>) {
+        for k in 0u8..5u8 { out.push(.Check(k)) }
+    }
+
+    fn step(m: Self, _s: UrlEvalState, a: UrlEvalAct) -> Option<UrlEvalState> {
+        match a { .Check(k) => if k < 5u8 { .Some(eval_url_model(m, k)) } else { .None } }
+    }
+
+    fn check(_m: Self, s: UrlEvalState, mut broken: Vec<verify.FailureId>) {
+        if !s.invariants_ok {
+            broken.push(verify.FailureId.invariant("url_component_invariants", .Custom("bad_components")))
+        }
+        if s.url_kind >= 3u8 && s.ok {
+            broken.push(verify.FailureId.invariant("invalid_url_rejected", .Custom("false_ok")))
+        }
+    }
+}
+
+impl verify.Named<UrlEvalAct> for UrlEvalModel {
+    fn action_name(_m: Self, a: UrlEvalAct) -> str {
+        match a { .Check(_) => "check_url" }
+    }
+}
+
+@derive(Copy)
+priv struct UrlEvalSut {
+    pub url_kind: u8,
+}
+
+impl verify.Sut<UrlEvalState, UrlEvalAct> for UrlEvalSut {
+    fn reset(mut sut: Self) { sut.url_kind = 0u8 }
+
+    fn apply(mut sut: Self, a: UrlEvalAct) fails { verify.Refused } {
+        match a {
+            .Check(k) => {
+                if k >= 5u8 { fail verify.Refused {} }
+                sut.url_kind = k
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> UrlEvalState {
+        let r = match sut.url_kind {
+            0u8 => eval_url("https://user:pw@example.com:8443/p?q=1#h", .None),
+            1u8 => eval_url("https://example.com:443/a", .None),
+            2u8 => eval_url("../b?x=2", .Some("https://example.com/dir/c")),
+            3u8 => eval_url("/relative/no/base", .None),
+            _ => eval_url("http://[::1", .None),
+        }
+        let inv_ok = if r.ok {
+            let host_matches = if r.port.len() > 0u64 {
+                r.host == "${r.hostname}:${r.port}"
+            } else {
+                r.host == r.hostname
+            }
+            let search_ok = r.search.len() == 0u64 || r.search.starts_with("?")
+            let hash_ok = r.hash.len() == 0u64 || r.hash.starts_with("#")
+            r.protocol.ends_with(":") && host_matches && search_ok && hash_ok && r.error.len() == 0u64
+        } else {
+            r.href.len() == 0u64 && r.error.len() > 0u64
+        }
+        UrlEvalState { url_kind: sut.url_kind, ok: r.ok, invariants_ok: inv_ok }
+    }
+}
+
+test "formal/verify: UrlEvalModel exhaustive explore + live Sut + mutation kill" {
+    let sp = verify.spec<UrlEvalModel, UrlEvalState, UrlEvalAct>(UrlEvalModel {})
+    let space = sp.explore(.{ name: "url_eval", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 5u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "custom_port_ok")
+    rt.expect(.Sometimes, "relative_base_ok")
+    rt.expect(.Sometimes, "relative_no_base_rejected")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("custom_port_ok", st.url_kind == 0u8 && st.ok && st.invariants_ok)
+            let _ = rt.sometimes("relative_base_ok", st.url_kind == 2u8 && st.ok && st.invariants_ok)
+            let _ = rt.sometimes("relative_no_base_rejected", st.url_kind == 3u8 && !st.ok && st.invariants_ok)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = UrlEvalSut { url_kind: 0u8 }
+    sp.conform(space, mut sut, .{ name: "url_eval" })
+
+    let m_rel = verify.spec<UrlEvalModel, UrlEvalState, UrlEvalAct>(
+        UrlEvalModel { bug_accept_relative_no_base: true }
+    ).try_explore(.{ name: "mutant_url_rel", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("relative_without_base_rejected", m_rel, .{ op: .Some("invalid_url_rejected") }),
+    ])
+}

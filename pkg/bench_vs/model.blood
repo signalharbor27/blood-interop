@@ -260,7 +260,9 @@ priv fn isqrt_u64(n: u64) -> u64 {
 }
 
 /// Computes median, max/p95 (for N=7), and coefficient of variation (`cv_pct_x10`, tenths of %).
-pub fn summarize_samples(raw_samples: [u64]) -> SampleSummary {
+pub fn summarize_samples(raw_samples: [u64]) -> SampleSummary
+    ensures { r => r.p95_ns >= r.median_ns }
+{
     let n: u64 = raw_samples.len()
     if n == 0u64 {
         return SampleSummary { median_ns: 0u64, p95_ns: 0u64, cv_pct_x10: 0u64 }
