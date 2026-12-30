@@ -1,0 +1,299 @@
+/// Pure-Blood cleartext HTTP/2 (`h2c`) gRPC server implementing `interop.v1.InteropServiceServer`
+/// over `grpc.ServerConnection` for reverse interop testing against foreign gRPC clients.
+namespace grpc_interop
+
+priv const MAX_SERVER_STREAM_COUNT: u32 = 128
+priv const MAX_SERVER_STREAM_PAYLOAD: u32 = 1_048_576
+
+@derive(Copy)
+priv struct ClientStreamAcc {
+    priv count: u32,
+    priv total_bytes: u64,
+    priv checksum: u64,
+}
+
+pub struct InteropServiceImpl {
+    priv client_streams: Map<u32, ClientStreamAcc>,
+    priv peer_cancels: u64,
+}
+
+pub fn InteropServiceImpl.new() -> InteropServiceImpl {
+    InteropServiceImpl { client_streams: Map.new(), peer_cancels: 0 }
+}
+
+priv fn status_code_from_u32(raw: u32) -> grpc.Code {
+    if raw <= 16 {
+        grpc.Code.from_u8(raw.to_u8()) ?? .Unknown
+    } else {
+        .Unknown
+    }
+}
+
+priv fn record_cancel_end(mut h: InteropServiceImpl, end: grpc.ServerEnd) {
+    if end is .Cancelled { cause: .Reset { code } } && code == 8u32 {
+        h.peer_cancels += 1
+    }
+}
+
+priv fn join_meta_ascii(meta: grpc.Metadata, key: str) -> str {
+    let vals = meta.get_all(key)
+    if vals.len() == 0 {
+        return ""
+    }
+    std.text.join(vals, ",")
+}
+
+priv fn join_meta_bin(meta: grpc.Metadata, key: str) -> Vec<u8> {
+    let vals = meta.get_all_bin(key)
+    let out: Vec<u8> = []
+    for chunk in vals {
+        out.append_copy(chunk)
+    }
+    out
+}
+
+impl interop.v1.InteropServiceServer for InteropServiceImpl {
+    fn rpc_unary(
+        mut h: Self,
+        mut ctx: grpc.ServerContext,
+        req: interop.v1.EchoRequest,
+    ) -> Option<interop.v1.EchoResponse> fails { grpc.Status } {
+        let req_meta = ctx.metadata()
+        let ascii = join_meta_ascii(req_meta, "x-interop-ascii")
+        let bin = join_meta_bin(req_meta, "x-interop-bin")
+
+        let hdr = grpc.Metadata.new()
+        hdr.append("x-echo-init", "ok")?
+        if ascii.len() > 0 {
+            hdr.append("x-interop-ascii", ascii)?
+        }
+        if bin.len() > 0 {
+            hdr.append_bytes("x-interop-bin", bin.view_of())?
+        }
+        ctx.send_initial_metadata(move hdr)?
+
+        let trl = grpc.Metadata.new()
+        trl.append("x-echo-trail", "done")?
+        if ascii.len() > 0 {
+            trl.append("x-interop-trail-ascii", ascii)?
+        }
+        if bin.len() > 0 {
+            trl.append_bytes("x-interop-trail-bin", bin.view_of())?
+        }
+        ctx.set_trailing_metadata(move trl)
+
+        let (has_deadline, deadline_remaining_ms) = match ctx.deadline_ns() {
+            .Some(dl_ns) => {
+                let now_ns = std.perf.now_ns()
+                let rem_ms: i64 = if dl_ns > now_ns {
+                    ((dl_ns - now_ns) / 1_000_000u64).to_i64()
+                } else {
+                    0i64
+                }
+                (true, rem_ms)
+            }
+            .None => (false, 0i64),
+        }
+
+        .Some(interop.v1.EchoResponse {
+            payload: req.payload.clone(),
+            seq: req.seq,
+            has_deadline,
+            deadline_remaining_ms,
+            observed_request_encoding: ctx.encoding().wire_name(),
+            observed_ascii_meta: ascii,
+            observed_bin_meta: bin,
+            observed_request_wire_bytes: 0,
+            observed_request_raw_bytes: req.payload.len().to_u32(),
+            observed_peer_cancels: h.peer_cancels,
+        })
+    }
+
+    fn rpc_unary_close(mut h: Self, _ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        record_cancel_end(mut h, end)
+    }
+
+    fn rpc_server_stream(
+        mut _h: Self,
+        mut ctx: grpc.ServerContext,
+        req: interop.v1.StreamRequest,
+        mut out: grpc.ServerSink<interop.v1.EchoResponse>,
+    ) fails { grpc.Status } {
+        if req.count > MAX_SERVER_STREAM_COUNT || req.payload_size > MAX_SERVER_STREAM_PAYLOAD {
+            fail grpc.Status.invalid_argument("stream request exceeds limits")
+        }
+        let req_meta = ctx.metadata()
+        let ascii = join_meta_ascii(req_meta, "x-interop-ascii")
+        let bin = join_meta_bin(req_meta, "x-interop-bin")
+
+        let hdr = grpc.Metadata.new()
+        hdr.append("x-stream-init", "started")?
+        ctx.send_initial_metadata(move hdr)?
+
+        let trl = grpc.Metadata.new()
+        trl.append("x-stream-trail", "finished")?
+        ctx.set_trailing_metadata(move trl)
+
+        for i in 1u32..=req.count {
+            let resp = interop.v1.EchoResponse {
+                payload: pattern_bytes(req.payload_size.to_u64(), i),
+                seq: i,
+                has_deadline: false,
+                deadline_remaining_ms: 0,
+                observed_request_encoding: "",
+                observed_ascii_meta: ascii.clone(),
+                observed_bin_meta: bin.clone(),
+                observed_request_wire_bytes: 0,
+                observed_request_raw_bytes: 0,
+                observed_peer_cancels: 0,
+            }
+            out.send(ctx, move resp)?
+            if req.fail_after > 0 && i == req.fail_after {
+                fail grpc.Status.new(status_code_from_u32(req.fail_code), req.fail_message)
+            }
+        }
+        ctx.finish(grpc.Status.ok())
+    }
+
+    fn rpc_server_stream_close(mut h: Self, _ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        record_cancel_end(mut h, end)
+    }
+
+    fn rpc_client_stream_open(mut h: Self, mut ctx: grpc.ServerContext) fails { grpc.Status } {
+        let acc = ClientStreamAcc { count: 0, total_bytes: 0, checksum: 14695981039346656037u64 }
+        h.client_streams.insert(ctx.id(), move acc)
+    }
+
+    fn rpc_client_stream_message(
+        mut h: Self,
+        mut ctx: grpc.ServerContext,
+        msg: interop.v1.EchoRequest,
+    ) fails { grpc.Status } {
+        let call_id = ctx.id()
+        let prev = match h.client_streams.remove(call_id) {
+            .Some(v) => v,
+            .None => fail grpc.Status.internal("missing client stream accumulator"),
+        }
+        let next = ClientStreamAcc {
+            count: prev.count + 1,
+            total_bytes: prev.total_bytes + msg.payload.len(),
+            checksum: fnv1a_update(prev.checksum, msg.payload.view_of()),
+        }
+        h.client_streams.insert(call_id, move next)
+    }
+
+    fn rpc_client_stream_end(
+        mut h: Self,
+        mut ctx: grpc.ServerContext,
+    ) -> Option<interop.v1.StreamSummary> fails { grpc.Status } {
+        let acc = match h.client_streams.remove(ctx.id()) {
+            .Some(v) => v,
+            .None => fail grpc.Status.internal("missing client stream accumulator"),
+        }
+        .Some(interop.v1.StreamSummary {
+            message_count: acc.count,
+            total_bytes: acc.total_bytes,
+            checksum: acc.checksum,
+        })
+    }
+
+    fn rpc_client_stream_close(mut h: Self, ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        let _ = h.client_streams.remove(ctx.id())
+        record_cancel_end(mut h, end)
+    }
+
+    fn rpc_bidi_ping_pong_open(mut _h: Self, mut _ctx: grpc.ServerContext) fails { grpc.Status } {}
+
+    fn rpc_bidi_ping_pong_message(
+        mut _h: Self,
+        mut ctx: grpc.ServerContext,
+        msg: interop.v1.EchoRequest,
+        mut out: grpc.ServerSink<interop.v1.EchoResponse>,
+    ) fails { grpc.Status } {
+        let resp = interop.v1.EchoResponse {
+            payload: xor_pattern(msg.payload.view_of()),
+            seq: msg.seq,
+            has_deadline: false,
+            deadline_remaining_ms: 0,
+            observed_request_encoding: "",
+            observed_ascii_meta: "",
+            observed_bin_meta: [],
+            observed_request_wire_bytes: 0,
+            observed_request_raw_bytes: 0,
+            observed_peer_cancels: 0,
+        }
+        out.send(ctx, move resp)?
+    }
+
+    fn rpc_bidi_ping_pong_end(
+        mut _h: Self,
+        mut ctx: grpc.ServerContext,
+        mut _out: grpc.ServerSink<interop.v1.EchoResponse>,
+    ) fails { grpc.Status } {
+        ctx.finish(grpc.Status.ok())
+    }
+
+    fn rpc_bidi_ping_pong_close(mut h: Self, _ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        record_cancel_end(mut h, end)
+    }
+
+    fn rpc_error_status(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        req: interop.v1.ErrorRequest,
+    ) -> Option<interop.v1.EchoResponse> fails { grpc.Status } {
+        let code = status_code_from_u32(req.code)
+        let base = grpc.Status.new(code, req.message)
+        if req.detail_type_url.len() > 0 {
+            let det = grpc.Status.Detail {
+                type_url: req.detail_type_url.clone(),
+                value: req.detail_value.clone(),
+            }
+            let details = grpc.Status.Details {
+                code: code.to_u8().to_i32(),
+                message: req.message.clone(),
+                details: [det],
+            }
+            fail base.with_details(details)?
+        }
+        fail base
+    }
+
+    fn rpc_error_status_close(mut h: Self, _ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        record_cancel_end(mut h, end)
+    }
+
+    fn rpc_sleep(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        _req: interop.v1.SleepRequest,
+    ) -> Option<interop.v1.EchoResponse> fails { grpc.Status } {
+        // Leave pending until client cancels or deadline expires.
+        .None
+    }
+
+    fn rpc_sleep_close(mut h: Self, _ctx: grpc.ServerContext, end: grpc.ServerEnd) {
+        record_cancel_end(mut h, end)
+    }
+}
+
+/// Accepts one cleartext HTTP/2 (`h2c`) connection on `listener` and serves `InteropService`
+/// until the peer closes or `timeout_ns` elapses.
+pub fn serve_one_connection(listener: std.os.Fd, timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let .Ok(peer) = try std.sys.Net.accept(listener) else { return false }
+    let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config.streaming()) else {
+        return false
+    }
+    let dispatcher = interop.v1.InteropServiceDispatcher.new(InteropServiceImpl.new())
+    let conn = grpc.ServerConnection.new(move socket, move dispatcher)
+    let started: u64 = std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now() - started < timeout_ns {
+        let until: u64 = std.sys.Clock.now() + 20_000_000
+        conn.poll(until)
+    }
+    let closed = conn.is_closed()
+    conn.close()
+    closed
+}

@@ -1,17 +1,23 @@
 /// CLI entrypoint (`blood_interop.main`) driving Blood packages against pinned external oracles.
 namespace blood_interop
 
-/// `blood-interop grpc [--server-bin PATH] [--oracle-name NAME] [--blood-version VER] [--private-json PATH] [--cleared ID1,ID2] [--json]`
+/// `blood-interop <grpc|grpc-server|parquet|arrow> [--server-bin PATH] [--rs-oracle-bin PATH] [--oracle-name NAME] [--blood-version VER] [--seed N] [--trials N] [--private-json PATH] [--cleared ID1,ID2] [--json]`
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, help: "Suite to run (currently: grpc)")
+    @cli.Command(positional: true, help: "Suite to run (grpc, grpc-server, parquet, or arrow)")
     pub suite: str,
-    @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external oracle server binary")
+    @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external gRPC oracle binary")
     pub server_bin: str,
-    @cli.Command(long: "oracle-name", default: "grpc-go", help: "Oracle label recorded in reports")
+    @cli.Command(long: "rs-oracle-bin", default: "./target/parquet-arrow-rs", help: "Path to external Rust parquet/arrow oracle binary")
+    pub rs_oracle_bin: str,
+    @cli.Command(long: "oracle-name", default: "grpc-go", help: "Oracle label recorded in gRPC reports")
     pub oracle_name: str,
     @cli.Command(long: "blood-version", default: "0.0.27", help: "Blood toolchain version recorded in reports")
     pub blood_version: str,
+    @cli.Command(long: "seed", default: "42", help: "Base seed for std.Tape differential fuzzing")
+    pub seed: u64,
+    @cli.Command(long: "trials", default: "25", help: "Number of std.Tape differential fuzz trials")
+    pub trials: u64,
     @cli.Command(long: "private-json", default: "", help: "Optional path for unredacted private JSON output")
     pub private_json: str,
     @cli.Command(long: "cleared", default: "", help: "Comma-separated non-passing case ids cleared for public output after security triage")
@@ -76,6 +82,48 @@ priv fn wait_for_ready(mut child: std.sys.IoChild) -> Option<ReadyBanner> {
     .None
 }
 
+@derive(std.Json)
+priv struct OracleClientCase {
+    pub id: str,
+    pub outcome: str,
+    pub detail: str,
+    pub oracle_ref: str,
+}
+
+@derive(std.Json)
+priv struct OracleClientPayload {
+    pub oracle_version: str,
+    pub cases: Vec<OracleClientCase>,
+}
+
+priv fn parse_outcome(raw: str) -> interop.Outcome {
+    match raw {
+        "pass" => .Pass,
+        "divergence" => .Divergence,
+        "documented-non-goal" => .DocumentedNonGoal,
+        "spec-ambiguous" => .SpecAmbiguous,
+        "oracle-bug" => .OracleBug,
+        _ => .Withheld,
+    }
+}
+
+priv fn emit_report(args: Args, raw_report: interop.SuiteReport) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    if args.private_json.len() > 0 {
+        std.sys.write_text(args.private_json, raw_report.to_json())?
+    }
+    let cleared_ids = parse_cleared_ids(args.cleared)
+    let pub_report = raw_report.redact_for_public(cleared_ids.view_of())
+    let output = if args.json { pub_report.to_json() } else { pub_report.to_markdown() }
+    std.sys.Stdio.write_out(output)?
+    if args.json {
+        std.sys.Stdio.write_out("\n")?
+    }
+    raw_report.exit_code()
+}
+
 priv fn run_grpc(args: Args) -> u8
     needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError }
@@ -108,19 +156,105 @@ priv fn run_grpc(args: Args) -> u8
     let raw_report = provide { http.LiteralLookup, tls.Disabled } {
         grpc_interop.run_client_suite("127.0.0.1", banner.port, meta)
     }
+    emit_report(args, raw_report)?
+}
 
-    if args.private_json.len() > 0 {
-        std.sys.write_text(args.private_json, raw_report.to_json())?
+priv fn run_grpc_server(args: Args) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+
+    let run_out: Option<str> = provide { tls.Disabled } {
+        scope {
+            let srv_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                grpc_interop.serve_one_connection(listener, 30_000_000_000)
+            }
+            let cmd = std.sys.command(args.server_bin)
+            cmd.args.push("--client")
+            cmd.args.push("--target")
+            cmd.args.push("127.0.0.1:${port}")
+            cmd.timeout_ns = 25_000_000_000
+            let out_opt: Option<str> = try {
+                let out = std.sys.Process.run(cmd)?
+                .Some(out.stdout.clone())
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.sys.Nonzero { .. } => .None,
+            }
+            // Release the listener/accept server task immediately when the client exits
+            // (including early exits before connecting, e.g. `/bin/false`).
+            std.tasks.Task.cancel(move srv_task)
+            out_opt
+        }
     }
 
-    let cleared_ids = parse_cleared_ids(args.cleared)
-    let pub_report = raw_report.redact_for_public(cleared_ids.view_of())
-    let output = if args.json { pub_report.to_json() } else { pub_report.to_markdown() }
-    std.sys.Stdio.write_out(output)?
-    if args.json {
-        std.sys.Stdio.write_out("\n")?
+    let .Some(stdout_text) = run_out else {
+        std.sys.Stdio.eprintln("error: oracle client '${args.server_bin}' failed against Blood server on 127.0.0.1:${port}")
+        return 2
     }
-    raw_report.exit_code()
+    let decoded = try std.json.decode<OracleClientPayload>(stdout_text)
+    let payload = match move decoded {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: failed to decode oracle client JSON output")
+            return 2
+        }
+    }
+    let cases: Vec<interop.CaseResult> = Vec.with_capacity(payload.cases.len())
+    for c in payload.cases {
+        cases.push(interop.CaseResult {
+            id: c.id.clone(),
+            outcome: parse_outcome(c.outcome),
+            detail: c.detail.clone(),
+            oracle_ref: c.oracle_ref.clone(),
+        })
+    }
+    let meta = interop.SuiteMeta {
+        suite: "grpc-h2c-server",
+        blood_version: args.blood_version.clone(),
+        oracle_name: args.oracle_name.clone(),
+        oracle_version: payload.oracle_version.clone(),
+    }
+    let raw_report = interop.SuiteReport.from_cases(meta, move cases)
+    emit_report(args, raw_report)?
+}
+
+priv fn run_parquet_or_arrow(args: Args, is_arrow: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let worker_res = try parquet_interop.OracleWorker.spawn(args.rs_oracle_bin)
+    let worker = match move worker_res {
+        .Ok(w) => w,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: failed to spawn Rust oracle '${args.rs_oracle_bin}': ${err}")
+            return 2
+        }
+    }
+    defer parquet_interop.OracleWorker.abort(move worker)
+
+    let oracle_version = match worker.version() {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: Rust oracle handshake failed: ${e}")
+            return 2
+        }
+    }
+    let meta = interop.SuiteMeta {
+        suite: if is_arrow { "arrow-ipc" } else { "parquet" },
+        blood_version: args.blood_version.clone(),
+        oracle_name: if is_arrow { "arrow-rs" } else { "parquet-rs" },
+        oracle_version: move oracle_version,
+    }
+    let raw_report = if is_arrow {
+        parquet_interop.run_arrow_suite(mut worker, args.rs_oracle_bin, meta, args.seed, args.trials)
+    } else {
+        parquet_interop.run_parquet_suite(mut worker, args.rs_oracle_bin, meta, args.seed, args.trials)
+    }
+    emit_report(args, raw_report)?
 }
 
 pub fn main() -> u8
@@ -130,8 +264,11 @@ pub fn main() -> u8
         let args = cli.parse<Args>(std.os.args())?
         match args.suite {
             "grpc" => run_grpc(args)?,
+            "grpc-server" => provide { std.tasks.PoolTasks } { run_grpc_server(args)? },
+            "parquet" => run_parquet_or_arrow(args, false)?,
+            "arrow" => run_parquet_or_arrow(args, true)?,
             other => {
-                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: grpc)")
+                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: grpc, grpc-server, parquet, arrow)")
                 2
             }
         }

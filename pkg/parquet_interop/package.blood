@@ -1,0 +1,12 @@
+/// `parquet_interop`: external-oracle conformance and `std.Tape` differential
+/// fuzzing for Blood `pkg/parquet` and `pkg/arrow` against Apache `parquet-rs` / `arrow-rs`.
+Package {
+    name: "parquet_interop"
+    src: "."
+    caps: [.Process]
+    deps: [
+        Dep { name: "interop" }
+        Dep { name: "parquet", source: .Blood }
+        Dep { name: "arrow", source: .Blood }
+    ]
+}

@@ -1,0 +1,505 @@
+/// Seeded `std.Tape` + `std.tape.ShrinkCursor` differential fuzzers for Blood `pkg/parquet`
+/// and `pkg/arrow` against the pinned Apache `parquet-rs` / `arrow-rs` external oracle.
+namespace parquet_interop
+
+/// Separates deterministic Blood/oracle data divergences from worker transport errors so
+/// shrinking preserves failure identity and never adopts a transport failure as a shrink.
+priv enum FuzzOutcome {
+    Pass,
+    Mismatch { kind: str, detail: str },
+    TransportErr { detail: str },
+}
+
+priv fn run_parquet_tape_trial(mut worker: OracleWorker, mut t: std.Tape) -> FuzzOutcome {
+    let codec_idx = t.pick(4u64)
+    let codec = match codec_idx {
+        0u64 => parquet.CompressionCodec.Uncompressed,
+        1u64 => parquet.CompressionCodec.Snappy,
+        2u64 => parquet.CompressionCodec.Gzip,
+        _ => parquet.CompressionCodec.Zstd,
+    }
+    let dictionary = t.bool()
+    let page_crc = t.bool()
+    let max_page_bytes = match t.pick(3u64) {
+        0u64 => 64u64,
+        1u64 => 256u64,
+        _ => 1_048_576u64,
+    }
+    let max_dict_entries = match t.pick(3u64) {
+        0u64 => 2u64,
+        1u64 => 8u64,
+        _ => 65_536u64,
+    }
+    let num_rgs = t.uint_span(1u64, 3u64)
+    let num_cols = t.uint_span(1u64, 4u64)
+
+    let schema: Vec<parquet.Field> = Vec.with_capacity(num_cols)
+    for ci in 0u64..num_cols {
+        let col_start = t.at
+        let kind = t.pick(9u64)
+        let ct = match kind {
+            0u64 => parquet.ColumnType.Boolean,
+            1u64 => parquet.ColumnType.Int32,
+            2u64 => parquet.ColumnType.Int64,
+            3u64 => parquet.ColumnType.Uint32,
+            4u64 => parquet.ColumnType.Uint64,
+            5u64 => parquet.ColumnType.Float,
+            6u64 => parquet.ColumnType.Double,
+            7u64 => parquet.ColumnType.String,
+            _ => parquet.ColumnType.Decimal64 { precision: 18u32, scale: 3u32 },
+        }
+        let nullable = t.bool()
+        schema.push(parquet.Field { name: "c${ci}", column_type: ct, nullable })
+        t.mark(std.u64.MAX, col_start)
+    }
+
+    let groups: Vec<Vec<parquet.Column>> = Vec.with_capacity(num_rgs)
+    for _ in 0u64..num_rgs {
+        let rg_rows = t.uint_span(1u64, 18u64)
+        let cols: Vec<parquet.Column> = Vec.with_capacity(num_cols)
+        for ci in 0u64..num_cols {
+            let f = schema[ci]
+            let valid: Option<Vec<bool>> = if f.nullable {
+                let m: Vec<bool> = Vec.with_capacity(rg_rows)
+                for _ in 0u64..rg_rows {
+                    m.push(t.pick(4u64) != 0u64)
+                }
+                .Some(move m)
+            } else {
+                .None
+            }
+            let vals: parquet.Column.Values = match f.column_type {
+                .Boolean => {
+                    let xs: Vec<bool> = Vec.with_capacity(rg_rows)
+                    for _ in 0u64..rg_rows { xs.push(t.bool()) }
+                    .Boolean(move xs)
+                }
+                .Int32 => {
+                    let xs: Vec<i32> = Vec.with_capacity(rg_rows)
+                    for _ in 0u64..rg_rows { xs.push(t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()) }
+                    .Int32(move xs)
+                }
+                .Int64 | .Decimal64 { .. } => {
+                    let xs: Vec<i64> = Vec.with_capacity(rg_rows)
+                    let lo = if f.column_type is .Decimal64 { -999_999_999_999_999_999i64 } else { std.i64.MIN }
+                    let hi = if f.column_type is .Decimal64 { 999_999_999_999_999_999i64 } else { std.i64.MAX }
+                    for _ in 0u64..rg_rows { xs.push(t.int_span(lo, hi)) }
+                    .Int64(move xs)
+                }
+                .Uint32 => {
+                    let xs: Vec<u32> = Vec.with_capacity(rg_rows)
+                    for _ in 0u64..rg_rows { xs.push(t.uint_span(0u64, std.u32.MAX.to_u64()).to_u32()) }
+                    .Uint32(move xs)
+                }
+                .Uint64 => {
+                    let xs: Vec<u64> = Vec.with_capacity(rg_rows)
+                    for _ in 0u64..rg_rows { xs.push(t.uint_span(0u64, std.u64.MAX)) }
+                    .Uint64(move xs)
+                }
+                .Float => {
+                    let xs: Vec<f32> = Vec.with_capacity(rg_rows)
+                    for _ in 0u64..rg_rows {
+                        let fv = match t.pick(7u64) {
+                            0u64 => 0.0f32,
+                            1u64 => -0.0f32,
+                            2u64 => 0.0f32 / 0.0f32,
+                            3u64 => 1.0f32 / 0.0f32,
+                            4u64 => -1.0f32 / 0.0f32,
+                            5u64 => 1.5f32,
+                            _ => (t.int_span(-1000i64, 1000i64).to_f64() * 0.125f64).to_f32(),
+                        }
+                        xs.push(fv)
+                    }
+                    .Float(move xs)
+                }
+                .Double => {
+                    let xs: Vec<f64> = Vec.with_capacity(rg_rows)
+                    for _ in 0u64..rg_rows {
+                        let dv = match t.pick(7u64) {
+                            0u64 => 0.0f64,
+                            1u64 => -0.0f64,
+                            2u64 => 0.0f64 / 0.0f64,
+                            3u64 => 1.0f64 / 0.0f64,
+                            4u64 => -1.0f64 / 0.0f64,
+                            5u64 => -3.75f64,
+                            _ => t.int_span(-100_000i64, 100_000i64).to_f64() * 0.0625f64,
+                        }
+                        xs.push(dv)
+                    }
+                    .Double(move xs)
+                }
+                _ => {
+                    let xs: Vec<str> = Vec.with_capacity(rg_rows)
+                    let vocab: [str; 6] = ["", "a", "alpha", "beta", "utf8-é", "long-repeated-token-0123456789"]
+                    for _ in 0u64..rg_rows {
+                        xs.push(vocab[t.pick(6u64)].clone())
+                    }
+                    .String(move xs)
+                }
+            }
+            cols.push(parquet.Column { values: move vals, valid: move valid })
+        }
+        groups.push(move cols)
+    }
+
+    let opts = parquet.Writer.Options {
+        codec,
+        dictionary,
+        max_page_bytes,
+        max_dictionary_entries: max_dict_entries,
+        page_crc,
+    }
+    let encoded = try {
+        let w = parquet.Writer.new(schema.view_of(), opts)?
+        let out: Vec<u8> = []
+        for gi in 0u64..groups.len() {
+            w.write_row_group(groups[gi].view_of(), mut out)?
+        }
+        w.finish(mut out)?
+        out
+    }
+    let bytes = match move encoded {
+        .Ok(b) => b,
+        .Err(err) => return .Mismatch { kind: "blood-parquet-write", detail: "Blood parquet Writer error: ${err}" },
+    }
+    match verify_encoded_parquet(mut worker, schema.view_of(), groups.view_of(), bytes.view_of(), "blood parquet", page_crc) {
+        .Ok(_) => .Pass,
+        .Err(m) => {
+            if worker.is_broken() {
+                .TransportErr { detail: m.detail }
+            } else {
+                .Mismatch { kind: m.kind, detail: m.detail }
+            }
+        }
+    }
+}
+
+priv fn confirm_parquet_cold(bin_path: str, draws: [u64], expected_kind: str) -> Result<str, str>
+    needs { std.sys.Process }
+{
+    let fresh_res = try OracleWorker.spawn(bin_path)
+    let fresh = match move fresh_res {
+        .Ok(w) => w,
+        .Err(err) => return .Err("cold worker spawn failed: ${err}"),
+    }
+    defer OracleWorker.abort(move fresh)
+    let cold_tape = std.Tape.replaying_strict(draws.to_vec())
+    match run_parquet_tape_trial(mut fresh, mut cold_tape) {
+        .Mismatch { kind, detail } => {
+            if kind == expected_kind { .Ok(detail) } else { .Err("cold kind drifted: expected=${expected_kind} actual=${kind}") }
+        }
+        .Pass => .Err("cold confirmation passed (flaky or non-deterministic)"),
+        .TransportErr { detail } => .Err("cold confirmation transport error: ${detail}"),
+    }
+}
+
+priv fn case_parquet_diff_fuzz(
+    mut worker: OracleWorker,
+    bin_path: str,
+    seed: u64,
+    trials: u64,
+) -> interop.CaseResult
+    needs { std.sys.Process }
+{
+    let id = "parquet-writer-diff-fuzz"
+    for ti in 0u64..trials {
+        let trial_seed = seed.wrapping_add(ti)
+        let tape = std.tape.fresh_biased(trial_seed)
+        match run_parquet_tape_trial(mut worker, mut tape) {
+            .Pass => continue,
+            .TransportErr { detail } => {
+                return interop.CaseResult {
+                    id,
+                    outcome: .OracleBug,
+                    detail: "trial=${ti} seed=${trial_seed} worker transport failure: ${detail}",
+                    oracle_ref: PARQUET_ORACLE_REF,
+                }
+            }
+            .Mismatch { kind, detail } => {
+                let initial_kind = kind
+                let last_err = detail
+                let cursor = std.tape.ShrinkCursor.new(move tape, 96u64)
+                while cursor.next_candidate() is .Some(cand) {
+                    match run_parquet_tape_trial(mut worker, mut cand) {
+                        .Mismatch { kind: ck, detail: cd } => {
+                            if ck == initial_kind {
+                                if cursor.record_tape(move cand) {
+                                    last_err = cd
+                                }
+                            } else {
+                                cursor.record_reject()
+                            }
+                        }
+                        .Pass => cursor.record_reject(),
+                        .TransportErr { .. } => {
+                            cursor.cancel_pending()
+                            break
+                        }
+                    }
+                }
+                let best_draws = cursor.best().used_draws()
+                let token = std.tape.replay_token(id, trial_seed, best_draws)
+                let stats = cursor.stats()
+                return match confirm_parquet_cold(bin_path, best_draws.view_of(), initial_kind) {
+                    .Ok(cold_detail) => interop.CaseResult {
+                        id,
+                        outcome: .Divergence,
+                        detail: "trial=${ti} seed=${trial_seed} kind=${initial_kind} cold_confirmed=true shrunk_steps=${stats.steps} accepted=${stats.accepted} replay=${token}: ${cold_detail}",
+                        oracle_ref: PARQUET_ORACLE_REF,
+                    },
+                    .Err(cold_err) => interop.CaseResult {
+                        id,
+                        outcome: .OracleBug,
+                        detail: "trial=${ti} seed=${trial_seed} kind=${initial_kind} cold_confirmed=false (${cold_err}) last=${last_err} replay=${token}",
+                        oracle_ref: PARQUET_ORACLE_REF,
+                    },
+                }
+            }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "${trials} biased std.Tape differential trials (seed=${seed}) passed bit-exact against parquet-rs",
+        oracle_ref: PARQUET_ORACLE_REF,
+    }
+}
+
+priv fn run_arrow_tape_trial(mut worker: OracleWorker, mut t: std.Tape) -> FuzzOutcome {
+    let is_file = t.bool()
+    let comp = match t.pick(3u64) {
+        0u64 => arrow.IpcCompression.None,
+        1u64 => arrow.IpcCompression.Lz4Frame,
+        _ => arrow.IpcCompression.Zstd,
+    }
+    let align = if t.bool() { 64u64 } else { 8u64 }
+    let num_cols = t.uint_span(1u64, 4u64)
+    let raw_rows = t.uint_span(1u64, 24u64)
+    let slice_off = t.uint_span(0u64, raw_rows - 1u64)
+    let slice_len = t.uint_span(0u64, raw_rows - slice_off)
+    let use_zero_copy_slice = t.bool()
+
+    let fields: Vec<arrow.Field> = Vec.with_capacity(num_cols)
+    let cols: Vec<arrow.Array> = Vec.with_capacity(num_cols)
+    for ci in 0u64..num_cols {
+        let start = t.at
+        let kind = t.pick(6u64)
+        let nullable = t.bool()
+        match kind {
+            0u64 => {
+                fields.push(arrow.Field.new("c${ci}", .Boolean, nullable))
+                let b = arrow.BooleanBuilder.with_capacity(raw_rows)
+                for _ in 0u64..raw_rows {
+                    if nullable && t.pick(4u64) == 0u64 { b.append_null() } else { b.append(t.bool()) }
+                }
+                cols.push(b.finish())
+            }
+            1u64 => {
+                fields.push(arrow.Field.new("c${ci}", .Int32, nullable))
+                let b = arrow.PrimitiveBuilder.with_capacity<i32>(raw_rows)
+                for _ in 0u64..raw_rows {
+                    if nullable && t.pick(4u64) == 0u64 {
+                        b.append_null()
+                    } else {
+                        b.append(t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32())
+                    }
+                }
+                cols.push(b.finish())
+            }
+            2u64 => {
+                fields.push(arrow.Field.new("c${ci}", .Int64, nullable))
+                let b = arrow.PrimitiveBuilder.with_capacity<i64>(raw_rows)
+                for _ in 0u64..raw_rows {
+                    if nullable && t.pick(4u64) == 0u64 { b.append_null() } else { b.append(t.int_span(std.i64.MIN, std.i64.MAX)) }
+                }
+                cols.push(b.finish())
+            }
+            3u64 => {
+                fields.push(arrow.Field.new("c${ci}", .Float64, nullable))
+                let b = arrow.PrimitiveBuilder.with_capacity<f64>(raw_rows)
+                for _ in 0u64..raw_rows {
+                    if nullable && t.pick(4u64) == 0u64 {
+                        b.append_null()
+                    } else {
+                        let dv = match t.pick(5u64) {
+                            0u64 => -0.0f64,
+                            1u64 => 0.0f64 / 0.0f64,
+                            2u64 => 1.0f64 / 0.0f64,
+                            3u64 => -1.0f64 / 0.0f64,
+                            _ => t.int_span(-1000i64, 1000i64).to_f64() * 0.25f64,
+                        }
+                        b.append(dv)
+                    }
+                }
+                cols.push(b.finish())
+            }
+            4u64 => {
+                fields.push(arrow.Field.new("c${ci}", .Utf8, nullable))
+                let b = arrow.StringBuilder.with_capacity(raw_rows, raw_rows * 8u64)
+                let vocab: [str; 5] = ["", "a", "blood", "café", "repeat-0123456789"]
+                for _ in 0u64..raw_rows {
+                    if nullable && t.pick(4u64) == 0u64 {
+                        b.append_null()
+                    } else {
+                        let _ = b.append(vocab[t.pick(5u64)]) catch { err => return .Mismatch { kind: "blood-arrow-build", detail: "StringBuilder append failed: ${err}" } }
+                    }
+                }
+                cols.push(b.finish())
+            }
+            _ => {
+                fields.push(arrow.Field.new("c${ci}", .Binary, nullable))
+                let b = arrow.BinaryBuilder.with_capacity(raw_rows, raw_rows * 4u64)
+                for _ in 0u64..raw_rows {
+                    if nullable && t.pick(4u64) == 0u64 {
+                        b.append_null()
+                    } else {
+                        let blen = t.uint_span(0u64, 5u64)
+                        let item: Vec<u8> = Vec.with_capacity(blen)
+                        for _ in 0u64..blen { item.push(t.pick(256u64).to_u8()) }
+                        let _ = b.append(item.view_of()) catch { err => return .Mismatch { kind: "blood-arrow-build", detail: "BinaryBuilder append failed: ${err}" } }
+                    }
+                }
+                cols.push(b.finish())
+            }
+        }
+        t.mark(std.u64.MAX, start)
+    }
+
+    let schema = arrow.Schema.new(move fields)
+    let raw_batch = arrow.RecordBatch.new(schema.clone(), move cols) catch {
+        err => return .Mismatch { kind: "blood-arrow-build", detail: "RecordBatch.new failed: ${err}" },
+    }
+    // Derive sliced expectation from UNSLICED raw_batch before slicing.
+    let orig_expected = extract_expected_batch(raw_batch)
+    let sliced_expected = slice_expected_batch(orig_expected, slice_off, slice_len)
+    let batch = if use_zero_copy_slice {
+        raw_batch.into_slice(slice_off, slice_len) catch {
+            err => return .Mismatch { kind: "blood-arrow-slice", detail: "RecordBatch.into_slice(${slice_off}, ${slice_len}) failed: ${err}" },
+        }
+    } else {
+        raw_batch.slice(slice_off, slice_len) catch {
+            err => return .Mismatch { kind: "blood-arrow-slice", detail: "RecordBatch.slice(${slice_off}, ${slice_len}) failed: ${err}" },
+        }
+    }
+
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    let opts = arrow.IpcWriteOptions { alignment: align, compression: comp }
+    let format = if is_file { "file" } else { "stream" }
+    let bytes = if is_file {
+        arrow.write_file_with(schema, batches.view_of(), opts) catch {
+            err => return .Mismatch { kind: "blood-arrow-write", detail: "write_file_with failed: ${err}" },
+        }
+    } else {
+        arrow.write_stream_with(schema, batches.view_of(), opts) catch {
+            err => return .Mismatch { kind: "blood-arrow-write", detail: "write_stream_with failed: ${err}" },
+        }
+    }
+    let expected_batches: Vec<ExpectedArrowBatch> = [move sliced_expected]
+    let no_meta: Vec<KvPair> = []
+    let expected_types: Vec<str> = Vec.with_capacity(schema.num_fields())
+    for fi in 0u64..schema.num_fields() {
+        expected_types.push(format_arrow_data_type(schema.fields[fi].data_type))
+    }
+    match verify_expected_batches_vs_oracle(mut worker, format, no_meta.view_of(), expected_types.view_of(), expected_batches.view_of(), bytes.view_of()) {
+        .None => .Pass,
+        .Some(m) => {
+            if worker.is_broken() {
+                .TransportErr { detail: m.detail }
+            } else {
+                .Mismatch { kind: m.kind, detail: m.detail }
+            }
+        }
+    }
+}
+
+priv fn confirm_arrow_cold(bin_path: str, draws: [u64], expected_kind: str) -> Result<str, str>
+    needs { std.sys.Process }
+{
+    let fresh_res = try OracleWorker.spawn(bin_path)
+    let fresh = match move fresh_res {
+        .Ok(w) => w,
+        .Err(err) => return .Err("cold worker spawn failed: ${err}"),
+    }
+    defer OracleWorker.abort(move fresh)
+    let cold_tape = std.Tape.replaying_strict(draws.to_vec())
+    match run_arrow_tape_trial(mut fresh, mut cold_tape) {
+        .Mismatch { kind, detail } => {
+            if kind == expected_kind { .Ok(detail) } else { .Err("cold kind drifted: expected=${expected_kind} actual=${kind}") }
+        }
+        .Pass => .Err("cold confirmation passed (flaky or non-deterministic)"),
+        .TransportErr { detail } => .Err("cold confirmation transport error: ${detail}"),
+    }
+}
+
+priv fn case_arrow_diff_fuzz(
+    mut worker: OracleWorker,
+    bin_path: str,
+    seed: u64,
+    trials: u64,
+) -> interop.CaseResult
+    needs { std.sys.Process }
+{
+    let id = "arrow-ipc-diff-fuzz"
+    for ti in 0u64..trials {
+        let trial_seed = seed.wrapping_add(ti)
+        let tape = std.tape.fresh_biased(trial_seed)
+        match run_arrow_tape_trial(mut worker, mut tape) {
+            .Pass => continue,
+            .TransportErr { detail } => {
+                return interop.CaseResult {
+                    id,
+                    outcome: .OracleBug,
+                    detail: "trial=${ti} seed=${trial_seed} worker transport failure: ${detail}",
+                    oracle_ref: ARROW_ORACLE_REF,
+                }
+            }
+            .Mismatch { kind, detail } => {
+                let initial_kind = kind
+                let last_err = detail
+                let cursor = std.tape.ShrinkCursor.new(move tape, 96u64)
+                while cursor.next_candidate() is .Some(cand) {
+                    match run_arrow_tape_trial(mut worker, mut cand) {
+                        .Mismatch { kind: ck, detail: cd } => {
+                            if ck == initial_kind {
+                                if cursor.record_tape(move cand) {
+                                    last_err = cd
+                                }
+                            } else {
+                                cursor.record_reject()
+                            }
+                        }
+                        .Pass => cursor.record_reject(),
+                        .TransportErr { .. } => {
+                            cursor.cancel_pending()
+                            break
+                        }
+                    }
+                }
+                let best_draws = cursor.best().used_draws()
+                let token = std.tape.replay_token(id, trial_seed, best_draws)
+                let stats = cursor.stats()
+                return match confirm_arrow_cold(bin_path, best_draws.view_of(), initial_kind) {
+                    .Ok(cold_detail) => interop.CaseResult {
+                        id,
+                        outcome: .Divergence,
+                        detail: "trial=${ti} seed=${trial_seed} kind=${initial_kind} cold_confirmed=true shrunk_steps=${stats.steps} accepted=${stats.accepted} replay=${token}: ${cold_detail}",
+                        oracle_ref: ARROW_ORACLE_REF,
+                    },
+                    .Err(cold_err) => interop.CaseResult {
+                        id,
+                        outcome: .OracleBug,
+                        detail: "trial=${ti} seed=${trial_seed} kind=${initial_kind} cold_confirmed=false (${cold_err}) last=${last_err} replay=${token}",
+                        oracle_ref: ARROW_ORACLE_REF,
+                    },
+                }
+            }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "${trials} biased std.Tape differential trials (seed=${seed}, unsliced-derived slice expectations) passed bit-exact against arrow-rs",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}

@@ -4,6 +4,7 @@ Workspace {
     members: [
         "pkg/interop",
         "pkg/grpc_interop",
+        "pkg/parquet_interop",
         "apps/blood-interop",
     ]
     grants: [

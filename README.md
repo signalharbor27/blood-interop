@@ -4,25 +4,27 @@ External-oracle conformance and differential harnesses for [`anomalyco/blood`](h
 
 ## What This Tests
 
-- **Slice 1 — `pkg/grpc` over cleartext `pkg/http` `h2c`** (addresses [`anomalyco/blood#9147`](https://github.com/anomalyco/blood/issues/9147)):
-  - Runs a `bproto --grpc`-generated Blood client against a pinned `grpc-go` cleartext HTTP/2 (`h2c`) reference server over loopback.
-  - Verifies unary, empty unary, large unary, server streaming, client streaming, bidirectional ping-pong streaming, ASCII + binary (`-bin`) metadata, **server-observed `grpc-timeout` deadline propagation**, Trailers-Only and late error status + `google.rpc.Status` details, stream cancellation + connection reuse, and `gzip` / `deflate` / `zstd` compression.
+- **Slice 1 — Bidirectional `pkg/grpc` over cleartext `pkg/http` `h2c`** (addresses [`anomalyco/blood#9147`](https://github.com/anomalyco/blood/issues/9147)):
+  - **`grpc`:** Runs a `bproto --grpc`-generated Blood client against a pinned `grpc-go v1.86.0` cleartext HTTP/2 (`h2c`) reference server over loopback (15 scenarios: unary, streaming, ASCII + `-bin` metadata, server-observed `grpc-timeout`, `gzip`/`deflate`/`zstd` wire compression, Trailers-Only & late status details, wire `RST_STREAM(CANCEL)` + channel reuse).
+  - **`grpc-server`:** Runs a stock `grpc-go v1.86.0` client against Blood's `grpc.ServerConnection` over loopback (14 scenarios covering the reverse direction).
+- **Slice 2 — `pkg/parquet` & `pkg/arrow` IPC against Apache `parquet-rs` / `arrow-rs` `60.3.0`:**
+  - **`parquet`:** Verifies Blood `parquet.Writer` (`DataPageV1`, 4 codecs × PLAIN/dictionary/fallback/multi-page, IEEE CRC-32 verified by `parquet-rs` `crc` feature, 24 logical/physical types incl. `NaN`/`-0.0`/`Uint64.MAX`/`DecimalFixed`, 0-row & multi-row-group streaming, column-chunk statistics parity), Blood `parquet` reader (`sum`/`stats`/`filter_sum` on `parquet-rs` V1/V2/`DELTA_BINARY_PACKED` files), plus a seeded `std.Tape` + `std.tape.ShrinkCursor` differential fuzzer.
+  - **`arrow`:** Bidirectional Arrow IPC v5 Stream and File (Feather v2) interop across `None`/`Lz4Frame`/`Zstd`, 8/64-byte alignment, flat + nested (`List`/`FixedSizeList`/`Struct`/`Dictionary`), zero-copy `BatchLayout`, non-zero `into_slice` offsets, plus a seeded `std.Tape` + `ShrinkCursor` differential fuzzer.
 
 ## Quickstart
 
-Prerequisites: Blood `0.0.27`, Clang 16+ (`BLOOD_CC`), and Go 1.26+.
+Prerequisites: Blood `0.0.27`, Clang 16+ (`BLOOD_CC`), Go 1.26+, and Rust 1.88+.
 
 ```sh
-# Run the full local gate (lint, unit tests, BLOOD_RT_SCRUB=1, and Go oracle self-tests)
+# Run the full local gate (hygiene, blood check/lint/test + BLOOD_RT_SCRUB=1, Go & Rust self-tests, builds)
 BLOOD_CC=clang-18 sh scripts/check.sh
 
-# Build the Go oracle and Blood CLI, then run the live gRPC interop matrix
-(cd oracles/grpc-go && go build -o ../../target/grpc-go-oracle .)
-BLOOD_CC=clang-18 blood build blood_interop.main -o target/blood-interop
-# Stdout fails closed by default (uncleared non-passing findings are withheld);
-# inspect raw details privately in results/private/ and pass --cleared <id> only after triage.
+# Run live external-oracle suites (stdout fails closed; inspect raw details in results/private/)
 mkdir -p results/private
-./target/blood-interop grpc --server-bin ./target/grpc-go-oracle --private-json results/private/grpc-go.json
+./target/blood-interop grpc --private-json results/private/grpc.json
+./target/blood-interop grpc-server --private-json results/private/grpc-server.json
+./target/blood-interop parquet --seed 42 --trials 50 --private-json results/private/parquet.json
+./target/blood-interop arrow --seed 42 --trials 50 --private-json results/private/arrow.json
 ```
 
 ## Responsible Disclosure & Upstream Policy

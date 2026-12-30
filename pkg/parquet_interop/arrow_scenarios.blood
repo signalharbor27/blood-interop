@@ -1,0 +1,628 @@
+/// External-oracle bidirectional Arrow IPC (Stream & Feather v2 File) conformance and
+/// `std.Tape` differential fuzzing comparing Blood `pkg/arrow` against Apache `arrow-rs`.
+namespace parquet_interop
+
+priv const ARROW_ORACLE_REF: str = "Apache Arrow IPC v5 + arrow-rs 60.3.0"
+
+priv struct ExpectedArrowBatch {
+    pub num_rows: u64,
+    pub col_names: Vec<str>,
+    pub col_cells: Vec<Vec<str>>,
+}
+
+priv fn extract_expected_batch(b: arrow.RecordBatch) -> ExpectedArrowBatch {
+    let col_names: Vec<str> = Vec.with_capacity(b.num_columns())
+    let col_cells: Vec<Vec<str>> = Vec.with_capacity(b.num_columns())
+    for ci in 0u64..b.num_columns() {
+        col_names.push(b.schema().fields[ci].name.clone())
+        let cells: Vec<str> = Vec.with_capacity(b.num_rows())
+        for r in 0u64..b.num_rows() {
+            cells.push(format_arrow_cell(b.column(ci), r))
+        }
+        col_cells.push(move cells)
+    }
+    ExpectedArrowBatch { num_rows: b.num_rows(), col_names: move col_names, col_cells: move col_cells }
+}
+
+priv fn slice_expected_batch(orig: ExpectedArrowBatch, off: u64, len: u64) -> ExpectedArrowBatch {
+    let col_cells: Vec<Vec<str>> = Vec.with_capacity(orig.col_cells.len())
+    for ci in 0u64..orig.col_cells.len() {
+        let sub: Vec<str> = Vec.with_capacity(len)
+        for r in off..(off + len) {
+            sub.push(orig.col_cells[ci][r].clone())
+        }
+        col_cells.push(move sub)
+    }
+    ExpectedArrowBatch { num_rows: len, col_names: orig.col_names.clone(), col_cells: move col_cells }
+}
+
+priv fn verify_expected_batches_vs_oracle(
+    mut worker: OracleWorker,
+    format: str,
+    expected_meta: [KvPair],
+    expected_types: [str],
+    expected_batches: [ExpectedArrowBatch],
+    bytes: [u8],
+) -> Option<MismatchInfo> {
+    let decoded = match worker.read_arrow_ipc(format, bytes) {
+        .Ok(r) => r,
+        .Err(e) => return .Some(MismatchInfo { kind: "arrow-rs-decode", detail: "arrow-rs failed to decode Blood IPC (${format}): ${e}" }),
+    }
+    if expected_types.len() > 0u64 {
+        if decoded.field_types.len() != expected_types.len() {
+            return .Some(MismatchInfo { kind: "arrow-field-count", detail: "schema field count mismatch: expected=${expected_types.len()} actual=${decoded.field_types.len()}" })
+        }
+        for fi in 0u64..expected_types.len() {
+            if decoded.field_types[fi] != expected_types[fi] {
+                return .Some(MismatchInfo { kind: "arrow-field-type", detail: "field ${fi} type mismatch: expected='${expected_types[fi]}' actual='${decoded.field_types[fi]}'" })
+            }
+        }
+    }
+    for em in expected_meta {
+        let found = for kv in decoded.schema_metadata {
+            if kv.key == em.key && kv.value == em.value { break true }
+        } else { false }
+        if !found {
+            return .Some(MismatchInfo { kind: "arrow-schema-meta", detail: "schema metadata missing ${em.key}=${em.value}" })
+        }
+    }
+    if decoded.batches.len() != expected_batches.len() {
+        return .Some(MismatchInfo { kind: "arrow-batch-count", detail: "batch count mismatch: expected=${expected_batches.len()} actual=${decoded.batches.len()}" })
+    }
+    for bi in 0u64..expected_batches.len() {
+        let eb = expected_batches[bi]
+        let ob = decoded.batches[bi]
+        if ob.num_rows != eb.num_rows {
+            return .Some(MismatchInfo { kind: "arrow-row-count", detail: "batch ${bi} num_rows mismatch: expected=${eb.num_rows} actual=${ob.num_rows}" })
+        }
+        if ob.columns.len() != eb.col_names.len() {
+            return .Some(MismatchInfo { kind: "arrow-col-count", detail: "batch ${bi} num_columns mismatch: expected=${eb.col_names.len()} actual=${ob.columns.len()}" })
+        }
+        for ci in 0u64..eb.col_names.len() {
+            if ob.columns[ci].name != eb.col_names[ci] {
+                return .Some(MismatchInfo { kind: "arrow-col-name", detail: "batch ${bi} col ${ci} name mismatch: expected='${eb.col_names[ci]}' actual='${ob.columns[ci].name}'" })
+            }
+            if diff_column_cells(eb.col_names[ci], eb.col_cells[ci].view_of(), ob.columns[ci].cells.view_of()) is .Some(diff) {
+                return .Some(MismatchInfo { kind: "arrow-cell-diff", detail: "batch ${bi} ${diff}" })
+            }
+        }
+    }
+    .None
+}
+
+priv fn make_flat_blood_batch() -> arrow.RecordBatch fails { arrow.Error } {
+    let fields: Vec<arrow.Field> = [
+        arrow.Field.new("b", .Boolean, true),
+        arrow.Field.new("i32", .Int32, true),
+        arrow.Field.new("i64", .Int64, true),
+        arrow.Field.new("u32", .UInt32, false),
+        arrow.Field.new("u64", .UInt64, true),
+        arrow.Field.new("f32", .Float32, true),
+        arrow.Field.new("f64", .Float64, true),
+        arrow.Field.new("s", .Utf8, true),
+        arrow.Field.new("ls", .LargeUtf8, true),
+        arrow.Field.new("bin", .Binary, true),
+        arrow.Field.new("fsb", .FixedSizeBinary { byte_width: 4i32 }, true),
+        arrow.Field.new("dt", .Date32, true),
+        arrow.Field.new("ts", .Timestamp { unit: .Microsecond, timezone: .Some("UTC") }, true),
+    ]
+    let meta: Vec<arrow.MetadataEntry> = [
+        arrow.MetadataEntry { key: "origin", value: "blood-arrow" },
+    ]
+    let schema = arrow.Schema.with_metadata(move fields, move meta)
+
+    let bb = arrow.BooleanBuilder.with_capacity(5u64)
+    bb.append(true)
+    bb.append_null()
+    bb.append(false)
+    bb.append(true)
+    bb.append(false)
+
+    let i32b = arrow.PrimitiveBuilder.with_capacity<i32>(5u64)
+    i32b.append(std.i32.MIN)
+    i32b.append(0i32)
+    i32b.append_null()
+    i32b.append(42i32)
+    i32b.append(std.i32.MAX)
+
+    let i64b = arrow.PrimitiveBuilder.with_capacity<i64>(5u64)
+    i64b.append(std.i64.MIN)
+    i64b.append_null()
+    i64b.append(-1i64)
+    i64b.append(0i64)
+    i64b.append(std.i64.MAX)
+
+    let u32b = arrow.PrimitiveBuilder.with_capacity<u32>(5u64)
+    u32b.append(0u32)
+    u32b.append(1u32)
+    u32b.append(255u32)
+    u32b.append(65536u32)
+    u32b.append(std.u32.MAX)
+
+    let u64b = arrow.PrimitiveBuilder.with_capacity<u64>(5u64)
+    u64b.append(0u64)
+    u64b.append_null()
+    u64b.append(1234567890123u64)
+    u64b.append(42u64)
+    u64b.append(std.u64.MAX)
+
+    let f32b = arrow.PrimitiveBuilder.with_capacity<f32>(5u64)
+    f32b.append(-0.0f32)
+    f32b.append(0.0f32 / 0.0f32)
+    f32b.append_null()
+    f32b.append(1.0f32 / 0.0f32)
+    f32b.append(-2.5f32)
+
+    let f64b = arrow.PrimitiveBuilder.with_capacity<f64>(5u64)
+    f64b.append(-0.0f64)
+    f64b.append(0.0f64 / 0.0f64)
+    f64b.append(-1.0f64 / 0.0f64)
+    f64b.append_null()
+    f64b.append(3.125f64)
+
+    let sb = arrow.StringBuilder.with_capacity(5u64, 32u64)
+    sb.append("")?
+    sb.append("hello")?
+    sb.append_null()
+    sb.append("café")?
+    sb.append("blood")?
+
+    let lsb = arrow.LargeStringBuilder.with_capacity(5u64, 32u64)
+    lsb.append("large-0")
+    lsb.append_null()
+    lsb.append("")
+    lsb.append("large-3")
+    lsb.append("large-4")
+
+    let binb = arrow.BinaryBuilder.with_capacity(5u64, 16u64)
+    binb.append([0u8, 255u8, 16u8])?
+    binb.append_null()
+    binb.append([])?
+    binb.append([1u8, 2u8])?
+    binb.append([9u8])?
+
+    let fsbb = arrow.FixedSizeBinaryBuilder.with_capacity(4i32, 5u64)?
+    fsbb.append(std.bytes.of_str("abcd").view_of())?
+    fsbb.append_null()
+    fsbb.append([0u8, 1u8, 2u8, 3u8])?
+    fsbb.append(std.bytes.of_str("wxyz").view_of())?
+    fsbb.append(std.bytes.of_str("1234").view_of())?
+
+    let dtb = arrow.PrimitiveBuilder.with_capacity<i32>(5u64)
+    dtb.append(-365i32)
+    dtb.append(0i32)
+    dtb.append_null()
+    dtb.append(20000i32)
+    dtb.append(20452i32)
+
+    let tsb = arrow.PrimitiveBuilder.with_capacity<i64>(5u64)
+    tsb.append(-1_000_000i64)
+    tsb.append(0i64)
+    tsb.append(1_767_000_000_000_000i64)
+    tsb.append_null()
+    tsb.append(42i64)
+
+    let cols: Vec<arrow.Array> = [
+        bb.finish(),
+        i32b.finish(),
+        i64b.finish(),
+        u32b.finish(),
+        u64b.finish(),
+        f32b.finish(),
+        f64b.finish(),
+        sb.finish(),
+        lsb.finish(),
+        binb.finish(),
+        fsbb.finish(),
+        dtb.finish_as(.Date32)?,
+        tsb.finish_as(.Timestamp { unit: .Microsecond, timezone: .Some("UTC") })?,
+    ]
+    arrow.RecordBatch.new(move schema, move cols)?
+}
+
+priv fn make_nested_dict_blood_batch() -> arrow.RecordBatch fails { arrow.Error } {
+    let list_item = arrow.Field.new("item", .Int32, true)
+    let fsl_item = arrow.Field.new("item", .Int64, false)
+    let struct_fields: Vec<arrow.Field> = [
+        arrow.Field.new("x", .Int64, false),
+        arrow.Field.new("tag", .Utf8, true),
+    ]
+    let dict_dt = arrow.DataType.Dictionary {
+        key_type: .Int32,
+        value_type: Box.new(arrow.DataType.Utf8),
+        ordered: false,
+    }
+    let schema = arrow.Schema.new([
+        arrow.Field.new("nums", .List { item: Box.new(list_item.clone()) }, true),
+        arrow.Field.new("pair2", .FixedSizeList { item: Box.new(fsl_item.clone()), list_size: 2i32 }, false),
+        arrow.Field.new("rec", .Struct { fields: struct_fields.clone() }, true),
+        arrow.Field.new_dict("cat", move dict_dt, true, 0i64),
+    ])
+
+    // List of 3 rows: [10, null, 30], null, []
+    let lv = arrow.PrimitiveBuilder.with_capacity<i32>(3u64)
+    lv.append(10i32)
+    lv.append_null()
+    lv.append(30i32)
+    let off_b = std.bytes.Bytes.new()
+    off_b.push_u32_le(0u32)
+    off_b.push_u32_le(3u32)
+    off_b.push_u32_le(3u32)
+    off_b.push_u32_le(3u32)
+    let lnb = arrow.NullBuilder.with_capacity(3u64)
+    lnb.append_valid()
+    lnb.append_null()
+    lnb.append_valid()
+    let list_arr = arrow.Array.List(arrow.ListArray.from_parts(
+        move list_item,
+        false,
+        arrow.Buffer.from_bytes(move off_b),
+        lv.finish(),
+        lnb.finish(),
+        0u64,
+        3u64,
+    )?)
+
+    // FixedSizeList(2) of 3 rows: [1,2], [3,4], [5,6]
+    let fsl_vals = arrow.Array.from_i64s([1i64, 2i64, 3i64, 4i64, 5i64, 6i64])
+    let fsl_arr = arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(
+        move fsl_item,
+        2i32,
+        move fsl_vals,
+        arrow.NullBuffer.none(3u64),
+        0u64,
+        3u64,
+    )?)
+
+    // Struct of 3 rows with row 1 null
+    let sx = arrow.Array.from_i64s([10i64, 20i64, 30i64])
+    let stag = arrow.Array.from_str_options([.Some("a"), .None, .Some("c")])?
+    let snb = arrow.NullBuilder.with_capacity(3u64)
+    snb.append_valid()
+    snb.append_null()
+    snb.append_valid()
+    let struct_arr = arrow.Array.Struct(arrow.StructArray.from_parts(
+        move struct_fields,
+        [move sx, move stag],
+        snb.finish(),
+        3u64,
+    )?)
+
+    // Dictionary<Int32, Utf8>: ["alpha", null, "beta"]
+    let dkb = arrow.PrimitiveBuilder.with_capacity<i32>(3u64)
+    dkb.append(0i32)
+    dkb.append_null()
+    dkb.append(1i32)
+    let dk_arr = match dkb.finish() {
+        .Primitive(p) => p,
+        _ => fail arrow.Error.TypeMismatch,
+    }
+    let dv = arrow.Array.from_strs(["alpha", "beta"])?
+    let dict_arr = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(
+        .Int32,
+        false,
+        move dk_arr,
+        move dv,
+    )?)
+
+    arrow.RecordBatch.new(move schema, [move list_arr, move fsl_arr, move struct_arr, move dict_arr])?
+}
+
+priv fn flat_expected_types() -> Vec<str> {
+    [
+        "Boolean",
+        "Int32",
+        "Int64",
+        "UInt32",
+        "UInt64",
+        "Float32",
+        "Float64",
+        "Utf8",
+        "LargeUtf8",
+        "Binary",
+        "FixedSizeBinary(4)",
+        "Date32",
+        "Timestamp(Microsecond,tz=UTC)",
+    ]
+}
+
+priv fn case_blood_to_rs_stream_flat(mut worker: OracleWorker) -> interop.CaseResult {
+    let id = "arrow-blood-to-rs-stream-flat"
+    let batch = make_flat_blood_batch() catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "make_flat_blood_batch failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    // Derive sliced expectation from the UNSLICED batch before slicing.
+    let orig_expected = extract_expected_batch(batch)
+    let sliced_expected = slice_expected_batch(orig_expected, 1u64, 3u64)
+    let sliced = batch.slice(1u64, 3u64) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "batch.slice failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    let meta: Vec<KvPair> = [KvPair { key: "origin", value: "blood-arrow" }]
+    let types = flat_expected_types()
+    let expected_batches: Vec<ExpectedArrowBatch> = [move orig_expected, move sliced_expected]
+    let aligns: [u64; 2] = [8u64, 64u64]
+    for ai in 0u64..aligns.len() {
+        let align = aligns[ai]
+        let opts = arrow.IpcWriteOptions { alignment: align, compression: .None }
+        let batches: Vec<arrow.RecordBatch> = []
+        batches.push(batch.slice(0u64, batch.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "clone slice failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
+        batches.push(sliced.slice(0u64, sliced.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "clone slice2 failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
+        let bytes = arrow.write_stream_with(batch.schema().clone(), batches.view_of(), opts) catch {
+            err => return interop.CaseResult { id, outcome: .Divergence, detail: "write_stream_with(align=${align}) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+        }
+        if verify_expected_batches_vs_oracle(mut worker, "stream", meta.view_of(), types.view_of(), expected_batches.view_of(), bytes.view_of()) is .Some(m) {
+            return interop.CaseResult { id, outcome: .Divergence, detail: "align=${align}: ${m.detail}", oracle_ref: ARROW_ORACLE_REF }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "13 flat Arrow types (schema + metadata + unsliced-derived slice rows + align 8/64) verified by arrow-rs StreamReader",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}
+
+priv fn case_blood_to_rs_file_compressed(mut worker: OracleWorker) -> interop.CaseResult {
+    let id = "arrow-blood-to-rs-file-compressed"
+    let batch = make_flat_blood_batch() catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "batch build failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    let expected_batches: Vec<ExpectedArrowBatch> = [extract_expected_batch(batch)]
+    let meta: Vec<KvPair> = [KvPair { key: "origin", value: "blood-arrow" }]
+    let types = flat_expected_types()
+    let codecs: [arrow.IpcCompression; 3] = [.None, .Lz4Frame, .Zstd]
+    for ci in 0u64..codecs.len() {
+        let comp = codecs[ci]
+        let opts = arrow.IpcWriteOptions { alignment: 64u64, compression: comp }
+        let batches: Vec<arrow.RecordBatch> = []
+        batches.push(batch.slice(0u64, batch.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "slice failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
+        let bytes = arrow.write_file_with(batch.schema().clone(), batches.view_of(), opts) catch {
+            err => return interop.CaseResult { id, outcome: .Divergence, detail: "write_file_with(${comp}) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+        }
+        if verify_expected_batches_vs_oracle(mut worker, "file", meta.view_of(), types.view_of(), expected_batches.view_of(), bytes.view_of()) is .Some(m) {
+            return interop.CaseResult { id, outcome: .Divergence, detail: "compression=${comp}: ${m.detail}", oracle_ref: ARROW_ORACLE_REF }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "Feather v2 FileWriter (None/Lz4Frame/Zstd, align=64, schema + metadata + cells) verified by arrow-rs FileReader",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}
+
+priv fn case_blood_to_rs_nested_dict(mut worker: OracleWorker) -> interop.CaseResult {
+    let id = "arrow-blood-to-rs-nested-dict"
+    let batch = make_nested_dict_blood_batch() catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested batch build failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    // Derive all expected batches from the UNSLICED batch before slicing.
+    let orig_exp = extract_expected_batch(batch)
+    let empty_exp = slice_expected_batch(orig_exp, 0u64, 0u64)
+    let slice1_exp = slice_expected_batch(orig_exp, 1u64, 2u64)
+    let slice2_exp = slice_expected_batch(orig_exp, 1u64, 2u64)
+    let expected_batches: Vec<ExpectedArrowBatch> = [move orig_exp, move empty_exp, move slice1_exp, move slice2_exp]
+    let no_meta: Vec<KvPair> = []
+    let nested_types: Vec<str> = [
+        "List(Int32)",
+        "FixedSizeList(Int64,2)",
+        "Struct(x:Int64,tag:Utf8)",
+        "Dictionary(Int32,Utf8)",
+    ]
+
+    let sliced = batch.slice(1u64, 2u64) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested slice(1,2) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    let zero_copy_sliced = (batch.slice(0u64, 3u64) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested clone failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }).into_slice(1u64, 2u64) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested into_slice(1,2) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    let empty_new_dict = arrow.RecordBatch.new_empty(batch.schema().to_owned()) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested new_empty failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    let empty_same_dict = batch.slice(0u64, 0u64) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested slice(0,0) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+
+    // Stream format allows dictionary replacement across batches (empty_new_dict replaces dict_id=0).
+    let batches_stream: Vec<arrow.RecordBatch> = []
+    batches_stream.push(batch.slice(0u64, batch.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "slice failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
+    batches_stream.push(move empty_new_dict)
+    batches_stream.push(sliced.slice(0u64, sliced.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "sliced clone failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
+    batches_stream.push(zero_copy_sliced.slice(0u64, zero_copy_sliced.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "zcs clone failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
+
+    let sbytes = arrow.write_stream_with(batch.schema().clone(), batches_stream.view_of(), arrow.IpcWriteOptions { alignment: 8u64, compression: .Zstd }) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested write_stream failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    if verify_expected_batches_vs_oracle(mut worker, "stream", no_meta.view_of(), nested_types.view_of(), expected_batches.view_of(), sbytes.view_of()) is .Some(m) {
+        return interop.CaseResult { id, outcome: .Divergence, detail: "stream: ${m.detail}", oracle_ref: ARROW_ORACLE_REF }
+    }
+
+    // File format (Feather v2) forbids dictionary replacement; reuse batch's dictionary via slice(0,0).
+    let batches_file: Vec<arrow.RecordBatch> = []
+    batches_file.push(batch.slice(0u64, batch.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "file slice failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
+    batches_file.push(move empty_same_dict)
+    batches_file.push(move sliced)
+    batches_file.push(move zero_copy_sliced)
+
+    let fbytes = arrow.write_file_with(batch.schema().clone(), batches_file.view_of(), arrow.IpcWriteOptions { alignment: 64u64, compression: .Lz4Frame }) catch {
+        err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested write_file failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+    }
+    if verify_expected_batches_vs_oracle(mut worker, "file", no_meta.view_of(), nested_types.view_of(), expected_batches.view_of(), fbytes.view_of()) is .Some(m) {
+        return interop.CaseResult { id, outcome: .Divergence, detail: "file: ${m.detail}", oracle_ref: ARROW_ORACLE_REF }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "List + FixedSizeList + Struct + Dictionary (full + 0-row + slice + zero-copy into_slice offset=1, unsliced-derived) round-tripped in Stream(Zstd) & File(Lz4Frame)",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}
+
+priv fn verify_rs_bytes_decoded_by_blood(
+    mut worker: OracleWorker,
+    spec: ArrowWriteSpec,
+) -> Option<str> {
+    let raw = match worker.write_arrow_ipc(spec) {
+        .Ok(b) => b,
+        .Err(e) => return .Some("arrow-rs write_arrow_ipc failed: ${e}"),
+    }
+    let oracle_truth = match worker.read_arrow_ipc(spec.format, raw.view_of()) {
+        .Ok(r) => r,
+        .Err(e) => return .Some("arrow-rs self-read failed: ${e}"),
+    }
+    let decoded = if spec.format == "stream" {
+        arrow.read_stream(raw.view_of()) catch {
+            err => return .Some("Blood arrow.read_stream(${spec.codec}/${spec.profile}) failed: ${err}"),
+        }
+    } else {
+        arrow.read_file(raw.view_of()) catch {
+            err => return .Some("Blood arrow.read_file(${spec.codec}/${spec.profile}) failed: ${err}"),
+        }
+    }
+    let (blood_schema, blood_batches) = move decoded
+    if blood_schema.num_fields() != oracle_truth.field_names.len() {
+        return .Some("schema field count mismatch: blood=${blood_schema.num_fields()} oracle=${oracle_truth.field_names.len()}")
+    }
+    for fi in 0u64..oracle_truth.field_names.len() {
+        if blood_schema.fields[fi].name != oracle_truth.field_names[fi] {
+            return .Some("schema field ${fi} name mismatch: blood='${blood_schema.fields[fi].name}' oracle='${oracle_truth.field_names[fi]}'")
+        }
+        let got_type = format_arrow_data_type(blood_schema.fields[fi].data_type)
+        if fi < oracle_truth.field_types.len() && got_type != oracle_truth.field_types[fi] {
+            return .Some("schema field ${fi} ('${blood_schema.fields[fi].name}') type mismatch: blood='${got_type}' oracle='${oracle_truth.field_types[fi]}'")
+        }
+    }
+    for kv in oracle_truth.schema_metadata {
+        let found = for bm in blood_schema.metadata {
+            if bm.key == kv.key && bm.value == kv.value { break true }
+        } else { false }
+        if !found {
+            return .Some("Blood schema missing oracle metadata ${kv.key}=${kv.value}")
+        }
+    }
+    if blood_batches.len() != oracle_truth.batches.len() {
+        return .Some("batch count mismatch: blood=${blood_batches.len()} oracle=${oracle_truth.batches.len()}")
+    }
+    for bi in 0u64..blood_batches.len() {
+        let bb = blood_batches[bi]
+        let ob = oracle_truth.batches[bi]
+        if bb.num_rows() != ob.num_rows || bb.num_columns() != ob.columns.len() {
+            return .Some("batch ${bi} shape mismatch")
+        }
+        for ci in 0u64..bb.num_columns() {
+            let got: Vec<str> = Vec.with_capacity(bb.num_rows())
+            for r in 0u64..bb.num_rows() {
+                got.push(format_arrow_cell(bb.column(ci), r))
+            }
+            if diff_column_cells(ob.columns[ci].name, ob.columns[ci].cells.view_of(), got.view_of()) is .Some(diff) {
+                return .Some("batch ${bi} ${diff}")
+            }
+        }
+    }
+    // Also exercise zero-copy BatchLayout on uncompressed flat streams.
+    if spec.format == "stream" && spec.codec == "none" && spec.profile == "flat" {
+        let sr = arrow.StreamReader.new(raw.view_of()) catch {
+            err => return .Some("StreamReader.new failed: ${err}"),
+        }
+        let layout_opt = sr.next_layout(raw.view_of()) catch {
+            err => return .Some("StreamReader.next_layout failed: ${err}"),
+        }
+        let .Some(layout) = move layout_opt else {
+            return .Some("StreamReader.next_layout returned None")
+        }
+        let pv = layout.primitive_view(raw.view_of(), 2u64) catch {
+            err => return .Some("layout.primitive_view(i64) failed: ${err}"),
+        }
+        if pv.len() != 4u64 || pv.i64_at(0u64) != std.i64.MIN || pv.is_valid(1u64) || pv.i64_at(2u64) != -42i64 {
+            return .Some("zero-copy BatchLayout i64 view values disagreed with arrow-rs")
+        }
+    }
+    .None
+}
+
+priv fn case_rs_to_blood_stream_flat(mut worker: OracleWorker) -> interop.CaseResult {
+    let id = "arrow-rs-to-blood-stream-flat"
+    let codecs: [str; 3] = ["none", "lz4", "zstd"]
+    for ci in 0u64..codecs.len() {
+        let spec = ArrowWriteSpec { format: "stream", codec: codecs[ci].clone(), alignment: 64u64, profile: "flat" }
+        if verify_rs_bytes_decoded_by_blood(mut worker, spec) is .Some(msg) {
+            return interop.CaseResult { id, outcome: .Divergence, detail: "codec=${codecs[ci]}: ${msg}", oracle_ref: ARROW_ORACLE_REF }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "arrow-rs StreamWriter (none/lz4/zstd, align=64, 11 flat types incl. Decimal128/NaN/-0.0) decoded by Blood read_stream + zero-copy BatchLayout",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}
+
+priv fn case_rs_to_blood_file_compressed(mut worker: OracleWorker) -> interop.CaseResult {
+    let id = "arrow-rs-to-blood-file-compressed"
+    let codecs: [str; 3] = ["none", "lz4", "zstd"]
+    for ci in 0u64..codecs.len() {
+        let spec = ArrowWriteSpec { format: "file", codec: codecs[ci].clone(), alignment: 64u64, profile: "flat" }
+        if verify_rs_bytes_decoded_by_blood(mut worker, spec) is .Some(msg) {
+            return interop.CaseResult { id, outcome: .Divergence, detail: "codec=${codecs[ci]}: ${msg}", oracle_ref: ARROW_ORACLE_REF }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "arrow-rs FileWriter Feather v2 (none/lz4/zstd, align=64) decoded bit-exact by Blood read_file",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}
+
+priv fn case_rs_to_blood_nested_dict(mut worker: OracleWorker) -> interop.CaseResult {
+    let id = "arrow-rs-to-blood-nested-dict"
+    let formats: [str; 2] = ["stream", "file"]
+    let codecs: [str; 3] = ["none", "lz4", "zstd"]
+    for fi in 0u64..formats.len() {
+        for ci in 0u64..codecs.len() {
+            let spec = ArrowWriteSpec {
+                format: formats[fi].clone(),
+                codec: codecs[ci].clone(),
+                alignment: 8u64,
+                profile: "nested_dict",
+            }
+            if verify_rs_bytes_decoded_by_blood(mut worker, spec) is .Some(msg) {
+                return interop.CaseResult {
+                    id,
+                    outcome: .Divergence,
+                    detail: "format=${formats[fi]} codec=${codecs[ci]}: ${msg}",
+                    oracle_ref: ARROW_ORACLE_REF,
+                }
+            }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "arrow-rs List/Struct/Dictionary across Stream & File (none/lz4/zstd) decoded bit-exact by Blood",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}
+
+/// Run the full Arrow IPC external-oracle suite (bidirectional matrix + seeded `std.Tape` fuzzer).
+pub fn run_arrow_suite(
+    mut worker: OracleWorker,
+    bin_path: str,
+    meta: interop.SuiteMeta,
+    seed: u64,
+    trials: u64,
+) -> interop.SuiteReport
+    needs { std.sys.Process }
+{
+    let cases: Vec<interop.CaseResult> = []
+    cases.push(case_blood_to_rs_stream_flat(mut worker))
+    cases.push(case_blood_to_rs_file_compressed(mut worker))
+    cases.push(case_blood_to_rs_nested_dict(mut worker))
+    cases.push(case_rs_to_blood_stream_flat(mut worker))
+    cases.push(case_rs_to_blood_file_compressed(mut worker))
+    cases.push(case_rs_to_blood_nested_dict(mut worker))
+    cases.push(case_arrow_diff_fuzz(mut worker, bin_path, seed, trials))
+    interop.SuiteReport.from_cases(meta, move cases)
+}

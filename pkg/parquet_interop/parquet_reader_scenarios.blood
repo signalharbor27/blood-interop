@@ -1,0 +1,120 @@
+/// External-oracle Parquet reader parity scenarios verifying Blood's `parquet` reader
+/// (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`)
+/// against files written by pinned Apache `parquet-rs`.
+namespace parquet_interop
+
+priv fn check_blood_reader_against_truth(bytes: [u8], truth: ParquetFlatTruth) -> Option<str> {
+    let meta = parquet.read_metadata_slice(bytes) catch {
+        err => return .Some("read_metadata_slice failed: ${err}"),
+    }
+    let k_res = parquet.sum_column_slice(bytes, meta, 0u64) catch {
+        err => return .Some("sum_column_slice(k) failed: ${err}"),
+    }
+    if k_res.count != truth.k_count || k_res.nulls != truth.k_nulls || i128_to_decimal(k_res.sum) != truth.k_sum {
+        return .Some("k sum mismatch: got count=${k_res.count} nulls=${k_res.nulls} sum=${i128_to_decimal(k_res.sum)} want ${truth.k_count}/${truth.k_nulls}/${truth.k_sum}")
+    }
+    let v_res = parquet.sum_column_slice(bytes, meta, 1u64) catch {
+        err => return .Some("sum_column_slice(v) failed: ${err}"),
+    }
+    if v_res.count != truth.v_count || v_res.nulls != truth.v_nulls || i128_to_decimal(v_res.sum) != truth.v_sum {
+        return .Some("v sum mismatch: got ${i128_to_decimal(v_res.sum)} want ${truth.v_sum}")
+    }
+    let u_sum = parquet.sum_column_slice(bytes, meta, 2u64) catch {
+        err => return .Some("sum_column_slice(u) failed: ${err}"),
+    }
+    if u_sum.count != truth.u_count || u_sum.nulls != truth.u_nulls || i128_to_decimal(u_sum.sum) != truth.u_sum {
+        return .Some("u sum mismatch: got ${i128_to_decimal(u_sum.sum)} want ${truth.u_sum}")
+    }
+    let u_st = parquet.stats_column_slice(bytes, meta, 2u64) catch {
+        err => return .Some("stats_column_slice(u) failed: ${err}"),
+    }
+    if u_st.has_uint != truth.u_has_bounds || (truth.u_has_bounds && (u_st.min_uint != truth.u_min || u_st.max_uint != truth.u_max)) {
+        return .Some("u stats mismatch: got ${u_st.min_uint}..${u_st.max_uint} want ${truth.u_min}..${truth.u_max}")
+    }
+    let d_st = parquet.stats_column_slice(bytes, meta, 3u64) catch {
+        err => return .Some("stats_column_slice(d) failed: ${err}"),
+    }
+    if d_st.count != truth.d_count || d_st.nulls != truth.d_nulls {
+        return .Some("d count/nulls mismatch")
+    }
+    if d_st.has_float != truth.d_has_bounds {
+        return .Some("d has_float mismatch")
+    }
+    if truth.d_has_bounds {
+        let got_min = fmt_u64_hex16(d_st.min_float.to_bits())
+        let got_max = fmt_u64_hex16(d_st.max_float.to_bits())
+        if got_min != truth.d_min_bits || got_max != truth.d_max_bits {
+            return .Some("d bounds mismatch: got ${got_min}..${got_max} want ${truth.d_min_bits}..${truth.d_max_bits}")
+        }
+    }
+    let s_st = parquet.stats_column_slice(bytes, meta, 4u64) catch {
+        err => return .Some("stats_column_slice(s) failed: ${err}"),
+    }
+    if s_st.count != truth.s_count || s_st.nulls != truth.s_nulls {
+        return .Some("s count/nulls mismatch")
+    }
+    let preds: Vec<parquet.Predicate> = [
+        parquet.Predicate { col_index: 0u64, op: .Eq, value: .Int { v: truth.filter_eq_k } },
+    ]
+    let sum_cols: Vec<u64> = [1u64]
+    let fs = parquet.filter_sum_slice(bytes, meta, preds, sum_cols) catch {
+        err => return .Some("filter_sum_slice failed: ${err}"),
+    }
+    if fs.count != truth.filter_matched || fs.has_val[0u64] != truth.filter_v_has_val || i128_to_decimal(fs.sums[0u64]) != truth.filter_v_sum {
+        return .Some("filter_sum mismatch: got count=${fs.count} has=${fs.has_val[0u64]} sum=${i128_to_decimal(fs.sums[0u64])} want ${truth.filter_matched}/${truth.filter_v_has_val}/${truth.filter_v_sum}")
+    }
+    .None
+}
+
+priv fn case_reader_vs_parquet_rs(mut worker: OracleWorker) -> interop.CaseResult {
+    let id = "parquet-reader-vs-parquet-rs"
+    let rows: Vec<FlatParquetRowReq> = [
+        FlatParquetRowReq { k: .Some(1i32), v: .Some(-100i64), u: .Some(std.u64.MAX), d: .Some(-2.5f64), s: .Some("alpha") },
+        FlatParquetRowReq { k: .None, v: .Some(42i64), u: .None, d: .Some(0.0f64), s: .None },
+        FlatParquetRowReq { k: .Some(1i32), v: .Some(500i64), u: .Some(0u64), d: .Some(12.25f64), s: .Some("zeta") },
+        FlatParquetRowReq { k: .Some(2i32), v: .None, u: .Some(123456789u64), d: .None, s: .Some("mid") },
+        FlatParquetRowReq { k: .Some(1i32), v: .Some(std.i64.MAX / 4i64), u: .Some(99u64), d: .Some(100.5f64), s: .Some("beta") },
+        FlatParquetRowReq { k: .Some(-3i32), v: .Some(std.i64.MIN / 4i64), u: .Some(1u64), d: .Some(-99.5f64), s: .Some("gamma") },
+    ]
+    let codecs: [str; 4] = ["uncompressed", "snappy", "gzip", "zstd"]
+    for ci in 0u64..codecs.len() {
+        let codec = codecs[ci]
+        for mode in 0u64..3u64 {
+            let v2 = mode == 1u64
+            let delta = mode == 2u64
+            let dict = mode == 0u64
+            let spec = FlatParquetSpec {
+                codec: codec.clone(),
+                data_page_v2: v2,
+                dictionary: dict,
+                delta_encoding: delta,
+                filter_eq_k: 1i64,
+            }
+            let out = match worker.write_parquet_flat(spec, rows.clone()) {
+                .Ok(o) => o,
+                .Err(e) => {
+                    return interop.CaseResult {
+                        id,
+                        outcome: .OracleBug,
+                        detail: "parquet-rs write_parquet_flat(${codec}, v2=${v2}, delta=${delta}) failed: ${e}",
+                        oracle_ref: PARQUET_ORACLE_REF,
+                    }
+                }
+            }
+            if check_blood_reader_against_truth(out.bytes.view_of(), out.truth) is .Some(err) {
+                return interop.CaseResult {
+                    id,
+                    outcome: .Divergence,
+                    detail: "codec=${codec} v2=${v2} delta=${delta}: ${err}",
+                    oracle_ref: PARQUET_ORACLE_REF,
+                }
+            }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "12 parquet-rs matrix files (4 codecs x V1-dict / V2 / DELTA_BINARY_PACKED) verified against Blood reader sum/stats/filter_sum",
+        oracle_ref: PARQUET_ORACLE_REF,
+    }
+}

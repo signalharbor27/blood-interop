@@ -481,9 +481,19 @@ func grpcGoVersion() string {
 }
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:0", "loopback listen address")
+	addr := flag.String("addr", "127.0.0.1:0", "loopback listen address (server mode)")
 	watchStdin := flag.Bool("watch-stdin", false, "exit immediately when stdin closes (parent death / SIGINT reaper)")
+	clientMode := flag.Bool("client", false, "run grpc-go client suite against --target instead of serving")
+	target := flag.String("target", "", "host:port target for --client mode")
 	flag.Parse()
+
+	if *clientMode {
+		if *target == "" {
+			fmt.Fprintln(os.Stderr, "--target is required with --client")
+			os.Exit(2)
+		}
+		os.Exit(runClientCLI(*target))
+	}
 
 	lis, err := net.Listen("tcp", *addr)
 	if err != nil {

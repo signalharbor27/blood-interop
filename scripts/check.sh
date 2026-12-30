@@ -40,7 +40,7 @@ done
 
 echo "==> Blood check & lint (lexicon enabled, zero warnings)"
 blood check
-blood lint pkg/interop/ apps/blood-interop/ pkg/grpc_interop/scenarios.blood pkg/grpc_interop/grpc_interop_tests.blood
+blood lint pkg/interop/ pkg/parquet_interop/ apps/blood-interop/ pkg/grpc_interop/scenarios.blood pkg/grpc_interop/server.blood pkg/grpc_interop/grpc_interop_tests.blood
 
 echo "==> Blood unit tests (native + BLOOD_RT_SCRUB=1)"
 blood test --engine native
@@ -49,8 +49,11 @@ BLOOD_RT_SCRUB=1 blood test --engine native
 echo "==> Go grpc-go oracle self-verification & build"
 (cd oracles/grpc-go && go test ./... && go build -o ../../target/grpc-go-oracle .)
 
-echo "==> Build blood-interop CLI binary"
+echo "==> Rust parquet-arrow-rs oracle self-verification & build"
 mkdir -p target
+(cd oracles/parquet-arrow-rs && cargo test --locked && cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
+
+echo "==> Build blood-interop CLI binary"
 blood build --dev blood_interop.main -o target/blood-interop
 
 echo "ok: blood-interop check gate passed"

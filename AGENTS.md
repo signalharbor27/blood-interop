@@ -6,12 +6,14 @@ External-oracle conformance and differential test harnesses for pure-Blood packa
 
 | Path | Role | Authority |
 |---|---|---|
-| `pkg/interop/` | Canonical conformance model (`Outcome`, `CaseResult`, `SuiteReport`), pre-publication redaction gate, JSON/Markdown renderers | pure (`caps: []`) |
-| `pkg/grpc_interop/` | Generated `bproto --grpc` client/types (`proto/interop/v1/interop.proto`) and cleartext `h2c` interop scenarios over `pkg/grpc` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `apps/blood-interop/` | CLI entrypoint (`blood_interop.main`, `@derive(cli.Command)`) spawning pinned external oracle servers and emitting reports | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
-| `oracles/grpc-go/` | Pinned `grpc-go` cleartext `h2c` reference server with independent `dynamicpb` self-tests | Go 1.26+ |
+| `pkg/interop/` | Canonical conformance model (`Outcome`, `CaseResult`, `SuiteReport`), fail-closed pre-publication redaction gate, JSON/Markdown renderers | pure (`caps: []`) |
+| `pkg/grpc_interop/` | Generated `bproto --grpc` client/server stubs (`proto/interop/v1/interop.proto`), cleartext `h2c` client scenarios, and Blood `grpc.ServerConnection` target | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC bidirectional conformance and `std.Tape` + `ShrinkCursor` differential fuzzers | `Process` (canonical/diff helpers pure `caps: []`) |
+| `apps/blood-interop/` | CLI entrypoint (`blood_interop.main`, `@derive(cli.Command)`) running `grpc`, `grpc-server`, `parquet`, and `arrow` suites | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
+| `oracles/grpc-go/` | Pinned `grpc-go v1.86.0` cleartext `h2c` reference server & client with `dynamicpb` self-tests | Go 1.26+ |
+| `oracles/parquet-arrow-rs/` | Pinned Apache `parquet 60.3.0` (with `crc`) + `arrow-ipc 60.3.0` (`lz4`, `zstd`) persistent NDJSON oracle with self-tests | Rust 1.88+ |
 | `proto/` | Source `.proto` contracts shared by `bproto --grpc` and external oracles | data |
-| `scripts/check.sh` | Single local gate (hygiene, `blood check`, `blood lint`, `blood test --engine native`, `BLOOD_RT_SCRUB=1`, Go oracle tests) | POSIX `sh` |
+| `scripts/check.sh` | Single local gate (hygiene, `blood check`, `blood lint`, `blood test --engine native`, `BLOOD_RT_SCRUB=1`, Go & Rust oracle self-tests) | POSIX `sh` |
 
 ## Invariants
 

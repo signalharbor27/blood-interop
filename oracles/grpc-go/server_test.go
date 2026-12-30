@@ -267,4 +267,19 @@ func TestOracleSelfVerification(t *testing.T) {
 			t.Fatalf("Close failed: %v", err)
 		}
 	})
+
+	t.Run("client_suite_passes_against_own_server", func(t *testing.T) {
+		out, err := runClientSuiteAgainst(addr)
+		if err != nil {
+			t.Fatalf("runClientSuiteAgainst: %v", err)
+		}
+		if len(out.Cases) != 14 {
+			t.Fatalf("expected 14 cases, got %d", len(out.Cases))
+		}
+		for _, c := range out.Cases {
+			if c.Outcome != "pass" {
+				t.Fatalf("self-client case %s failed: %s (%s)", c.ID, c.Outcome, c.Detail)
+			}
+		}
+	})
 }

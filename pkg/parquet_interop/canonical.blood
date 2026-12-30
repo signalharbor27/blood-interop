@@ -1,0 +1,257 @@
+/// Pure (`caps: []`) canonical formatting, IEEE-754 bit encoding, two's-complement decimal
+/// encoding, and mismatch comparison helpers for Parquet and Arrow IPC differential checks.
+namespace parquet_interop
+
+/// Format a 32-bit float as `"f32:<8 lowercase hex digits>"` (bit-exact for `-0.0` and `NaN`).
+pub fn fmt_f32_bits(v: f32) -> str {
+    let b: u32 = v.to_bits()
+    let raw: [u8; 4] = [
+        ((b >> 24u32) & 0xffu32).to_u8(),
+        ((b >> 16u32) & 0xffu32).to_u8(),
+        ((b >> 8u32) & 0xffu32).to_u8(),
+        (b & 0xffu32).to_u8(),
+    ]
+    "f32:${std.enc.hex_str(raw)}"
+}
+
+/// Format a 64-bit float as `"f64:<16 lowercase hex digits>"` (bit-exact for `-0.0` and `NaN`).
+pub fn fmt_f64_bits(v: f64) -> str {
+    let b: u64 = v.to_bits()
+    let raw: [u8; 8] = [
+        ((b >> 56u64) & 0xffu64).to_u8(),
+        ((b >> 48u64) & 0xffu64).to_u8(),
+        ((b >> 40u64) & 0xffu64).to_u8(),
+        ((b >> 32u64) & 0xffu64).to_u8(),
+        ((b >> 24u64) & 0xffu64).to_u8(),
+        ((b >> 16u64) & 0xffu64).to_u8(),
+        ((b >> 8u64) & 0xffu64).to_u8(),
+        (b & 0xffu64).to_u8(),
+    ]
+    "f64:${std.enc.hex_str(raw)}"
+}
+
+/// Format raw 64-bit IEEE-754 bits as 16 lowercase hex characters (no prefix).
+pub fn fmt_u64_hex16(b: u64) -> str {
+    let raw: [u8; 8] = [
+        ((b >> 56u64) & 0xffu64).to_u8(),
+        ((b >> 48u64) & 0xffu64).to_u8(),
+        ((b >> 40u64) & 0xffu64).to_u8(),
+        ((b >> 32u64) & 0xffu64).to_u8(),
+        ((b >> 24u64) & 0xffu64).to_u8(),
+        ((b >> 16u64) & 0xffu64).to_u8(),
+        ((b >> 8u64) & 0xffu64).to_u8(),
+        (b & 0xffu64).to_u8(),
+    ]
+    std.enc.hex_str(raw)
+}
+
+/// Encode signed `i64` into big-endian two's-complement bytes of length `len` (for `DecimalFixed`).
+/// Sign-extends the top bytes (`0x00` for `>= 0`, `0xff` for `< 0`).
+pub fn encode_i64_be_twos(v: i64, len: u64) -> Vec<u8> {
+    let fill: u8 = if v < 0i64 { 0xffu8 } else { 0x00u8 }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let bits: u64 = v.to_u64()
+    for i in 0u64..len {
+        let from_right: u64 = len - 1u64 - i
+        if from_right >= 8u64 {
+            out.push(fill)
+        } else {
+            let shift: u64 = from_right * 8u64
+            out.push(((bits >> shift) & 0xffu64).to_u8())
+        }
+    }
+    out
+}
+
+/// Encode a `parquet.I128` as a decimal string.
+pub fn i128_to_decimal(v: parquet.I128) -> str {
+    let b = std.bytes.Bytes.new()
+    v.push_decimal(mut b)
+    b.to_str() catch {
+        std.Malformed { .. } => "0",
+    }
+}
+
+/// Encode a 128-bit signed integer `(lo, hi)` (as returned by `arrow.PrimitiveArray.decimal128_at`)
+/// as a decimal string using `parquet.I128`.
+pub fn arrow_decimal128_to_str(lo: u64, hi: i64) -> str {
+    let v = parquet.I128 { hi, lo }
+    i128_to_decimal(v)
+}
+
+/// Canonical string cell representation for a `parquet.Column` at row `r`.
+pub fn format_parquet_cell(col: parquet.Column, ct: parquet.ColumnType, r: u64) -> str {
+    if col.valid is .Some(mask) {
+        if r < mask.len() && !mask[r] {
+            return "null"
+        }
+    }
+    match col.values {
+        .Boolean(xs) => if xs[r] { "true" } else { "false" },
+        .Int32(xs) => "${xs[r]}",
+        .Int64(xs) => "${xs[r]}",
+        .Uint32(xs) => "${xs[r]}",
+        .Uint64(xs) => "${xs[r]}",
+        .Float(xs) => fmt_f32_bits(xs[r]),
+        .Double(xs) => fmt_f64_bits(xs[r]),
+        .String(xs) => match ct {
+            .String | .Json => "s:${xs[r]}",
+            _ => "b:${std.enc.hex_str(std.bytes.of_str(xs[r]).view_of())}",
+        },
+        .Binary(xs) => match ct {
+            .String | .Json => {
+                let s = std.text.from_utf8(xs[r].clone()) catch {
+                    std.Malformed { .. } => return "b:${std.enc.hex_str(xs[r].view_of())}",
+                }
+                "s:${s}"
+            }
+            _ => "b:${std.enc.hex_str(xs[r].view_of())}",
+        },
+    }
+}
+
+/// Canonical string cell representation for an `arrow.Array` at row `r`.
+pub fn format_arrow_cell(arr: arrow.Array, r: u64) -> str {
+    if arr.is_null(r) {
+        return "null"
+    }
+    match arr {
+        .Null(_) => "null",
+        .Boolean(a) => if a.value(r) { "true" } else { "false" },
+        .Primitive(a) => match a.data_type() {
+            .Int8 => "${a.i8_at(r)}",
+            .Int16 => "${a.i16_at(r)}",
+            .Int32 | .Date32 | .Time32 { .. } => "${a.i32_at(r)}",
+            .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => "${a.i64_at(r)}",
+            .UInt8 => "${a.u8_at(r)}",
+            .UInt16 => "${a.u16_at(r)}",
+            .UInt32 => "${a.u32_at(r)}",
+            .UInt64 => "${a.u64_at(r)}",
+            .Float32 => fmt_f32_bits(a.f32_at(r)),
+            .Float64 => fmt_f64_bits(a.f64_at(r)),
+            .Decimal128 { .. } => {
+                let (lo, hi) = a.decimal128_at(r)
+                arrow_decimal128_to_str(lo, hi)
+            }
+            _ => "unsupported-primitive",
+        },
+        .Binary(a) => {
+            if a.is_utf8() {
+                let s = std.text.from_utf8(a.bytes_at(r).to_vec()) catch {
+                    std.Malformed { .. } => return "b:${std.enc.hex_str(a.bytes_at(r))}",
+                }
+                "s:${s}"
+            } else {
+                "b:${std.enc.hex_str(a.bytes_at(r))}"
+            }
+        }
+        .FixedSizeBinary(a) => "b:${std.enc.hex_str(a.bytes_at(r))}",
+        .List(a) => {
+            let (start, end) = a.value_range(r)
+            let items: Vec<str> = []
+            for idx in start..end {
+                items.push(format_arrow_cell(a.values(), idx))
+            }
+            "[${join_comma(items.view_of())}]"
+        }
+        .FixedSizeList(a) => {
+            let sz = a.list_size()
+            let start = (a.offset() + r) * sz
+            let items: Vec<str> = []
+            for idx in start..(start + sz) {
+                items.push(format_arrow_cell(a.values(), idx))
+            }
+            "[${join_comma(items.view_of())}]"
+        }
+        .Struct(a) => {
+            let items: Vec<str> = []
+            for ci in 0u64..a.num_fields() {
+                items.push(format_arrow_cell(a.column(ci), r))
+            }
+            "{${join_comma(items.view_of())}}"
+        }
+        .Dictionary(a) => {
+            let k = a.key_index(r)
+            format_arrow_cell(a.values(), k)
+        }
+    }
+}
+
+priv fn join_comma(parts: [str]) -> str {
+    let out = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Canonical Arrow `DataType` string matching `oracles/parquet-arrow-rs` `format_arrow_type`.
+pub fn format_arrow_data_type(dt: arrow.DataType) -> str {
+    match dt {
+        .Null => "Null",
+        .Boolean => "Boolean",
+        .Int8 => "Int8",
+        .Int16 => "Int16",
+        .Int32 => "Int32",
+        .Int64 => "Int64",
+        .UInt8 => "UInt8",
+        .UInt16 => "UInt16",
+        .UInt32 => "UInt32",
+        .UInt64 => "UInt64",
+        .Float32 => "Float32",
+        .Float64 => "Float64",
+        .Utf8 => "Utf8",
+        .LargeUtf8 => "LargeUtf8",
+        .Binary => "Binary",
+        .LargeBinary => "LargeBinary",
+        .FixedSizeBinary { byte_width } => "FixedSizeBinary(${byte_width})",
+        .Date32 => "Date32",
+        .Date64 => "Date64",
+        .Time32 { unit } => "Time32(${format_arrow_time_unit(unit)})",
+        .Time64 { unit } => "Time64(${format_arrow_time_unit(unit)})",
+        .Timestamp { unit, timezone } => match timezone {
+            .Some(tz) => "Timestamp(${format_arrow_time_unit(unit)},tz=${tz})",
+            .None => "Timestamp(${format_arrow_time_unit(unit)})",
+        },
+        .Duration { unit } => "Duration(${format_arrow_time_unit(unit)})",
+        .Decimal128 { precision, scale } => "Decimal128(${precision},${scale})",
+        .List { item } => "List(${format_arrow_data_type(item.view().data_type)})",
+        .LargeList { item } => "LargeList(${format_arrow_data_type(item.view().data_type)})",
+        .FixedSizeList { item, list_size } => "FixedSizeList(${format_arrow_data_type(item.view().data_type)},${list_size})",
+        .Struct { fields } => {
+            let parts: Vec<str> = Vec.with_capacity(fields.len())
+            for f in fields {
+                parts.push("${f.name}:${format_arrow_data_type(f.data_type)}")
+            }
+            "Struct(${join_comma(parts.view_of())})"
+        }
+        .Dictionary { key_type, value_type, .. } => {
+            "Dictionary(${format_arrow_data_type(key_type.to_data_type())},${format_arrow_data_type(value_type.view())})"
+        }
+    }
+}
+
+priv fn format_arrow_time_unit(u: arrow.TimeUnit) -> str {
+    match u {
+        .Second => "Second",
+        .Millisecond => "Millisecond",
+        .Microsecond => "Microsecond",
+        .Nanosecond => "Nanosecond",
+    }
+}
+
+/// Compare two canonical cell columns and return `.Some(diff)` on the first mismatch.
+pub fn diff_column_cells(col_name: str, expected: [str], actual: [str]) -> Option<str> {
+    if expected.len() != actual.len() {
+        return .Some("col '${col_name}' row count mismatch: expected=${expected.len()} actual=${actual.len()}")
+    }
+    for i in 0u64..expected.len() {
+        if expected[i] != actual[i] {
+            return .Some("col '${col_name}' row ${i} mismatch: expected='${expected[i]}' actual='${actual[i]}'")
+        }
+    }
+    .None
+}

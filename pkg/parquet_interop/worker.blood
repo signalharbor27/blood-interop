@@ -1,0 +1,384 @@
+/// Persistent NDJSON RPC client over `std.sys.IoChild` for the pinned Rust
+/// Apache `parquet-rs` / `arrow-rs` oracle worker (`parquet-arrow-rs`).
+namespace parquet_interop
+
+@derive(std.Json)
+pub struct KvPair {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct ParquetColStats {
+    pub row_group: u64,
+    pub col_name: str,
+    pub has_stats: bool,
+    pub null_count: Option<u64>,
+    pub min_hex: str,
+    pub max_hex: str,
+    pub min_exact: Option<bool>,
+    pub max_exact: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct CanonicalColumn {
+    pub name: str,
+    pub type_label: str,
+    pub cells: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ParquetChunkMeta {
+    pub row_group: u64,
+    pub col_name: str,
+    pub codec: str,
+    pub encodings: Vec<str>,
+    pub has_dict_page: bool,
+    pub num_data_pages: u64,
+    pub pages_with_crc: u64,
+    pub total_pages: u64,
+}
+
+@derive(std.Json)
+pub struct ParquetReadResult {
+    pub num_rows: u64,
+    pub num_row_groups: u64,
+    pub created_by: str,
+    pub kv_metadata: Vec<KvPair>,
+    pub columns: Vec<CanonicalColumn>,
+    pub stats: Vec<ParquetColStats>,
+    pub chunks: Vec<ParquetChunkMeta>,
+}
+
+@derive(std.Json)
+pub struct ParquetFlatTruth {
+    pub num_rows: u64,
+    pub k_count: u64,
+    pub k_nulls: u64,
+    pub k_sum: str,
+    pub v_count: u64,
+    pub v_nulls: u64,
+    pub v_sum: str,
+    pub u_count: u64,
+    pub u_nulls: u64,
+    pub u_sum: str,
+    pub u_has_bounds: bool,
+    pub u_min: u64,
+    pub u_max: u64,
+    pub d_count: u64,
+    pub d_nulls: u64,
+    pub d_has_bounds: bool,
+    pub d_min_bits: str,
+    pub d_max_bits: str,
+    pub s_count: u64,
+    pub s_nulls: u64,
+    pub s_min: str,
+    pub s_max: str,
+    pub filter_eq_k: i64,
+    pub filter_matched: u64,
+    pub filter_v_has_val: bool,
+    pub filter_v_sum: str,
+}
+
+@derive(std.Json)
+pub struct ArrowBatchCanonical {
+    pub num_rows: u64,
+    pub columns: Vec<CanonicalColumn>,
+}
+
+@derive(std.Json)
+pub struct ArrowReadResult {
+    pub schema_metadata: Vec<KvPair>,
+    pub field_names: Vec<str>,
+    pub field_types: Vec<str>,
+    pub batches: Vec<ArrowBatchCanonical>,
+}
+
+@derive(std.Json)
+pub struct OracleResponse {
+    pub ok: bool,
+    pub error: str,
+    pub oracle_version: str,
+    pub data_b64: str,
+    pub parquet_read: Option<ParquetReadResult>,
+    pub parquet_truth: Option<ParquetFlatTruth>,
+    pub arrow_read: Option<ArrowReadResult>,
+}
+
+@derive(std.Json)
+pub struct FlatParquetRowReq {
+    pub k: Option<i32>,
+    pub v: Option<i64>,
+    pub u: Option<u64>,
+    pub d: Option<f64>,
+    pub s: Option<str>,
+}
+
+@derive(std.Json)
+priv struct VersionReq {
+    pub op: str,
+}
+
+@derive(std.Json)
+priv struct ReadParquetReq {
+    pub op: str,
+    pub data_b64: str,
+    pub validate_crc: bool,
+}
+
+@derive(std.Json)
+priv struct WriteParquetFlatReq {
+    pub op: str,
+    pub codec: str,
+    pub data_page_v2: bool,
+    pub dictionary: bool,
+    pub delta_encoding: bool,
+    pub filter_eq_k: i64,
+    pub rows: Vec<FlatParquetRowReq>,
+}
+
+@derive(std.Json)
+priv struct ReadArrowIpcReq {
+    pub op: str,
+    pub format: str,
+    pub data_b64: str,
+}
+
+@derive(std.Json)
+priv struct WriteArrowIpcReq {
+    pub op: str,
+    pub format: str,
+    pub codec: str,
+    pub alignment: u64,
+    pub profile: str,
+}
+
+/// Persistent worker handle holding a live `parquet-arrow-rs` child process and its line buffer.
+/// Once any framing, timeout, EOF, or transport error occurs, the worker is retired (`broken = true`)
+/// so stale/late replies can never be consumed by a subsequent request.
+pub struct OracleWorker {
+    priv child: std.sys.IoChild,
+    priv buf: std.bytes.Bytes,
+    priv broken: bool,
+}
+
+pub fn OracleWorker.spawn(bin_path: str) -> OracleWorker
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(bin_path)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    OracleWorker { child: move child, buf: std.bytes.Bytes.new(), broken: false }
+}
+
+pub fn OracleWorker.abort(move w: OracleWorker) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move w.child)
+}
+
+pub fn OracleWorker.is_broken(w: OracleWorker) -> bool {
+    w.broken
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn OracleWorker.call_json(mut w: OracleWorker, req_json: str) -> Result<OracleResponse, str> {
+    if w.broken {
+        return .Err("oracle worker retired after prior transport/framing failure")
+    }
+    let line = std.bytes.of_str("${req_json}\n")
+    let write_res = try w.child.write_all(line.view_of())
+    if write_res is .Err(err) {
+        w.broken = true
+        return .Err("oracle stdin write failed: ${err}")
+    }
+
+    for _ in 0u64..200u64 {
+        if find_newline(w.buf.view_of()) is .Some(nl) {
+            let line_slice = w.buf.view_of()[0u64..nl]
+            let line_str = std.text.from_utf8(line_slice.to_vec()) catch {
+                std.Malformed { .. } => {
+                    w.broken = true
+                    return .Err("oracle stdout non-UTF-8 line")
+                }
+            }
+            if nl + 1u64 < w.buf.len() {
+                w.broken = true
+                return .Err("oracle stdout emitted unexpected trailing bytes after reply")
+            }
+            w.buf.clear()
+            let decoded = try std.json.decode<OracleResponse>(line_str)
+            return match move decoded {
+                .Ok(r) => .Ok(move r),
+                .Err(_) => {
+                    w.broken = true
+                    .Err("oracle stdout malformed JSON")
+                }
+            }
+        }
+        let timed_out = false
+        let n = w.child.read_stdout_within(mut w.buf, 100_000_000u64) catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .TimedOut => {
+                    timed_out = true
+                    0u64
+                }
+                _ => {
+                    w.broken = true
+                    return .Err("oracle stdout read failed")
+                }
+            },
+        }
+        if !timed_out && n == 0u64 {
+            w.broken = true
+            if w.buf.len() > 0u64 {
+                return .Err("oracle stdout truncated at EOF (${w.buf.len()} unterminated bytes)")
+            }
+            return .Err("oracle worker closed stdout at EOF")
+        }
+    }
+    w.broken = true
+    .Err("oracle worker timed out waiting for response")
+}
+
+pub fn OracleWorker.version(mut w: OracleWorker) -> Result<str, str> {
+    let req = VersionReq { op: "version" }
+    let resp = match w.call_json(std.json.encode(req)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !resp.ok {
+        return .Err(resp.error)
+    }
+    .Ok(resp.oracle_version)
+}
+
+pub fn OracleWorker.read_parquet(mut w: OracleWorker, data: [u8], validate_crc: bool) -> Result<ParquetReadResult, str> {
+    let req = ReadParquetReq {
+        op: "read_parquet",
+        data_b64: std.enc.base64_str(data, .Standard),
+        validate_crc,
+    }
+    let resp = match w.call_json(std.json.encode(req)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !resp.ok {
+        return .Err(resp.error)
+    }
+    match move resp.parquet_read {
+        .Some(res) => .Ok(move res),
+        .None => {
+            w.broken = true
+            .Err("oracle response missing parquet_read")
+        }
+    }
+}
+
+pub struct FlatParquetOracleOut {
+    pub bytes: Vec<u8>,
+    pub truth: ParquetFlatTruth,
+}
+
+pub struct FlatParquetSpec {
+    pub codec: str,
+    pub data_page_v2: bool,
+    pub dictionary: bool,
+    pub delta_encoding: bool,
+    pub filter_eq_k: i64,
+}
+
+pub fn OracleWorker.write_parquet_flat(
+    mut w: OracleWorker,
+    spec: FlatParquetSpec,
+    move rows: Vec<FlatParquetRowReq>,
+) -> Result<FlatParquetOracleOut, str> {
+    let req = WriteParquetFlatReq {
+        op: "write_parquet_flat",
+        codec: spec.codec.clone(),
+        data_page_v2: spec.data_page_v2,
+        dictionary: spec.dictionary,
+        delta_encoding: spec.delta_encoding,
+        filter_eq_k: spec.filter_eq_k,
+        rows: move rows,
+    }
+    let resp = match w.call_json(std.json.encode(req)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !resp.ok {
+        return .Err(resp.error)
+    }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(resp.data_b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => {
+            w.broken = true
+            return .Err("oracle returned malformed base64")
+        }
+    }
+    match move resp.parquet_truth {
+        .Some(truth) => .Ok(FlatParquetOracleOut { bytes: move raw, truth: move truth }),
+        .None => {
+            w.broken = true
+            .Err("oracle response missing parquet_truth")
+        }
+    }
+}
+
+pub fn OracleWorker.read_arrow_ipc(mut w: OracleWorker, format: str, data: [u8]) -> Result<ArrowReadResult, str> {
+    let req = ReadArrowIpcReq {
+        op: "read_arrow_ipc",
+        format: format.clone(),
+        data_b64: std.enc.base64_str(data, .Standard),
+    }
+    let resp = match w.call_json(std.json.encode(req)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !resp.ok {
+        return .Err(resp.error)
+    }
+    match move resp.arrow_read {
+        .Some(res) => .Ok(move res),
+        .None => {
+            w.broken = true
+            .Err("oracle response missing arrow_read")
+        }
+    }
+}
+
+pub struct ArrowWriteSpec {
+    pub format: str,
+    pub codec: str,
+    pub alignment: u64,
+    pub profile: str,
+}
+
+pub fn OracleWorker.write_arrow_ipc(mut w: OracleWorker, spec: ArrowWriteSpec) -> Result<Vec<u8>, str> {
+    let req = WriteArrowIpcReq {
+        op: "write_arrow_ipc",
+        format: spec.format.clone(),
+        codec: spec.codec.clone(),
+        alignment: spec.alignment,
+        profile: spec.profile.clone(),
+    }
+    let resp = match w.call_json(std.json.encode(req)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !resp.ok {
+        return .Err(resp.error)
+    }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(resp.data_b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => {
+            w.broken = true
+            return .Err("oracle returned malformed base64")
+        }
+    }
+    .Ok(move raw)
+}
