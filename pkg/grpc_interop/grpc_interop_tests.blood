@@ -29,3 +29,19 @@ test "expected_fnv1a_checksum matches independent FNV-1a 64-bit specification ve
     let chunks: Vec<Vec<u8>> = [std.bytes.of_str("foo"), std.bytes.of_str("bar")]
     assert expected_fnv1a_checksum(chunks.view_of()) == 0x85944171f73967e8u64
 }
+
+test "classify_edge_space_result waives only paired-control H2Code.Protocol rejection" {
+    // Control passed: exact InvalidArgument passes; H2Code.Protocol becomes SpecAmbiguous;
+    // any other Internal error, wrong status, or unexpected Ok is a Divergence.
+    assert classify_edge_space_result(true, false, .InvalidArgument, " edge space ", "ref").outcome == .Pass
+    assert classify_edge_space_result(true, false, .InvalidArgument, "wrong", "ref").outcome == .Divergence
+    assert classify_edge_space_result(true, false, .Internal, "http2: H2Code.Protocol", "ref").outcome == .SpecAmbiguous
+    assert classify_edge_space_result(true, false, .Internal, "stream framing boom", "ref").outcome == .Divergence
+    assert classify_edge_space_result(true, false, .Unavailable, "down", "ref").outcome == .Divergence
+    assert classify_edge_space_result(true, true, .Ok, "", "ref").outcome == .Divergence
+
+    // Control failed: nothing is waived, even exact InvalidArgument or H2Code.Protocol.
+    assert classify_edge_space_result(false, false, .InvalidArgument, " edge space ", "ref").outcome == .Divergence
+    assert classify_edge_space_result(false, false, .Internal, "http2: H2Code.Protocol", "ref").outcome == .Divergence
+    assert classify_edge_space_result(false, true, .Ok, "", "ref").outcome == .Divergence
+}

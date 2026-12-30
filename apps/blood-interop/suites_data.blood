@@ -98,6 +98,46 @@ pub fn exec_corpus_oracle(spec: CorpusSpec) -> Result<interop.SuiteReport, str>
     exec_external_json_suite(spec.oracle_bin, argv, spec.report)
 }
 
+/// Single owner for NDJSON corpus suite metadata and worker routing (`md`, `yaml`, `json`, `url`).
+pub fn corpus_spec_for(name: str, args: Args) -> Option<CorpusSpec> {
+    match name {
+        "md" => .Some(CorpusSpec {
+            oracle_bin: args.commonmark_bin.clone(),
+            self_bin: args.self_bin.clone(),
+            worker_cmd: "md-worker",
+            report: ReportSpec { suite: "commonmark-0.31.2", oracle_name: "commonmark-spec", blood_version: args.blood_version.clone() },
+        }),
+        "yaml" => .Some(CorpusSpec {
+            oracle_bin: args.yaml_test_bin.clone(),
+            self_bin: args.self_bin.clone(),
+            worker_cmd: "yaml-worker",
+            report: ReportSpec { suite: "yaml-1.2.2", oracle_name: "yaml-test-suite", blood_version: args.blood_version.clone() },
+        }),
+        "json" => .Some(CorpusSpec {
+            oracle_bin: args.json_suite_bin.clone(),
+            self_bin: args.self_bin.clone(),
+            worker_cmd: "json-worker",
+            report: ReportSpec { suite: "json-rfc8259", oracle_name: "JSONTestSuite", blood_version: args.blood_version.clone() },
+        }),
+        "url" => .Some(CorpusSpec {
+            oracle_bin: args.wpt_url_bin.clone(),
+            self_bin: args.self_bin.clone(),
+            worker_cmd: "url-worker",
+            report: ReportSpec { suite: "url-whatwg-wpt", oracle_name: "wpt-url", blood_version: args.blood_version.clone() },
+        }),
+        _ => .None,
+    }
+}
+
+pub fn exec_corpus_by_name(name: str, args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    match corpus_spec_for(name, args) {
+        .Some(spec) => exec_corpus_oracle(spec),
+        .None => .Err("unknown corpus suite '${name}'"),
+    }
+}
+
 pub fn exec_toml(args: Args) -> Result<interop.SuiteReport, str>
     needs { std.sys.Process }
 {

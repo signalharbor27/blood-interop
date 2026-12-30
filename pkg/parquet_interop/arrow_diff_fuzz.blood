@@ -177,7 +177,7 @@ priv fn run_arrow_shard(
     mut worker: OracleWorker,
     bin_path: str,
     seed: u64,
-    shard: FuzzShard,
+    shard: interop.FuzzShard,
 ) -> Option<ShardHit>
     needs { std.sys.Process }
 {
@@ -255,9 +255,9 @@ priv fn case_arrow_diff_fuzz(
     needs { std.sys.Process, std.tasks.Tasks }
 {
     let id = "arrow-ipc-diff-fuzz"
-    let shards = plan_fuzz_shards(trials, jobs)
+    let shards = interop.plan_fuzz_shards(trials, jobs)
     if shards.len() <= 1u64 {
-        let one = FuzzShard { start_offset: 0u64, count: trials }
+        let one = interop.FuzzShard { start_offset: 0u64, count: trials }
         if run_arrow_shard(mut worker, bin_path, seed, one) is .Some(hit) {
             return hit.result
         }

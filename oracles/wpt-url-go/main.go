@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
@@ -9,11 +8,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"strings"
-	"sync"
+
+	"blood-interop/oracles/workerpool"
 )
 
 const (
@@ -40,18 +38,6 @@ type wptEntry struct {
 	Pathname string  `json:"pathname"`
 	Search   string  `json:"search"`
 	Hash     string  `json:"hash"`
-}
-
-type caseOut struct {
-	ID        string `json:"id"`
-	Outcome   string `json:"outcome"`
-	Detail    string `json:"detail"`
-	OracleRef string `json:"oracle_ref"`
-}
-
-type payloadOut struct {
-	OracleVersion string    `json:"oracle_version"`
-	Cases         []caseOut `json:"cases"`
 }
 
 type workerReq struct {
@@ -103,122 +89,21 @@ func loadWPT() ([]wptEntry, error) {
 	return entries, nil
 }
 
-type worker struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	writer *bufio.Writer
-	reader *bufio.Reader
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
 }
 
-func spawnWorker(bin string, args []string) (*worker, error) {
-	cmd := exec.Command(bin, args...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, err
-	}
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return nil, err
-	}
-	return &worker{
-		cmd:    cmd,
-		stdin:  stdin,
-		writer: bufio.NewWriterSize(stdin, 64*1024),
-		reader: bufio.NewReaderSize(stdout, 64*1024),
-	}, nil
-}
-
-func (w *worker) close() {
-	if w == nil || w.cmd == nil {
-		return
-	}
-	_ = w.stdin.Close()
-	_ = w.cmd.Wait()
-	w.cmd = nil
-}
-
-func (w *worker) eval(e wptEntry) (workerResp, error) {
-	req := workerReq{
-		InputB64: base64.StdEncoding.EncodeToString([]byte(e.Input)),
-		HasBase:  e.Base != nil,
-	}
-	if e.Base != nil {
-		req.BaseB64 = base64.StdEncoding.EncodeToString([]byte(*e.Base))
-	}
-	reqBytes, err := json.Marshal(req)
-	if err != nil {
-		return workerResp{}, err
-	}
-	if _, err := w.writer.Write(reqBytes); err != nil {
-		return workerResp{}, err
-	}
-	if err := w.writer.WriteByte('\n'); err != nil {
-		return workerResp{}, err
-	}
-	if err := w.writer.Flush(); err != nil {
-		return workerResp{}, err
-	}
-	line, err := w.reader.ReadBytes('\n')
-	if err != nil {
-		return workerResp{}, err
-	}
-	var resp workerResp
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return workerResp{}, err
-	}
-	return resp, nil
-}
-
-func (w *worker) evalBatch(batch []wptEntry) ([]workerResp, error) {
-	for _, e := range batch {
-		req := workerReq{
-			InputB64: base64.StdEncoding.EncodeToString([]byte(e.Input)),
-			HasBase:  e.Base != nil,
-		}
-		if e.Base != nil {
-			req.BaseB64 = base64.StdEncoding.EncodeToString([]byte(*e.Base))
-		}
-		reqBytes, err := json.Marshal(req)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := w.writer.Write(reqBytes); err != nil {
-			return nil, err
-		}
-		if err := w.writer.WriteByte('\n'); err != nil {
-			return nil, err
-		}
-	}
-	if err := w.writer.Flush(); err != nil {
-		return nil, err
-	}
-	out := make([]workerResp, len(batch))
-	for i := range batch {
-		line, err := w.reader.ReadBytes('\n')
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(line, &out[i]); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
-func scoreEntry(e wptEntry, r workerResp) caseOut {
+func scoreEntry(e wptEntry, r workerResp) workerpool.CaseOut {
 	id := fmt.Sprintf("wpt-url-%04d", e.Index)
 	ref := fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", e.Index)
 	if e.Failure {
 		if !r.OK {
-			return caseOut{ID: id, Outcome: "pass", Detail: "rejected invalid URL", OracleRef: ref}
+			return workerpool.CaseOut{ID: id, Outcome: "pass", Detail: "rejected invalid URL", OracleRef: ref}
 		}
-		return caseOut{
+		return workerpool.CaseOut{
 			ID:        id,
 			Outcome:   "divergence",
 			Detail:    fmt.Sprintf("accepted failure URL %q -> href=%q", truncate(e.Input, 80), truncate(r.Href, 80)),
@@ -226,7 +111,7 @@ func scoreEntry(e wptEntry, r workerResp) caseOut {
 		}
 	}
 	if !r.OK {
-		return caseOut{
+		return workerpool.CaseOut{
 			ID:        id,
 			Outcome:   "divergence",
 			Detail:    fmt.Sprintf("rejected valid URL %q: %s", truncate(e.Input, 80), truncate(r.Error, 100)),
@@ -253,9 +138,9 @@ func scoreEntry(e wptEntry, r workerResp) caseOut {
 	check("search", r.Search, e.Search)
 	check("hash", r.Hash, e.Hash)
 	if len(diffs) == 0 {
-		return caseOut{ID: id, Outcome: "pass", Detail: "all WHATWG components matched", OracleRef: ref}
+		return workerpool.CaseOut{ID: id, Outcome: "pass", Detail: "all WHATWG components matched", OracleRef: ref}
 	}
-	return caseOut{
+	return workerpool.CaseOut{
 		ID:        id,
 		Outcome:   "divergence",
 		Detail:    fmt.Sprintf("input=%q: %s", truncate(e.Input, 60), strings.Join(diffs, "; ")),
@@ -263,50 +148,45 @@ func scoreEntry(e wptEntry, r workerResp) caseOut {
 	}
 }
 
-func runSuite(entries []wptEntry, workers int, evalFn func(wIdx int, e wptEntry) (workerResp, error)) []caseOut {
-	results := make([]caseOut, len(entries))
-	if workers < 1 {
-		workers = 1
+func scoreLine(e wptEntry, line []byte) workerpool.CaseOut {
+	var resp workerResp
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return workerpool.CaseOut{
+			ID:        fmt.Sprintf("wpt-url-%04d", e.Index),
+			Outcome:   "divergence",
+			Detail:    fmt.Sprintf("malformed worker JSON: %v", err),
+			OracleRef: fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", e.Index),
+		}
 	}
-	if workers > len(entries) {
-		workers = len(entries)
-	}
-	jobs := make(chan int, len(entries))
-	for i := range entries {
-		jobs <- i
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	for wi := 0; wi < workers; wi++ {
-		wg.Add(1)
-		go func(workerIdx int) {
-			defer wg.Done()
-			for idx := range jobs {
-				e := entries[idx]
-				resp, ioErr := evalFn(workerIdx, e)
-				if ioErr != nil {
-					results[idx] = caseOut{
-						ID:        fmt.Sprintf("wpt-url-%04d", e.Index),
-						Outcome:   "divergence",
-						Detail:    fmt.Sprintf("worker crashed/EOF: %v", ioErr),
-						OracleRef: fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", e.Index),
-					}
-					continue
-				}
-				results[idx] = scoreEntry(e, resp)
-			}
-		}(wi)
-	}
-	wg.Wait()
-	return results
+	return scoreEntry(e, resp)
 }
 
-func truncate(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	return s[:max] + "..."
+func runBatchedWPT(entries []wptEntry, bin string, args []string, workers int) ([]workerpool.CaseOut, error) {
+	return workerpool.RunBatched(
+		entries,
+		workers,
+		32,
+		func() (*workerpool.Worker, error) { return workerpool.Spawn(bin, args) },
+		func(e wptEntry) ([]byte, error) {
+			req := workerReq{
+				InputB64: base64.StdEncoding.EncodeToString([]byte(e.Input)),
+				HasBase:  e.Base != nil,
+			}
+			if e.Base != nil {
+				req.BaseB64 = base64.StdEncoding.EncodeToString([]byte(*e.Base))
+			}
+			return json.Marshal(req)
+		},
+		scoreLine,
+		func(e wptEntry, err error) workerpool.CaseOut {
+			return workerpool.CaseOut{
+				ID:        fmt.Sprintf("wpt-url-%04d", e.Index),
+				Outcome:   "divergence",
+				Detail:    fmt.Sprintf("worker crashed/EOF: %v", err),
+				OracleRef: fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", e.Index),
+			}
+		},
+	)
 }
 
 func main() {
@@ -320,106 +200,26 @@ func main() {
 		runGoURLBenchCLI(*benchPath)
 		return
 	}
-
 	if *decoder == "" {
 		fmt.Fprintln(os.Stderr, "error: --decoder is required")
 		os.Exit(2)
 	}
-
 	entries, err := loadWPT()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(2)
 	}
-
-	nWorkers := *workers
-	if nWorkers < 1 {
-		nWorkers = 1
-	}
 	var args []string
 	if *decoderArg != "" {
 		args = []string{*decoderArg}
 	}
-
-	pool := make([]*worker, nWorkers)
-	for i := 0; i < nWorkers; i++ {
-		w, err := spawnWorker(*decoder, args)
-		if err != nil {
-			for j := 0; j < i; j++ {
-				pool[j].close()
-			}
-			fmt.Fprintf(os.Stderr, "error spawning url-worker %d: %v\n", i, err)
-			os.Exit(2)
-		}
-		pool[i] = w
+	results, err := runBatchedWPT(entries, *decoder, args, *workers)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running url-worker pool: %v\n", err)
+		os.Exit(2)
 	}
-	defer func() {
-		for _, w := range pool {
-			w.close()
-		}
-	}()
-
-	results := make([]caseOut, len(entries))
-	var wg sync.WaitGroup
-	chunkSize := (len(entries) + nWorkers - 1) / nWorkers
-	for wi := 0; wi < nWorkers; wi++ {
-		start := wi * chunkSize
-		if start >= len(entries) {
-			break
-		}
-		end := start + chunkSize
-		if end > len(entries) {
-			end = len(entries)
-		}
-		wg.Add(1)
-		go func(workerIdx, lo, hi int) {
-			defer wg.Done()
-			const batchSz = 32
-			for cur := lo; cur < hi; cur += batchSz {
-				stop := cur + batchSz
-				if stop > hi {
-					stop = hi
-				}
-				outs, berr := pool[workerIdx].evalBatch(entries[cur:stop])
-				if berr == nil {
-					for i := cur; i < stop; i++ {
-						results[i] = scoreEntry(entries[i], outs[i-cur])
-					}
-					continue
-				}
-				// Isolate any mid-batch worker crash one entry at a time on a fresh worker.
-				for i := cur; i < stop; i++ {
-					pool[workerIdx].close()
-					nw, rerr := spawnWorker(*decoder, args)
-					if rerr != nil {
-						results[i] = caseOut{
-							ID:        fmt.Sprintf("wpt-url-%04d", entries[i].Index),
-							Outcome:   "divergence",
-							Detail:    fmt.Sprintf("worker respawn failed: %v", rerr),
-							OracleRef: fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", entries[i].Index),
-						}
-						continue
-					}
-					pool[workerIdx] = nw
-					resp, err := pool[workerIdx].eval(entries[i])
-					if err != nil {
-						results[i] = caseOut{
-							ID:        fmt.Sprintf("wpt-url-%04d", entries[i].Index),
-							Outcome:   "divergence",
-							Detail:    fmt.Sprintf("worker crashed/EOF: %v", err),
-							OracleRef: fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", entries[i].Index),
-						}
-						continue
-					}
-					results[i] = scoreEntry(entries[i], resp)
-				}
-			}
-		}(wi, start, end)
-	}
-	wg.Wait()
-
 	enc := json.NewEncoder(os.Stdout)
-	if err := enc.Encode(payloadOut{
+	if err := enc.Encode(workerpool.PayloadOut{
 		OracleVersion: oracleVersion,
 		Cases:         results,
 	}); err != nil {

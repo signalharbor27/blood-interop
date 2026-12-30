@@ -216,7 +216,7 @@ priv fn run_parquet_shard(
     mut worker: OracleWorker,
     bin_path: str,
     seed: u64,
-    shard: FuzzShard,
+    shard: interop.FuzzShard,
 ) -> Option<ShardHit>
     needs { std.sys.Process }
 {
@@ -289,7 +289,7 @@ priv fn pick_earliest_hit(move hits: Vec<Option<ShardHit>>) -> Option<interop.Ca
     let best: Option<interop.CaseResult> = .None
     for item in move hits {
         if item is .Some(hit) {
-            let next_best = merge_min_trial_index(best_idx, .Some(hit.trial_index))
+            let next_best = interop.merge_min_trial_index(best_idx, .Some(hit.trial_index))
             if best_idx != next_best {
                 best_idx = next_best
                 best = .Some(move hit.result)
@@ -309,9 +309,9 @@ priv fn case_parquet_diff_fuzz(
     needs { std.sys.Process, std.tasks.Tasks }
 {
     let id = "parquet-writer-diff-fuzz"
-    let shards = plan_fuzz_shards(trials, jobs)
+    let shards = interop.plan_fuzz_shards(trials, jobs)
     if shards.len() <= 1u64 {
-        let one = FuzzShard { start_offset: 0u64, count: trials }
+        let one = interop.FuzzShard { start_offset: 0u64, count: trials }
         if run_parquet_shard(mut worker, bin_path, seed, one) is .Some(hit) {
             return hit.result
         }

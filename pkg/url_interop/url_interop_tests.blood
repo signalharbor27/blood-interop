@@ -24,6 +24,19 @@ test "whatwg_wpt_published_url_vectors" {
     assert r2.port == ""
     assert r2.search == "?q=1"
     assert r2.hash == "#frag"
+
+    // Custom port, relative with/without base, and malformed IPv6 host
+    let r3 = eval_url("https://user:pw@example.com:8443/p?q=1#h", .None)
+    assert r3.ok && r3.host == "example.com:8443" && r3.port == "8443" && r3.error.len() == 0u64
+
+    let r4 = eval_url("../b?x=2", .Some("https://example.com/dir/c"))
+    assert r4.ok && r4.href == "https://example.com/b?x=2" && r4.host == r4.hostname
+
+    let r5 = eval_url("/relative/no/base", .None)
+    assert !r5.ok && r5.href.len() == 0u64 && r5.error.len() > 0u64
+
+    let r6 = eval_url("http://[::1", .None)
+    assert !r6.ok && r6.href.len() == 0u64 && r6.error.len() > 0u64
 }
 
 test "ndjson_worker_roundtrip" {

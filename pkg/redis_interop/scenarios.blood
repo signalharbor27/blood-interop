@@ -38,46 +38,46 @@ priv fn make_binary_payload() -> Vec<u8> {
     out
 }
 
-priv fn case_resp3_handshake(host: str, port: u16) -> interop.CaseResult
+priv fn case_resp3_handshake(host: str, port: u16) -> (interop.CaseResult, str)
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
 {
     let id = "resp3-handshake-ping-echo"
     let c = match connect_redis(host, port, .Resp3, 0u32, "blood-interop-resp3") {
         .Ok(cli) => cli,
-        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+        .Err(e) => return (interop.CaseResult.divergence(id, e, ORACLE_REF), "unknown"),
     }
     defer c.close()
     if !(c.protocol() is .Resp3) {
-        return interop.CaseResult.divergence(id, "expected Protocol.Resp3 after HELLO 3", ORACLE_REF)
+        return (interop.CaseResult.divergence(id, "expected Protocol.Resp3 after HELLO 3", ORACLE_REF), "unknown")
     }
     let ver = c.server_version()
     if ver.len() == 0u64 {
-        return interop.CaseResult.divergence(id, "HELLO 3 returned empty server_version", ORACLE_REF)
+        return (interop.CaseResult.divergence(id, "HELLO 3 returned empty server_version", ORACLE_REF), "unknown")
     }
     let cid = c.client_id()
     if cid <= 0i64 {
-        return interop.CaseResult.divergence(id, "HELLO 3 returned non-positive client_id=${cid}", ORACLE_REF)
+        return (interop.CaseResult.divergence(id, "HELLO 3 returned non-positive client_id=${cid}", ORACLE_REF), ver)
     }
     let pong = c.ping() catch {
-        err => return interop.CaseResult.divergence(id, "PING failed: ${err}", ORACLE_REF),
+        err => return (interop.CaseResult.divergence(id, "PING failed: ${err}", ORACLE_REF), ver),
     }
     if pong != "PONG" {
-        return interop.CaseResult.divergence(id, "PING got '${pong}', want 'PONG'", ORACLE_REF)
+        return (interop.CaseResult.divergence(id, "PING got '${pong}', want 'PONG'", ORACLE_REF), ver)
     }
     let msg = "blood-echo-\r\n-ok"
     let echoed = c.echo(msg) catch {
-        err => return interop.CaseResult.divergence(id, "ECHO failed: ${err}", ORACLE_REF),
+        err => return (interop.CaseResult.divergence(id, "ECHO failed: ${err}", ORACLE_REF), ver),
     }
     if echoed != msg {
-        return interop.CaseResult.divergence(id, "ECHO mismatch: got '${echoed}'", ORACLE_REF)
+        return (interop.CaseResult.divergence(id, "ECHO mismatch: got '${echoed}'", ORACLE_REF), ver)
     }
     let pmsg = c.ping_msg("hello-blood") catch {
-        err => return interop.CaseResult.divergence(id, "PING <msg> failed: ${err}", ORACLE_REF),
+        err => return (interop.CaseResult.divergence(id, "PING <msg> failed: ${err}", ORACLE_REF), ver),
     }
     if pmsg != "hello-blood" {
-        return interop.CaseResult.divergence(id, "PING <msg> got '${pmsg}'", ORACLE_REF)
+        return (interop.CaseResult.divergence(id, "PING <msg> got '${pmsg}'", ORACLE_REF), ver)
     }
-    interop.CaseResult.pass(id, "HELLO 3 (redis ${ver}, id=${cid}), PING, and CRLF ECHO verified", ORACLE_REF)
+    (interop.CaseResult.pass(id, "HELLO 3 (redis ${ver}, id=${cid}), PING, and CRLF ECHO verified", ORACLE_REF), ver)
 }
 
 priv fn case_resp2_handshake_db(host: str, port: u16) -> interop.CaseResult
@@ -523,8 +523,15 @@ priv fn case_scan_pagination(host: str, port: u16) -> interop.CaseResult
 pub fn run_redis_suite(host: str, port: u16, meta: interop.SuiteMeta) -> interop.SuiteReport
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
 {
+    let (hs_res, live_ver) = case_resp3_handshake(host, port)
+    let resolved_meta = interop.SuiteMeta {
+        suite: meta.suite.clone(),
+        blood_version: meta.blood_version.clone(),
+        oracle_name: meta.oracle_name.clone(),
+        oracle_version: if live_ver != "unknown" { live_ver } else { meta.oracle_version.clone() },
+    }
     let cases: Vec<interop.CaseResult> = [
-        case_resp3_handshake(host, port),
+        move hs_res,
         case_resp2_handshake_db(host, port),
         case_strings_binary_numeric(host, port),
         case_collections_resp3(host, port),
@@ -535,5 +542,5 @@ pub fn run_redis_suite(host: str, port: u16, meta: interop.SuiteMeta) -> interop
         case_pubsub_resp3_push(host, port),
         case_scan_pagination(host, port),
     ]
-    interop.SuiteReport.from_cases(meta, move cases)
+    interop.SuiteReport.from_cases(resolved_meta, move cases)
 }

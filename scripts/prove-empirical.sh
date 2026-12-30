@@ -97,21 +97,34 @@ bash -c '
 set -m
 ./target/blood-interop grpc --server-bin ./target/grpc-go-oracle >/dev/null 2>&1 &
 pid=$!
-for _ in $(seq 1 40); do
-    if pgrep -x grpc-go-oracle >/dev/null 2>&1; then
+saw_child=0
+for _ in $(seq 1 80); do
+    if pgrep -P "$pid" -f "grpc-go-oracle" >/dev/null 2>&1; then
+        saw_child=1
         break
     fi
     sleep 0.005
 done
-kill -INT "$pid" 2>/dev/null || true
-wait "$pid" || true
+if [ "$saw_child" -ne 1 ]; then
+    wait "$pid" || true
+    echo "FAIL: grpc-go-oracle child was never observed running under blood-interop" >&2
+    exit 1
+fi
+kill -INT "$pid"
+set +e
+wait "$pid"
+wrc=$?
+set -e
+if [ "$wrc" -eq 0 ]; then
+    echo "FAIL: blood-interop exited 0 instead of terminating on SIGINT" >&2
+    exit 1
+fi
 '
-sleep 0.05
-if pgrep -x grpc-go-oracle >/dev/null 2>&1; then
+if pgrep -u "$(id -u)" -f "^([^ ]*/)?target/grpc-go-oracle([[:space:]]|\$)" >/dev/null 2>&1; then
     echo "FAIL: grpc-go-oracle orphaned after SIGINT!" >&2
     exit 1
 fi
-echo "  PASS sigint-reap: 0 orphan grpc-go-oracle processes"
+echo "  PASS sigint-reap: child observed, interrupted (non-zero exit), 0 orphan grpc-go-oracle processes"
 
 echo "==> [Empirical 3/4] 3x consecutive full 15-suite cross-run determinism & wall-time proof"
 mkdir -p results/private
@@ -133,12 +146,20 @@ for run in 1 2 3; do
 done
 echo "  PASS 3x-determinism: identical per-suite counts across all 3 runs"
 
-echo "==> [Empirical 4/4] Zero leaked oracle processes across all 13 binaries"
-for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs emulator_main redis-server; do
-    if pgrep -u "$(id -u)" -x "$proc" >/dev/null 2>&1; then
+echo "==> [Empirical 4/4] Zero leaked oracle processes across all 13 binaries (full-argv match, >15-char safe)"
+for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs; do
+    if pgrep -u "$(id -u)" -f "^([^ ]*/)?target/$proc([[:space:]]|\$)" >/dev/null 2>&1; then
         echo "FAIL: leaked oracle process '$proc'!" >&2
         exit 1
     fi
 done
+if pgrep -u "$(id -u)" -f "^([^ ]*/)?emulator_main([[:space:]]|\$)" >/dev/null 2>&1; then
+    echo "FAIL: leaked oracle process 'emulator_main'!" >&2
+    exit 1
+fi
+if pgrep -u "$(id -u)" -f "^([^ ]*/)?redis-server[[:space:]].*--appendonly no" >/dev/null 2>&1; then
+    echo "FAIL: leaked oracle process 'redis-server'!" >&2
+    exit 1
+fi
 echo "  PASS zero-orphans: 0 leaked processes"
 echo "ok: blood-interop empirical proof suite passed"

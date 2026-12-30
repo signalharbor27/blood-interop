@@ -414,13 +414,23 @@ pub fn build_comparison_report_with_footprints(
         }
     }
 
+    if comparisons.len() == 0u64 {
+        all_ok = false
+    }
+
     let md = std.bytes.Bytes.new()
     md.push_str("# Blood vs External Head-to-Head Benchmarks\n\n")
     md.push_str("- **Blood toolchain:** `blood ${blood_version}` (`BLOOD_CPU=native --release --opt 3`)\n")
     md.push_str("- **External builds:** Rust/C `RUSTFLAGS=\"-C target-cpu=native\" cargo build --locked --release`; Go `GOAMD64=v3 go build`\n")
     md.push_str("- **Host:** ${host_info}\n")
     md.push_str("- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), `taskset` core pinning, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, reusable buffers/contexts on both sides (including C `libzstd` and `LZ4F`), compressed sizes shown side-by-side.\n")
-    let ck_status = if all_ok { "PASS (100% checksum parity across ${comparisons.len()} pairs)" } else { "FAIL (CHECKSUM MISMATCH)" }
+    let ck_status = if comparisons.len() == 0u64 {
+        "FAIL (0 COMPARISON PAIRS)"
+    } else if all_ok {
+        "PASS (100% checksum parity across ${comparisons.len()} pairs)"
+    } else {
+        "FAIL (CHECKSUM MISMATCH)"
+    }
     md.push_str("- **Correctness parity:** ${ck_status}\n")
     md.push_str("- **Noisy pairs (CV > 5.0%):** ${noisy_count}\n\n")
 

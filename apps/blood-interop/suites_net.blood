@@ -2,7 +2,7 @@
 /// standalone Blood gRPC server mode (`run_grpc_serve_bench`) for 3-way server benchmarks.
 namespace blood_interop
 
-priv fn wait_for_ready(mut child: std.sys.IoChild) -> Option<ReadyBanner> {
+priv fn read_stdout_until(mut child: std.sys.IoChild, needle: str) -> Option<str> {
     let buf = std.bytes.Bytes.new()
     for _ in 0u64..40u64 {
         let n = child.read_stdout_within(mut buf, 100_000_000u64) catch {
@@ -12,15 +12,20 @@ priv fn wait_for_ready(mut child: std.sys.IoChild) -> Option<ReadyBanner> {
             let text = buf.to_str() catch {
                 std.Malformed { .. } => return .None,
             }
-            if text.contains("\n") {
-                let lines = text.lines()
-                if lines.len() > 0u64 {
-                    return parse_ready_line(lines[0u64])
-                }
+            if text.contains(needle) {
+                return .Some(text)
             }
         }
     }
     .None
+}
+
+priv fn wait_for_ready(mut child: std.sys.IoChild) -> Option<ReadyBanner> {
+    let .Some(text) = read_stdout_until(mut child, "\n") else {
+        return .None
+    }
+    let lines = text.lines()
+    if lines.len() > 0u64 { parse_ready_line(lines[0u64]) } else { .None }
 }
 
 pub fn exec_grpc(server_bin: str, oracle_name: str, blood_version: str) -> Result<interop.SuiteReport, str>
@@ -262,11 +267,16 @@ pub fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
             let srv_task: std.tasks.Task<u64, std.tasks.NoError> = fork {
                 h2_interop.serve_h2spec_loop(listener, 512u64)
             }
+            // h2spec's global logger is not goroutine-safe, so isolate its 2 RFC 7540 5.3.1
+            // idle-wait cases in separate parallel processes instead of running them back-to-back.
             let t0: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
                 exec_h2spec_shard(h2bin, port, "generic,http2/3.5,http2/4.1,http2/4.2,http2/4.3,http2/5.1,http2/5.4.1,http2/5.5")
             }
-            let t1: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
-                exec_h2spec_shard(h2bin, port, "http2/5.3.1")
+            let t1a: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
+                exec_h2spec_shard(h2bin, port, "http2/5.3.1/1")
+            }
+            let t1b: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
+                exec_h2spec_shard(h2bin, port, "http2/5.3.1/2")
             }
             let t2: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
                 exec_h2spec_shard(h2bin, port, "http2/6.1,http2/6.2,http2/6.3,http2/6.4,http2/6.5,http2/6.7,http2/6.8,http2/6.9,http2/6.10")
@@ -275,13 +285,14 @@ pub fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
                 exec_h2spec_shard(h2bin, port, "http2/7,http2/8.1,http2/8.2,hpack")
             }
             let r0 = std.tasks.Task.join(move t0)
-            let r1 = std.tasks.Task.join(move t1)
+            let r1a = std.tasks.Task.join(move t1a)
+            let r1b = std.tasks.Task.join(move t1b)
             let r2 = std.tasks.Task.join(move t2)
             let r3 = std.tasks.Task.join(move t3)
             std.tasks.Task.cancel(move srv_task)
 
-            let results = [move r0, move r1, move r2, move r3]
-            let out: Vec<OracleClientPayload> = Vec.with_capacity(4u64)
+            let results = [move r0, move r1a, move r1b, move r2, move r3]
+            let out: Vec<OracleClientPayload> = Vec.with_capacity(5u64)
             let err_msg: Option<str> = .None
             for r in move results {
                 match move r {
@@ -318,6 +329,9 @@ pub fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
                 oracle_ref: c.oracle_ref,
             }))
         }
+    }
+    if cases.len() < 145u64 {
+        return .Err("h2spec shards returned only ${cases.len()} cases (expected >= 145)")
     }
     let meta = interop.SuiteMeta {
         suite: "http2-h2spec",
@@ -375,9 +389,6 @@ pub fn exec_http1_framing(args: Args) -> Result<interop.SuiteReport, str>
         err => return .Err("failed to spawn Blood HTTP/1.1 server: ${err}"),
     }
     defer std.sys.IoChild.abort(move b_child)
-    let .Some(b_ready) = wait_for_ready(mut b_child) else {
-        return .Err("Blood HTTP/1.1 server did not emit READY")
-    }
 
     let g_cmd = std.sys.command(args.http1_bin)
     g_cmd.args.push("--serve")
@@ -387,9 +398,6 @@ pub fn exec_http1_framing(args: Args) -> Result<interop.SuiteReport, str>
         err => return .Err("failed to spawn Go HTTP/1.1 oracle: ${err}"),
     }
     defer std.sys.IoChild.abort(move g_child)
-    let .Some(g_ready) = wait_for_ready(mut g_child) else {
-        return .Err("Go HTTP/1.1 oracle did not emit READY")
-    }
 
     let r_cmd = std.sys.command(args.tonic_bin)
     r_cmd.args.push("--http1-serve")
@@ -399,6 +407,13 @@ pub fn exec_http1_framing(args: Args) -> Result<interop.SuiteReport, str>
         err => return .Err("failed to spawn Rust hyper HTTP/1.1 oracle: ${err}"),
     }
     defer std.sys.IoChild.abort(move r_child)
+
+    let .Some(b_ready) = wait_for_ready(mut b_child) else {
+        return .Err("Blood HTTP/1.1 server did not emit READY")
+    }
+    let .Some(g_ready) = wait_for_ready(mut g_child) else {
+        return .Err("Go HTTP/1.1 oracle did not emit READY")
+    }
     let .Some(r_ready) = wait_for_ready(mut r_child) else {
         return .Err("Rust hyper HTTP/1.1 oracle did not emit READY")
     }
@@ -424,28 +439,6 @@ pub fn exec_http1_framing(args: Args) -> Result<interop.SuiteReport, str>
             blood_version: args.blood_version.clone(),
         },
     )
-}
-
-priv fn wait_for_tcp_port(port: u16) -> bool
-    needs { std.sys.Clock, std.sys.Net }
-{
-    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 })
-    for _ in 0u64..100u64 {
-        let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
-            .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)?)
-        } catch {
-            err => .Err(err),
-        }
-        match move conn_res {
-            .Ok(fd) => {
-                std.sys.Net.close_quiet(move fd)
-                return true
-            }
-            .Err(_) => (),
-        }
-        std.sys.Clock.sleep(std.time.millis(20i64))
-    }
-    false
 }
 
 /// Spawns an ephemeral local `redis-server` (in-memory, no persistence) and runs Blood's
@@ -480,20 +473,20 @@ pub fn exec_redis(args: Args) -> Result<interop.SuiteReport, str>
     cmd.args.push("--appendonly")
     cmd.args.push("no")
     cmd.args.push("--loglevel")
-    cmd.args.push("warning")
+    cmd.args.push("notice")
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         err => return .Err("failed to spawn redis-server: ${err}"),
     }
     defer std.sys.IoChild.abort(move child)
 
-    if !wait_for_tcp_port(port) {
-        return .Err("redis-server on 127.0.0.1:${port} did not become ready within 2s")
+    if read_stdout_until(mut child, "Ready to accept connections") is .None {
+        return .Err("redis-server on 127.0.0.1:${port} did not emit readiness log line")
     }
     let meta = interop.SuiteMeta {
         suite: "redis-resp2-resp3",
         blood_version: args.blood_version.clone(),
         oracle_name: "redis-server",
-        oracle_version: "7.4.12",
+        oracle_version: "auto",
     }
     .Ok(provide { tls.Disabled } {
         redis_interop.run_redis_suite("127.0.0.1", port, meta)

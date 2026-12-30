@@ -1,13 +1,13 @@
-/// Formal verification suite (`pkg/verify`) for `bench_vs`:
-/// 1. `BenchGateModel`: exhaustive BFS + live `Sut` (`build_comparison_report_with_footprints`)
+/// Formal verification suite (`pkg/verify`) and deterministic virtual-clock proof for `bench_vs`:
+/// 1. `BenchGateModel`: exhaustive BFS + live `Sut` (`build_comparison_report`)
 ///    proving checksum mismatch always fails `all_checksums_match` and CV > 5.0% always flags `NOISY`.
-/// 2. `BenchTimerModel`: `@derive(verify.Statechart)` + `verify.Temporal` liveness (`Eventually(Done)`)
-///    proving `BenchTimer` warmup -> calibrate -> sample -> done never loops forever.
+/// 2. Live `BenchTimer` warmup -> calibration -> 9-sample lifecycle driven deterministically
+///    under `std.sys.Clock.Test` + `std.sys.MemFs` (zero real sleeps).
 /// 3. `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` proof on `fnv1a64`.
 namespace bench_vs
 
 // ===========================================================================
-// 1. Report Checksum-Parity & Noise-Flagging Gate (`build_comparison_report_with_footprints`)
+// 1. Report Checksum-Parity & Noise-Flagging Gate (`build_comparison_report`)
 // ===========================================================================
 
 @derive(Copy, Eq, Hash)
@@ -182,129 +182,43 @@ test "formal/verify: BenchGateModel exhaustive explore + live Sut + mutation kil
     ])
 }
 
-// ===========================================================================
-// 2. BenchTimer Lifecycle Statechart + Liveness (`Eventually(Done)`)
-// ===========================================================================
-
-@derive(Copy, Eq, Hash, verify.Statechart)
-priv enum TimerPhase {
-    @verify.Statechart(initial: true, to: "Sampling", via: "calibrate")
-    Warmup,
-    @verify.Statechart(to: "Done", via: "finish")
-    Sampling,
-    @verify.Statechart(terminal: true)
-    Done,
-}
-
-@derive(Copy, Eq, Hash, verify.Statechart)
-priv struct TimerState {
-    pub phase: TimerPhase,
-    pub samples: u8,
-}
-
-@derive(Copy, Eq)
-priv enum TimerAct {
-    WarmupTick,
-    Calibrate,
-    SampleTick,
-    Stutter,
-}
-
-@derive(Copy, Eq)
-priv enum TimerPred { Done }
-
-@derive(Copy, Eq)
-priv enum TimerLaw { Progress }
-
-@derive(Copy)
-priv struct BenchTimerModel {}
-
-impl verify.Model<TimerState, TimerAct> for BenchTimerModel {
-    fn init(_m: Self, mut out: Vec<TimerState>) {
-        out.push(TimerState { phase: .Warmup, samples: 0u8 })
-    }
-
-    fn actions(_m: Self, s: TimerState, mut out: Vec<TimerAct>) {
-        match s.phase {
-            .Warmup => {
-                out.push(.WarmupTick)
-                out.push(.Calibrate)
-            }
-            .Sampling => out.push(.SampleTick),
-            .Done => out.push(.Stutter),
-        }
-    }
-
-    fn step(_m: Self, s: TimerState, a: TimerAct) -> Option<TimerState> {
-        match (s.phase, a) {
-            (.Warmup, .WarmupTick) => .Some(s),
-            (.Warmup, .Calibrate) => .Some(TimerState { phase: .Sampling, samples: 0u8 }),
-            (.Sampling, .SampleTick) => {
-                let next = s.samples + 1u8
-                if next >= 3u8 {
-                    .Some(TimerState { phase: .Done, samples: 3u8 })
-                } else {
-                    .Some(TimerState { phase: .Sampling, samples: next })
-                }
-            }
-            (.Done, .Stutter) => .Some(s),
-            _ => .None,
-        }
-    }
-
-    fn check(_m: Self, s: TimerState, mut broken: Vec<verify.FailureId>) {
-        if s.phase is .Done && s.samples != 3u8 {
-            broken.push(verify.FailureId.invariant("done_has_all_samples", .Custom("short_samples")))
-        }
-    }
-}
-
-impl verify.Named<TimerAct> for BenchTimerModel {
-    fn action_name(_m: Self, a: TimerAct) -> str {
-        match a {
-            .WarmupTick => "warmup_tick",
-            .Calibrate => "calibrate",
-            .SampleTick => "sample_tick",
-            .Stutter => "stutter",
-        }
-    }
-}
-
-impl verify.Temporal<TimerState, TimerAct, TimerPred, TimerLaw> for BenchTimerModel {
-    fn holds(_m: Self, p: TimerPred, s: TimerState) -> bool {
-        match p { .Done => s.phase is .Done }
-    }
-
-    fn law(_m: Self, a: TimerAct) -> Option<TimerLaw> {
-        match a {
-            .Calibrate | .SampleTick => .Some(.Progress),
-            _ => .None,
-        }
-    }
-
-    fn properties(_m: Self, mut props: Vec<verify.Property<TimerPred>>, mut fair: Vec<verify.Fairness<TimerLaw>>) {
-        props.push(verify.Property.Eventually { pred: .Done })
-        fair.push(verify.Fairness.Weak { law: .Progress })
-    }
-}
-
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn fnv1a64_zero_alloc_hot(data: [u8]) -> u64 {
     fnv1a64(data)
 }
 
-test "formal/verify: BenchTimerModel Statechart + Temporal liveness + @budget(0) fnv1a64" {
-    let sp = verify.spec<BenchTimerModel, TimerState, TimerAct>(BenchTimerModel {})
-    let found = sp.try_explore(.{ name: "bench_timer", deadlock: true })
-    found.verdict.assert_proved()
-    assert found.space.is_exhausted()
-    sp.liveness(found.space, .{ name: "bench_timer" })
+test "BenchTimer real lifecycle under Clock.Test + zero-pair gate + @budget(0) fnv1a64" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let timer = BenchTimer.start("synth-w", "blood-synth", 512u64, "clock-test", 100u64)
+        let loops: u64 = 0u64
+        while timer.step() {
+            // Each simulated iteration takes exactly 45 ms on the virtual clock:
+            // 3 warmup iters = 135 ms (>= 120 ms) -> avg = 45 ms -> iters_per_sample = 180 / 45 = 4.
+            // 9 samples x 4 iters = 36 measured iters -> total loops = 3 + 36 = 39.
+            std.sys.Clock.Test.advance(std.time.millis(45i64))
+            timer.record(256u64, 0xdeadbeefu64)
+            loops += 1u64
+            assert loops < 128u64
+        }
+        // Terminal state must stay false on repeated step().
+        assert !timer.step()
+        let row = timer.finish()
+        assert row.samples == BENCH_SAMPLES
+        assert row.iters_per_sample == 4u64
+        assert row.median_ns == 45_000_000u64
+        assert row.p95_ns == 45_000_000u64
+        assert row.cv_pct_x10 == 0u64
+        assert row.output_bytes == 256u64
+        assert row.checksum == 0xdeadbeefu64
+        assert loops == 39u64
+    }
 
-    let chart = verify.Spec.render_statechart(BenchTimerModel {}, "bench_timer", found)
-    assert chart.contains("stateDiagram-v2")
-    assert chart.contains("Warmup")
-    assert chart.contains("Sampling")
-    assert chart.contains("Done")
+    // Zero comparison pairs must fail the parity gate (F6).
+    let empty_rows: [BenchRow; 0] = []
+    let (md0, js0, ok0) = build_comparison_report(empty_rows, "host", "0.0.27")
+    assert !ok0
+    assert md0.contains("FAIL (0 COMPARISON PAIRS)")
+    assert js0.contains("\"all_checksums_match\":false")
 
     let data: [u8; 6] = ['f', 'o', 'o', 'b', 'a', 'r']
     assert fnv1a64_zero_alloc_hot(data) == 0x85944171f73967e8u64

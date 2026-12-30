@@ -76,6 +76,31 @@ priv fn elapsed_ms_since(t0_ns: u64) -> u64 {
     if now > t0_ns { (now - t0_ns) / 1_000_000u64 } else { 0u64 }
 }
 
+priv fn skipped_optional_report(spec: ReportSpec, detail: str) -> interop.SuiteReport {
+    let meta = interop.SuiteMeta {
+        suite: spec.suite.clone(),
+        blood_version: spec.blood_version.clone(),
+        oracle_name: spec.oracle_name.clone(),
+        oracle_version: "not-installed",
+    }
+    let cases: Vec<interop.CaseResult> = [
+        interop.CaseResult.documented_non_goal("${spec.suite}-optional-binary", detail, spec.oracle_name),
+    ]
+    interop.SuiteReport.from_cases(meta, move cases)
+}
+
+priv fn run_corpus_timed(name: str, args: Args) -> Option<interop.SuiteReport>
+    needs { std.sys.Process }
+{
+    let .Some(spec) = corpus_spec_for(name, args) else {
+        return .None
+    }
+    let suite = spec.report.suite.clone()
+    let oracle_name = spec.report.oracle_name.clone()
+    let t0 = std.perf.now_ns()
+    timed_report(exec_corpus_oracle(spec), suite, oracle_name, args.blood_version, t0)
+}
+
 priv fn no_report() -> Option<interop.SuiteReport> { .None }
 
 priv fn timed_report(
@@ -135,7 +160,14 @@ pub fn run_all(args: Args) -> u8
             }
         }
         let t_redis: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
-            if !has_redis { no_report() } else {
+            if !only_matches(only, "redis") {
+                no_report()
+            } else if !has_redis {
+                Option.Some(skipped_optional_report(
+                    ReportSpec { suite: "redis-resp2-resp3", oracle_name: "redis-server", blood_version: args.blood_version.clone() },
+                    "optional local binary '${args.redis_bin}' not installed",
+                ))
+            } else {
                 let t0 = std.perf.now_ns()
                 timed_report(exec_redis(args), "redis-resp2-resp3", "redis-server", args.blood_version, t0)
             }
@@ -147,28 +179,16 @@ pub fn run_all(args: Args) -> u8
             }
         }
         let t_md: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
-            if !only_matches(only, "md") { no_report() } else {
-                let t0 = std.perf.now_ns()
-                timed_report(exec_corpus_oracle(CorpusSpec { oracle_bin: args.commonmark_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "md-worker", report: ReportSpec { suite: "commonmark-0.31.2", oracle_name: "commonmark-spec", blood_version: args.blood_version.clone() } }), "commonmark-0.31.2", "commonmark-spec", args.blood_version, t0)
-            }
+            if !only_matches(only, "md") { no_report() } else { run_corpus_timed("md", args) }
         }
         let t_yaml: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
-            if !only_matches(only, "yaml") { no_report() } else {
-                let t0 = std.perf.now_ns()
-                timed_report(exec_corpus_oracle(CorpusSpec { oracle_bin: args.yaml_test_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "yaml-worker", report: ReportSpec { suite: "yaml-1.2.2", oracle_name: "yaml-test-suite", blood_version: args.blood_version.clone() } }), "yaml-1.2.2", "yaml-test-suite", args.blood_version, t0)
-            }
+            if !only_matches(only, "yaml") { no_report() } else { run_corpus_timed("yaml", args) }
         }
         let t_json: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
-            if !only_matches(only, "json") { no_report() } else {
-                let t0 = std.perf.now_ns()
-                timed_report(exec_corpus_oracle(CorpusSpec { oracle_bin: args.json_suite_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "json-worker", report: ReportSpec { suite: "json-rfc8259", oracle_name: "JSONTestSuite", blood_version: args.blood_version.clone() } }), "json-rfc8259", "JSONTestSuite", args.blood_version, t0)
-            }
+            if !only_matches(only, "json") { no_report() } else { run_corpus_timed("json", args) }
         }
         let t_url: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
-            if !only_matches(only, "url") { no_report() } else {
-                let t0 = std.perf.now_ns()
-                timed_report(exec_corpus_oracle(CorpusSpec { oracle_bin: args.wpt_url_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "url-worker", report: ReportSpec { suite: "url-whatwg-wpt", oracle_name: "wpt-url", blood_version: args.blood_version.clone() } }), "url-whatwg-wpt", "wpt-url", args.blood_version, t0)
-            }
+            if !only_matches(only, "url") { no_report() } else { run_corpus_timed("url", args) }
         }
         let t_comp: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
             if !only_matches(only, "compress") { no_report() } else {
@@ -188,11 +208,16 @@ pub fn run_all(args: Args) -> u8
                 timed_report(exec_parquet_or_arrow(args, true), "arrow-ipc", "arrow-rs", args.blood_version, t0)
             }
         }
-        let spanner_rep: Option<interop.SuiteReport> = if has_spanner {
+        let spanner_rep: Option<interop.SuiteReport> = if !only_matches(only, "spanner") {
+            .None
+        } else if !has_spanner {
+            .Some(skipped_optional_report(
+                ReportSpec { suite: "grpc-spanner-cpp", oracle_name: "cloud-spanner-emulator", blood_version: args.blood_version.clone() },
+                "optional local binary '${args.spanner_bin}' not installed",
+            ))
+        } else {
             let t0 = std.perf.now_ns()
             timed_report(exec_spanner(args), "grpc-spanner-cpp", "cloud-spanner-emulator", args.blood_version, t0)
-        } else {
-            .None
         }
         let out: Vec<interop.SuiteReport> = []
         let joined: [Option<interop.SuiteReport>; 15] = [

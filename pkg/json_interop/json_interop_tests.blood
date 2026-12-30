@@ -27,6 +27,29 @@ test "ndjson_worker_roundtrip" {
     })
     let bad_resp = std.json.decode<JsonEvalResp>(handle_ndjson_line(bad_req))?
     assert !bad_resp.ok
+
+    // Depth-513 nesting, invalid UTF-8, bad base64, and malformed request JSON must reject cleanly.
+    let deep: Vec<u8> = Vec.with_capacity(1026u64)
+    for _ in 0u64..513u64 { deep.push('[') }
+    for _ in 0u64..513u64 { deep.push(']') }
+    let deep_resp = std.json.decode<JsonEvalResp>(handle_ndjson_line(
+        std.json.encode(JsonEvalReq { raw_b64: std.enc.base64_str(deep.view_of(), .Standard) })
+    ))?
+    assert !deep_resp.ok
+
+    let bad_utf8: [u8; 4] = ['"', 0xffu8, 0xfeu8, '"']
+    let utf8_resp = std.json.decode<JsonEvalResp>(handle_ndjson_line(
+        std.json.encode(JsonEvalReq { raw_b64: std.enc.base64_str(bad_utf8, .Standard) })
+    ))?
+    assert !utf8_resp.ok
+
+    let b64_resp = std.json.decode<JsonEvalResp>(handle_ndjson_line(
+        std.json.encode(JsonEvalReq { raw_b64: "@@@bad@@@" })
+    ))?
+    assert !b64_resp.ok
+
+    let req_err = std.json.decode<JsonEvalResp>(handle_ndjson_line("{broken"))?
+    assert !req_err.ok
 }
 
 test "formal/verify: std.json.decode_value_bytes never traps on arbitrary byte streams" {

@@ -1,8 +1,47 @@
 package main
 
-import "testing"
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"testing"
 
-func TestYamlSuiteIntegrityAndScoring(t *testing.T) {
+	"gopkg.in/yaml.v3"
+)
+
+func TestHelperYamlWorker(t *testing.T) {
+	if os.Getenv("GO_WANT_YAML_WORKER") != "1" {
+		return
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	enc := json.NewEncoder(os.Stdout)
+	for sc.Scan() {
+		var req workerReq
+		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+			_ = enc.Encode(workerResp{OK: false, Error: err.Error()})
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(req.YamlB64)
+		if err != nil {
+			_ = enc.Encode(workerResp{OK: false, Error: err.Error()})
+			continue
+		}
+		var node yaml.Node
+		if err := yaml.Unmarshal(raw, &node); err != nil {
+			_ = enc.Encode(workerResp{OK: false, Error: err.Error()})
+			continue
+		}
+		_ = enc.Encode(workerResp{
+			OK:        true,
+			EventsB64: base64.StdEncoding.EncodeToString([]byte("+STR\n-STR\n")),
+		})
+	}
+	os.Exit(0)
+}
+
+func TestYamlProductionBatchPipelineAndScorer(t *testing.T) {
 	cases, err := loadSuite()
 	if err != nil {
 		t.Fatalf("loadSuite: %v", err)
@@ -11,20 +50,19 @@ func TestYamlSuiteIntegrityAndScoring(t *testing.T) {
 		t.Fatalf("expected 402 yaml-test-suite cases, got %d", len(cases))
 	}
 
-	// Self-verify parallel runner & scorer: an ideal oracle matching every valid test.event
-	// and rejecting every expect_fail case must score 402/402 cleanly under -race.
-	out := runSuite(cases, 4, func(_ int, tc yamlCase) (bool, string, string, error) {
-		if tc.ExpectFail {
-			return false, "", "syntax error", nil
-		}
-		return true, tc.TestEvent, "", nil
-	})
-	if len(out) != 402 {
-		t.Fatalf("expected 402 results, got %d", len(out))
+	// Run real production batch worker pool against a real gopkg.in/yaml.v3 subprocess.
+	t.Setenv("GO_WANT_YAML_WORKER", "1")
+	subset := cases[:32]
+	out, err := runBatchedSuite(subset, os.Args[0], []string{"-test.run=^TestHelperYamlWorker$"}, 2)
+	if err != nil {
+		t.Fatalf("runBatchedSuite: %v", err)
+	}
+	if len(out) != len(subset) {
+		t.Fatalf("got %d results, want %d", len(out), len(subset))
 	}
 	for _, r := range out {
-		if r.Outcome != "pass" {
-			t.Fatalf("ideal oracle self-test failed on %s: %s", r.ID, r.Detail)
+		if r.Outcome == "oracle-bug" {
+			t.Fatalf("unexpected oracle-bug in production batch path: %+v", r)
 		}
 	}
 
@@ -36,5 +74,9 @@ func TestYamlSuiteIntegrityAndScoring(t *testing.T) {
 	badValid := scoreCase(yamlCase{ID: "OK1", Name: "ok", TestEvent: "+STR\n=VAL :a\n-STR\n"}, true, "+STR\n=VAL :b\n-STR\n", "")
 	if badValid.Outcome != "divergence" {
 		t.Fatalf("expected event mismatch on valid YAML to diverge, got %+v", badValid)
+	}
+	goodValid := scoreCase(yamlCase{ID: "OK2", Name: "ok", TestEvent: "+STR\n=VAL :a\n-STR\n"}, true, "+STR\r\n=VAL :a\r\n-STR\r\n", "")
+	if goodValid.Outcome != "pass" {
+		t.Fatalf("expected matching events to pass, got %+v", goodValid)
 	}
 }

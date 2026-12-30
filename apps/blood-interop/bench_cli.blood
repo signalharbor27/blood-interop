@@ -185,7 +185,7 @@ priv fn fill_footprint_rss(mut fps: Vec<bench_vs.FootprintRow>, rows: [bench_vs.
         let max_rss: u64 = 0u64
         for r in rows {
             let matched = match fps[i].engine {
-                "blood-interop" => r.engine.starts_with("blood-std") || r.engine.starts_with("blood-pkg"),
+                "blood-interop" => (r.engine.starts_with("blood-std") || r.engine.starts_with("blood-pkg")) && !r.engine.ends_with("-server"),
                 "grpc-go-oracle" => r.engine.starts_with("go-grpc-go"),
                 "commonmark-oracle" => r.engine.starts_with("go-goldmark"),
                 "yaml-test-oracle" => r.engine.starts_with("go-yaml"),

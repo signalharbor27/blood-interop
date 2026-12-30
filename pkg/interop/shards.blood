@@ -1,5 +1,6 @@
-/// Pure deterministic trial shard planner (`caps: []`) for parallel differential fuzzing.
-namespace parquet_interop
+/// Pure deterministic trial shard planner and order-independent failure-index merge (`caps: []`)
+/// shared across all parallel `std.Tape` differential fuzzers (`compress_interop`, `parquet_interop`).
+namespace interop
 
 @derive(Copy, Eq)
 pub struct FuzzShard {

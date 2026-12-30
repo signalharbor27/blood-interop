@@ -68,11 +68,13 @@ echo "==> Generating deterministic shared fixtures in $FIX_DIR"
 ./target/blood-interop bench-fixtures --bench-dir "$FIX_DIR"
 
 echo "==> Running Blood pure-native benchmarks (single-core)"
-BLOOD_SINGLE_ONLY="$ONLY"
-if [ -z "$ONLY" ]; then
-    BLOOD_SINGLE_ONLY="compress,json,toml,yaml,url,md,parquet,arrow"
-fi
-if [ "$BLOOD_SINGLE_ONLY" != "par8" ] && [ "$BLOOD_SINGLE_ONLY" != "grpc" ] && [ "$BLOOD_SINGLE_ONLY" != "http1" ]; then
+BLOOD_SINGLE_ONLY=""
+for w in compress zstd lz4 gzip xz json toml yaml url md parquet arrow; do
+    if want "$w"; then
+        if [ -z "$BLOOD_SINGLE_ONLY" ]; then BLOOD_SINGLE_ONLY="$w"; else BLOOD_SINGLE_ONLY="$BLOOD_SINGLE_ONLY,$w"; fi
+    fi
+done
+if [ -n "$BLOOD_SINGLE_ONLY" ]; then
     $PIN_CPU ./target/blood-interop bench-blood \
         --bench-dir "$FIX_DIR" \
         --cm-spec-json "$ROOT/oracles/commonmark-go/spec.json" \
@@ -126,27 +128,28 @@ if want url; then
     $PIN_CPU ./target/wpt-url-oracle --bench "$FIX_DIR/urls-256.txt" > "$RAW_DIR/url-go.json"
 fi
 
+SRV_PORT=""
 start_server() {
     ready_file="$1"
     shift
     rm -f "$ready_file"
     $PIN_SRV "$@" > "$ready_file" 2>/dev/null &
     SRV_PID=$!
-    port=""
+    SRV_PORT=""
     i=0
     while [ "$i" -lt 100 ]; do
         if [ -s "$ready_file" ]; then
-            port=$(awk 'NR==1 && $1=="READY" { print $2 }' "$ready_file")
-            if [ -n "$port" ]; then break; fi
+            SRV_PORT=$(awk 'NR==1 && $1=="READY" { print $2 }' "$ready_file")
+            if [ -n "$SRV_PORT" ]; then break; fi
         fi
         sleep 0.02
         i=$((i + 1))
     done
-    if [ -z "$port" ]; then
+    if [ -z "$SRV_PORT" ]; then
         echo "error: server did not emit READY ($*)" >&2
+        stop_server
         exit 2
     fi
-    printf '%s' "$port"
 }
 
 stop_server() {
@@ -159,7 +162,8 @@ stop_server() {
 
 if want grpc; then
     echo "==> Running gRPC h2c client shootout (Blood vs grpc-go against grpc-go & tonic servers)"
-    GO_PORT=$(start_server "$RAW_DIR/grpc-go.ready" ./target/grpc-go-oracle --addr 127.0.0.1:0)
+    start_server "$RAW_DIR/grpc-go.ready" ./target/grpc-go-oracle --addr 127.0.0.1:0
+    GO_PORT="$SRV_PORT"
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$GO_PORT" \
         --bench-workload grpc-unary-1000-vs-go \
         --bench-note "1000 seq 256B unary Echo RPCs vs grpc-go server" \
@@ -180,7 +184,8 @@ if want grpc; then
         > "$RAW_DIR/grpc-srv-go-mux.json"
     stop_server
 
-    TONIC_PORT=$(start_server "$RAW_DIR/grpc-tonic.ready" ./target/grpc-tonic-rs --addr 127.0.0.1:0)
+    start_server "$RAW_DIR/grpc-tonic.ready" ./target/grpc-tonic-rs --addr 127.0.0.1:0
+    TONIC_PORT="$SRV_PORT"
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$TONIC_PORT" \
         --bench-workload grpc-unary-1000-vs-tonic \
         --bench-note "1000 seq 256B unary Echo RPCs vs Rust tonic server" \
@@ -202,7 +207,8 @@ if want grpc; then
     stop_server
 
     echo "==> Running 3-way gRPC server shootout: Blood ServerConnection (sequential + 16-stream H2 mux)"
-    BLOOD_PORT=$(start_server "$RAW_DIR/grpc-blood.ready" ./target/blood-interop grpc-serve-bench --trials 2)
+    start_server "$RAW_DIR/grpc-blood.ready" ./target/blood-interop grpc-serve-bench --trials 2
+    BLOOD_PORT="$SRV_PORT"
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$BLOOD_PORT" \
         --bench-workload grpc-server-unary-1000 \
         --bench-engine blood-grpc-server --bench-lang "Blood (pure)" \
@@ -218,21 +224,24 @@ fi
 
 if want http1; then
     echo "==> Running 3-way HTTP/1.1 keep-alive server shootout (8 conns x 500 GET /bench = 4,000 reqs)"
-    H1_BLOOD_PORT=$(start_server "$RAW_DIR/http1-blood.ready" ./target/blood-interop http1-serve-bench)
+    start_server "$RAW_DIR/http1-blood.ready" ./target/blood-interop http1-serve-bench
+    H1_BLOOD_PORT="$SRV_PORT"
     $PIN_CPU ./target/http1-oracle --bench-client --target "127.0.0.1:$H1_BLOOD_PORT" \
         --engine blood-pkg-http-server --lang "Blood (pure)" \
         --note "8 keep-alive conns x 500 GET /bench (256B) served by Blood BoundServer" \
         > "$RAW_DIR/http1-srv-blood.json"
     stop_server
 
-    H1_GO_PORT=$(start_server "$RAW_DIR/http1-go.ready" ./target/http1-oracle --serve --addr 127.0.0.1:0)
+    start_server "$RAW_DIR/http1-go.ready" ./target/http1-oracle --serve --addr 127.0.0.1:0
+    H1_GO_PORT="$SRV_PORT"
     $PIN_CPU ./target/http1-oracle --bench-client --target "127.0.0.1:$H1_GO_PORT" \
         --engine go-net-http-server --lang "Go (net/http)" \
         --note "8 keep-alive conns x 500 GET /bench (256B) served by Go net/http" \
         > "$RAW_DIR/http1-srv-go.json"
     stop_server
 
-    H1_RUST_PORT=$(start_server "$RAW_DIR/http1-rust.ready" ./target/grpc-tonic-rs --http1-serve --addr 127.0.0.1:0)
+    start_server "$RAW_DIR/http1-rust.ready" ./target/grpc-tonic-rs --http1-serve --addr 127.0.0.1:0
+    H1_RUST_PORT="$SRV_PORT"
     $PIN_CPU ./target/http1-oracle --bench-client --target "127.0.0.1:$H1_RUST_PORT" \
         --engine rust-hyper-1.13-server --lang "Rust (hyper 1.13)" \
         --note "8 keep-alive conns x 500 GET /bench (256B) served by Rust hyper" \
@@ -257,10 +266,17 @@ CPU_MODEL=$(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/nu
 CORES=$(nproc 2>/dev/null || echo 1)
 HOST_INFO="$CPU_MODEL ($CORES vCPU, $(uname -s) $(uname -r))"
 
-echo "==> Verifying 100% checksum parity & rendering benchmarks/BENCHMARK_REPORT.md + benchmarks/results.json"
+OUT_MD="$ROOT/benchmarks/BENCHMARK_REPORT.md"
+OUT_JSON="$ROOT/benchmarks/results.json"
+if [ -n "$ONLY" ]; then
+    OUT_MD="$ROOT/target/bench-filtered.md"
+    OUT_JSON="$ROOT/target/bench-filtered.json"
+fi
+
+echo "==> Verifying 100% checksum parity & rendering $OUT_MD + $OUT_JSON"
 ./target/blood-interop bench-report \
     --bench-inputs "$INPUTS" \
     --bench-footprint "$RAW_DIR/footprints.meta" \
-    --bench-md "$ROOT/benchmarks/BENCHMARK_REPORT.md" \
-    --bench-json "$ROOT/benchmarks/results.json" \
+    --bench-md "$OUT_MD" \
+    --bench-json "$OUT_JSON" \
     --host-info "$HOST_INFO"

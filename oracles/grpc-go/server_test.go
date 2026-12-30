@@ -17,24 +17,26 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-func startTestServer(t *testing.T) (string, func()) {
+func startTestServer(t *testing.T) (string, <-chan struct{}, func()) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	var wireCancelResets atomic.Uint64
+	cancelCh := make(chan struct{}, 1)
 	var lastRespWireFlag atomic.Uint64
 	var lastRespWireBytes atomic.Uint64
 	inspectLis := &h2CancelInspectListener{
 		Listener:          lis,
 		cancelResets:      &wireCancelResets,
+		onCancel:          cancelCh,
 		lastRespWireFlag:  &lastRespWireFlag,
 		lastRespWireBytes: &lastRespWireBytes,
 	}
 	srv := newOracleServer(&wireCancelResets, &lastRespWireFlag, &lastRespWireBytes)
 	go func() { _ = srv.Serve(inspectLis) }()
-	return lis.Addr().String(), func() {
+	return lis.Addr().String(), cancelCh, func() {
 		srv.Stop()
 		_ = lis.Close()
 	}
@@ -51,7 +53,7 @@ func dialStockProtoClient(t *testing.T, addr string) *grpc.ClientConn {
 }
 
 func TestOracleSelfVerification(t *testing.T) {
-	addr, stop := startTestServer(t)
+	addr, cancelCh, stop := startTestServer(t)
 	defer stop()
 	conn := dialStockProtoClient(t, addr)
 
@@ -217,20 +219,17 @@ func TestOracleSelfVerification(t *testing.T) {
 		cCancel()
 		_ = bs.RecvMsg(newMsg("EchoResponse"))
 
-		observed := false
-		for i := 0; i < 20; i++ {
-			probe := newMsg("EchoResponse")
-			if err := conn.Invoke(ctx, "/interop.v1.InteropService/Unary", newMsg("EchoRequest"), probe); err != nil {
-				t.Fatalf("post-cancel probe failed: %v", err)
-			}
-			if getField(probe, "observed_peer_cancels").Uint() > 0 {
-				observed = true
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-cancelCh:
+		case <-ctx.Done():
+			t.Fatalf("server never observed peer cancellation: %v", ctx.Err())
 		}
-		if !observed {
-			t.Fatalf("server never observed peer cancellation")
+		probe := newMsg("EchoResponse")
+		if err := conn.Invoke(ctx, "/interop.v1.InteropService/Unary", newMsg("EchoRequest"), probe); err != nil {
+			t.Fatalf("post-cancel probe failed: %v", err)
+		}
+		if getField(probe, "observed_peer_cancels").Uint() == 0 {
+			t.Fatalf("expected observed_peer_cancels > 0 after cancel signal")
 		}
 	})
 

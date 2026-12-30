@@ -195,7 +195,13 @@ priv fn classify_mutant_outcome(
     .None
 }
 
-priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<interop.CaseResult> {
+priv enum CorruptTrialResult {
+    Match,
+    BloodStricter,
+    Hit(interop.CaseResult),
+}
+
+priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> CorruptTrialResult {
     // Test framed codecs with integrity checksums (zstd, lz4-frame, xz, gzip).
     let codec = match t.pick(4u64) {
         0u64 => "zstd",
@@ -206,7 +212,7 @@ priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<inte
     let payload = gen_biased_payload(mut t)
     let valid = match w.compress(codec, 1i32, payload.view_of()) {
         .Ok(v) => v,
-        .Err(e) => return .Some(interop.CaseResult.oracle_bug("compress-diff-fuzz-corrupt", e, ORACLE_REF)),
+        .Err(e) => return .Hit(interop.CaseResult.oracle_bug("compress-diff-fuzz-corrupt", e, ORACLE_REF)),
     }
     // Apply 1 of 3 deterministic Frostbyrne-style stream mutations: truncate, bit-flip, or append.
     let mutant = valid.clone()
@@ -233,30 +239,33 @@ priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<inte
     let c_res = w.decompress(codec, mutant.view_of(), MAX_DEC_BYTES)
     let b_res = blood_decompress(codec, mutant.view_of(), MAX_DEC_BYTES)
     match (c_res, b_res) {
-        (.Err(.Transport(e)), _) => classify_mutant_outcome(codec, 2u8, false, false, e),
-        (.Ok(c_out), .Ok(b_out)) => classify_mutant_outcome(
+        (.Err(.Transport(e)), _) => match classify_mutant_outcome(codec, 2u8, false, false, e) {
+            .Some(r) => .Hit(move r),
+            .None => .Match,
+        },
+        (.Ok(c_out), .Ok(b_out)) => match classify_mutant_outcome(
             codec,
             0u8,
             true,
             std.bytes.eq(c_out.view_of(), b_out.view_of()),
             "c=${c_out.len()}B b=${b_out.len()}B",
-        ),
-        (.Err(.CodecReject(ce)), .Ok(b_out)) => classify_mutant_outcome(
+        ) {
+            .Some(r) => .Hit(move r),
+            .None => .Match,
+        },
+        (.Err(.CodecReject(ce)), .Ok(b_out)) => match classify_mutant_outcome(
             codec,
             1u8,
             true,
             false,
             "b=${b_out.len()}B (${ce})",
-        ),
-        (.Err(.CodecReject(_)), .Err(_)) => classify_mutant_outcome(codec, 1u8, false, false, ""),
-        (.Ok(_), .Err(_)) => classify_mutant_outcome(codec, 0u8, false, false, ""),
+        ) {
+            .Some(r) => .Hit(move r),
+            .None => .Match,
+        },
+        (.Err(.CodecReject(_)), .Err(_)) => .Match,
+        (.Ok(_), .Err(_)) => .BloodStricter,
     }
-}
-
-@derive(Copy)
-priv struct Shard {
-    pub start: u64,
-    pub count: u64,
 }
 
 priv struct ShardHit {
@@ -264,79 +273,114 @@ priv struct ShardHit {
     pub result: interop.CaseResult,
 }
 
-priv fn split_shards(trials: u64, jobs: u64) -> Vec<Shard> {
-    let out: Vec<Shard> = []
-    if trials == 0u64 { return out }
-    let w = if jobs == 0u64 { 1u64 } else if jobs > 8u64 { 8u64 } else { jobs }
-    if w > trials { w = trials }
-    let base = trials / w
-    let rem = trials % w
-    let cur: u64 = 0u64
-    for i in 0u64..w {
-        let c = base + if i < rem { 1u64 } else { 0u64 }
-        out.push(Shard { start: cur, count: c })
-        cur += c
-    }
-    out
+priv struct BothShardHits {
+    pub rt: Option<ShardHit>,
+    pub corrupt: Option<ShardHit>,
+    pub blood_stricter: u64,
 }
 
-priv fn run_parallel_fuzz(
-    bin_path: str,
+priv fn pick_earliest_compress_hit(
+    id: str,
     seed: u64,
     trials: u64,
-    jobs: u64,
-    corrupt: bool,
-) -> interop.CaseResult
-    needs { std.sys.Process, std.tasks.Tasks }
-{
-    let id = if corrupt { "compress-diff-fuzz-corrupt" } else { "compress-diff-fuzz-roundtrip" }
-    let shards = split_shards(trials, jobs)
-    let hits: Vec<Option<ShardHit>> = std.tasks.par_map(shards) { shard =>
-        let bp = bin_path.clone()
-        let w = match try CompressOracle.spawn(bp) {
-            .Ok(ok_w) => ok_w,
-            .Err(err) => return .Some(ShardHit {
-                trial_index: shard.start,
-                result: interop.CaseResult.oracle_bug(
-                    if corrupt { "compress-diff-fuzz-corrupt" } else { "compress-diff-fuzz-roundtrip" },
-                    "worker spawn failed: ${err}",
-                    ORACLE_REF,
-                ),
-            }),
-        }
-        defer CompressOracle.abort(move w)
-        for off in 0u64..shard.count {
-            let ti = shard.start + off
-            let t = std.tape.fresh_biased(seed.wrapping_add(ti.wrapping_mul(0x9e3779b97f4a7c15u64)))
-            let res = if corrupt {
-                run_corrupt_trial(mut w, mut t)
-            } else {
-                run_roundtrip_trial(mut w, mut t)
-            }
-            if res is .Some(r) {
-                return .Some(ShardHit { trial_index: ti, result: move r })
-            }
-        }
-        .None
-    }
-    let best_idx: u64 = std.u64.MAX
+    workers: u64,
+    stricter_count: u64,
+    move hits: Vec<Option<ShardHit>>,
+) -> interop.CaseResult {
+    let best_idx: Option<u64> = .None
     let best: Option<interop.CaseResult> = .None
     for item in move hits {
         if item is .Some(h) {
-            if h.trial_index < best_idx {
-                best_idx = h.trial_index
+            let next = interop.merge_min_trial_index(best_idx, .Some(h.trial_index))
+            if next != best_idx {
+                best_idx = next
                 best = .Some(move h.result)
             }
         }
     }
     match move best {
         .Some(r) => r,
-        .None => interop.CaseResult.pass(
-            id,
-            "${trials} parallel std.Tape trials (seed=${seed}, workers=${shards.len()}) matched C reference",
-            ORACLE_REF,
-        ),
+        .None => if stricter_count > 0u64 {
+            interop.CaseResult.pass(
+                id,
+                "${trials} parallel std.Tape trials (seed=${seed}, workers=${workers}, blood_stricter=${stricter_count}) matched C reference",
+                ORACLE_REF,
+            )
+        } else {
+            interop.CaseResult.pass(
+                id,
+                "${trials} parallel std.Tape trials (seed=${seed}, workers=${workers}) matched C reference",
+                ORACLE_REF,
+            )
+        },
     }
+}
+
+priv fn run_parallel_fuzz_both(
+    bin_path: str,
+    rt_seed: u64,
+    corrupt_seed: u64,
+    trials: u64,
+    jobs: u64,
+) -> (interop.CaseResult, interop.CaseResult)
+    needs { std.sys.Process, std.tasks.Tasks }
+{
+    let shards = interop.plan_fuzz_shards(trials, jobs)
+    let workers = shards.len()
+    let hits: Vec<BothShardHits> = std.tasks.par_map(shards) { shard =>
+        let bp = bin_path.clone()
+        let w = match try CompressOracle.spawn(bp) {
+            .Ok(ok_w) => ok_w,
+            .Err(err) => return BothShardHits {
+                rt: .Some(ShardHit {
+                    trial_index: shard.start_offset,
+                    result: interop.CaseResult.oracle_bug("compress-diff-fuzz-roundtrip", "worker spawn failed: ${err}", ORACLE_REF),
+                }),
+                corrupt: .Some(ShardHit {
+                    trial_index: shard.start_offset,
+                    result: interop.CaseResult.oracle_bug("compress-diff-fuzz-corrupt", "worker spawn failed: ${err}", ORACLE_REF),
+                }),
+                blood_stricter: 0u64,
+            },
+        }
+        defer CompressOracle.abort(move w)
+        let rt_hit: Option<ShardHit> = .None
+        for off in 0u64..shard.count {
+            let ti = shard.start_offset + off
+            let t = std.tape.fresh_biased(rt_seed.wrapping_add(ti.wrapping_mul(0x9e3779b97f4a7c15u64)))
+            if run_roundtrip_trial(mut w, mut t) is .Some(r) {
+                rt_hit = .Some(ShardHit { trial_index: ti, result: move r })
+                break
+            }
+        }
+        let c_hit: Option<ShardHit> = .None
+        let stricter: u64 = 0u64
+        for off in 0u64..shard.count {
+            let ti = shard.start_offset + off
+            let t = std.tape.fresh_biased(corrupt_seed.wrapping_add(ti.wrapping_mul(0x9e3779b97f4a7c15u64)))
+            match run_corrupt_trial(mut w, mut t) {
+                .Match => (),
+                .BloodStricter => stricter += 1u64,
+                .Hit(r) => {
+                    c_hit = .Some(ShardHit { trial_index: ti, result: move r })
+                    break
+                }
+            }
+        }
+        BothShardHits { rt: move rt_hit, corrupt: move c_hit, blood_stricter: stricter }
+    }
+    let rt_hits: Vec<Option<ShardHit>> = Vec.with_capacity(workers)
+    let c_hits: Vec<Option<ShardHit>> = Vec.with_capacity(workers)
+    let total_stricter: u64 = 0u64
+    for item in move hits {
+        rt_hits.push(move item.rt)
+        c_hits.push(move item.corrupt)
+        total_stricter += item.blood_stricter
+    }
+    (
+        pick_earliest_compress_hit("compress-diff-fuzz-roundtrip", rt_seed, trials, workers, 0u64, move rt_hits),
+        pick_earliest_compress_hit("compress-diff-fuzz-corrupt", corrupt_seed, trials, workers, total_stricter, move c_hits),
+    )
 }
 
 priv fn case_negative_bounds(mut w: CompressOracle) -> interop.CaseResult {
@@ -406,6 +450,13 @@ pub fn run_compress_suite(
     let xz_lvls: [i32; 2] = [0i32, 3i32]
     let gz_lvls: [i32; 3] = [0i32, 1i32, 6i32]
 
+    let (rt_res, corrupt_res) = run_parallel_fuzz_both(
+        bin_path,
+        seed,
+        seed ^ 0x5555_aaaa_1234_5678u64,
+        trials,
+        jobs,
+    )
     let cases: Vec<interop.CaseResult> = [
         case_bidi_matrix(mut w, "zstd", zstd_lvls),
         case_bidi_matrix(mut w, "lz4-frame", lz4_lvls),
@@ -413,8 +464,8 @@ pub fn run_compress_suite(
         case_bidi_matrix(mut w, "xz", xz_lvls),
         case_bidi_matrix(mut w, "gzip", gz_lvls),
         case_negative_bounds(mut w),
-        run_parallel_fuzz(bin_path, seed, trials, jobs, false),
-        run_parallel_fuzz(bin_path, seed ^ 0x5555_aaaa_1234_5678u64, trials, jobs, true),
+        move rt_res,
+        move corrupt_res,
     ]
     .Ok(interop.SuiteReport.from_cases(final_meta, move cases))
 }

@@ -1,12 +1,41 @@
 package main
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"testing"
 )
 
-func TestJSONTestSuiteIntegrityAndGoStdlibSelfCheck(t *testing.T) {
+func TestHelperJSONWorker(t *testing.T) {
+	if os.Getenv("GO_WANT_JSON_WORKER") != "1" {
+		return
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	enc := json.NewEncoder(os.Stdout)
+	for sc.Scan() {
+		var req workerReq
+		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+			_ = enc.Encode(workerResp{OK: false, Error: err.Error()})
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(req.RawB64)
+		if err != nil {
+			_ = enc.Encode(workerResp{OK: false, Error: err.Error()})
+			continue
+		}
+		if !json.Valid(raw) {
+			_ = enc.Encode(workerResp{OK: false, Error: "invalid json"})
+			continue
+		}
+		_ = enc.Encode(workerResp{OK: true})
+	}
+	os.Exit(0)
+}
+
+func TestJSONTestSuiteProductionBatchAgainstGoStdlib(t *testing.T) {
 	cases, err := loadSuite()
 	if err != nil {
 		t.Fatalf("loadSuite: %v", err)
@@ -15,17 +44,11 @@ func TestJSONTestSuiteIntegrityAndGoStdlibSelfCheck(t *testing.T) {
 		t.Fatalf("expected 318 JSONTestSuite cases, got %d", len(cases))
 	}
 
-	// Self-verify parallel runner against Go stdlib encoding/json (validating all 95 y_ cases accept).
-	out := runSuite(cases, 4, func(_ int, tc jsonCase) (bool, string, error) {
-		raw, err := base64.StdEncoding.DecodeString(tc.RawB64)
-		if err != nil {
-			return false, "", err
-		}
-		if !json.Valid(raw) {
-			return false, "invalid json", nil
-		}
-		return true, "", nil
-	})
+	t.Setenv("GO_WANT_JSON_WORKER", "1")
+	out, err := runBatchedSuite(cases, os.Args[0], []string{"-test.run=^TestHelperJSONWorker$"}, 4)
+	if err != nil {
+		t.Fatalf("runBatchedSuite: %v", err)
+	}
 	if len(out) != 318 {
 		t.Fatalf("expected 318 results, got %d", len(out))
 	}
@@ -36,10 +59,9 @@ func TestJSONTestSuiteIntegrityAndGoStdlibSelfCheck(t *testing.T) {
 		}
 	}
 	if yPass != 95 {
-		t.Fatalf("expected Go encoding/json to accept all 95 y_ cases, got %d", yPass)
+		t.Fatalf("expected Go encoding/json batch worker to accept all 95 y_ cases, got %d", yPass)
 	}
 
-	// Verify scoring rejects false-accept on n_ and false-reject on y_.
 	if s := scoreCase(jsonCase{ID: "n_bad", Kind: "n"}, true, ""); s.Outcome != "divergence" {
 		t.Fatalf("expected n_ accept to diverge, got %+v", s)
 	}

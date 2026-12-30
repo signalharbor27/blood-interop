@@ -20,12 +20,30 @@ test "toml_tagged_json_basic_types_and_spec_versions" {
 }
 
 test "toml_ndjson_worker_roundtrip" {
-    let payload = std.enc.base64_str(std.bytes.of_str("k = 7\n").view_of(), .Standard)
-    let req_line = std.json.encode(TomlDecodeReq { toml_b64: move payload, spec: "1.0.0" })
-    let resp_line = handle_ndjson_line(req_line)
-    let resp = std.json.decode<TomlDecodeResp>(resp_line)?
-    assert resp.ok
-    assert resp.json.contains("\"value\":\"7\"")
+    let r10 = std.json.decode<TomlDecodeResp>(handle_ndjson_line(
+        std.json.encode(TomlDecodeReq { toml_b64: std.enc.base64_str(std.bytes.of_str("k = 7\n").view_of(), .Standard), spec: "1.0.0" })
+    ))?
+    assert r10.ok && r10.json.contains("\"value\":\"7\"")
+
+    // TOML 1.1 inline table trailing comma accepted.
+    let r11 = std.json.decode<TomlDecodeResp>(handle_ndjson_line(
+        std.json.encode(TomlDecodeReq { toml_b64: std.enc.base64_str(std.bytes.of_str("t = { a = 1, }\n").view_of(), .Standard), spec: "1.1.0" })
+    ))?
+    assert r11.ok
+
+    // Invalid TOML, bad base64, and malformed JSON each return valid JSON with ok=false.
+    let r_inv = std.json.decode<TomlDecodeResp>(handle_ndjson_line(
+        std.json.encode(TomlDecodeReq { toml_b64: std.enc.base64_str(std.bytes.of_str("a = = 1\n").view_of(), .Standard), spec: "1.1.0" })
+    ))?
+    assert !r_inv.ok
+
+    let r_b64 = std.json.decode<TomlDecodeResp>(handle_ndjson_line(
+        std.json.encode(TomlDecodeReq { toml_b64: "!!!not-base64!!!", spec: "1.1.0" })
+    ))?
+    assert !r_b64.ok
+
+    let r_json = std.json.decode<TomlDecodeResp>(handle_ndjson_line("{not-json"))?
+    assert !r_json.ok
 }
 
 test "formal/verify: arbitrary bytes never trap pkg/toml parser in V1_0 or V1_1" {

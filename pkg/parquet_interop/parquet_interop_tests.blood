@@ -126,7 +126,7 @@ test "formal/verify: plan_fuzz_shards partitions 0..trials exactly with zero ove
     verify.property(seed: 909, trials: 250) { mut t =>
         let trials = t.uint_span(0u64, 250u64)
         let jobs = t.uint_span(0u64, 32u64)
-        let shards = plan_fuzz_shards(trials, jobs)
+        let shards = interop.plan_fuzz_shards(trials, jobs)
         if trials == 0u64 {
             return shards.len() == 0u64
         }

@@ -24,3 +24,30 @@ test "cli.parse handles grpc suite and custom flags" {
     assert cleared.len() == 2 && cleared[0] == "a" && cleared[1] == "b"
     assert parse_cleared_ids("   ").len() == 0
 }
+
+test "only_matches enforces exact trimmed tokens without substring leaks" {
+    assert only_matches("", "grpc")
+    assert only_matches("", "grpc-server")
+    assert only_matches("grpc", "grpc")
+    assert !only_matches("grpc", "grpc-server")
+    assert only_matches("grpc,redis", "redis")
+    assert !only_matches("grpc,redis", "grpc-server")
+    assert only_matches(" md , yaml ", "md")
+    assert only_matches(" md , yaml ", "yaml")
+    assert !only_matches(" md , yaml ", "json")
+}
+
+test "formal/verify: parse_ready_line enforces valid u16 port bounds" {
+    verify.property(seed: 65535, trials: 200) { mut t =>
+        let port = t.uint_span(0u64, 70_000u64)
+        let parsed = parse_ready_line("READY ${port} v1.0")
+        if port >= 1u64 && port <= 65535u64 {
+            match parsed {
+                .Some(b) => b.port.to_u64() == port && b.version == "v1.0",
+                .None => false,
+            }
+        } else {
+            parsed is .None
+        }
+    }
+}

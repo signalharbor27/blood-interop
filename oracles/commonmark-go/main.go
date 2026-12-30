@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
@@ -9,11 +8,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"strings"
-	"sync"
+
+	"blood-interop/oracles/workerpool"
 )
 
 const (
@@ -29,18 +27,6 @@ type specExample struct {
 	Section  string `json:"section"`
 	Markdown string `json:"markdown"`
 	HTML     string `json:"html"`
-}
-
-type caseOut struct {
-	ID        string `json:"id"`
-	Outcome   string `json:"outcome"`
-	Detail    string `json:"detail"`
-	OracleRef string `json:"oracle_ref"`
-}
-
-type payloadOut struct {
-	OracleVersion string    `json:"oracle_version"`
-	Cases         []caseOut `json:"cases"`
 }
 
 type workerReq struct {
@@ -63,139 +49,6 @@ func loadSpec() ([]specExample, error) {
 		return nil, fmt.Errorf("decode spec.json: %w", err)
 	}
 	return examples, nil
-}
-
-type worker struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	writer *bufio.Writer
-	reader *bufio.Reader
-}
-
-func spawnWorker(bin string, args []string) (*worker, error) {
-	cmd := exec.Command(bin, args...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, err
-	}
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return nil, err
-	}
-	return &worker{
-		cmd:    cmd,
-		stdin:  stdin,
-		writer: bufio.NewWriterSize(stdin, 64*1024),
-		reader: bufio.NewReaderSize(stdout, 64*1024),
-	}, nil
-}
-
-func (w *worker) close() {
-	_ = w.stdin.Close()
-	_ = w.cmd.Wait()
-}
-
-// renderBatch pipelines a slice of Markdown inputs in one flushed pipe write,
-// eliminating per-case synchronous round-trip syscalls.
-func (w *worker) renderBatch(inputs []string) ([]string, error) {
-	for _, md := range inputs {
-		reqBytes, err := json.Marshal(workerReq{
-			MdB64: base64.StdEncoding.EncodeToString([]byte(md)),
-		})
-		if err != nil {
-			return nil, err
-		}
-		if _, err := w.writer.Write(reqBytes); err != nil {
-			return nil, err
-		}
-		if err := w.writer.WriteByte('\n'); err != nil {
-			return nil, err
-		}
-	}
-	if err := w.writer.Flush(); err != nil {
-		return nil, err
-	}
-	out := make([]string, len(inputs))
-	for i := range inputs {
-		line, err := w.reader.ReadBytes('\n')
-		if err != nil {
-			return nil, err
-		}
-		var resp workerResp
-		if err := json.Unmarshal(line, &resp); err != nil {
-			return nil, err
-		}
-		if !resp.OK {
-			return nil, fmt.Errorf("worker error: %s", resp.Error)
-		}
-		raw, err := base64.StdEncoding.DecodeString(resp.HTMLB64)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = string(raw)
-	}
-	return out, nil
-}
-
-func runExamples(examples []specExample, workers int, renderFn func(wIdx int, md string) (string, error)) []caseOut {
-	results := make([]caseOut, len(examples))
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(examples) {
-		workers = len(examples)
-	}
-	jobs := make(chan int, len(examples))
-	for i := range examples {
-		jobs <- i
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	for wi := 0; wi < workers; wi++ {
-		wg.Add(1)
-		go func(workerIdx int) {
-			defer wg.Done()
-			for idx := range jobs {
-				ex := examples[idx]
-				id := fmt.Sprintf("cm-%03d-%s", ex.Example, slug(ex.Section))
-				ref := fmt.Sprintf("CommonMark 0.31.2 Example %d (%s)", ex.Example, ex.Section)
-				got, err := renderFn(workerIdx, ex.Markdown)
-				if err != nil {
-					results[idx] = caseOut{
-						ID:        id,
-						Outcome:   "oracle-bug",
-						Detail:    err.Error(),
-						OracleRef: ref,
-					}
-					continue
-				}
-				if got == ex.HTML {
-					results[idx] = caseOut{
-						ID:        id,
-						Outcome:   "pass",
-						Detail:    "exact HTML match",
-						OracleRef: ref,
-					}
-				} else {
-					results[idx] = caseOut{
-						ID:        id,
-						Outcome:   "divergence",
-						Detail:    fmt.Sprintf("got %q, want %q", truncate(got, 180), truncate(ex.HTML, 180)),
-						OracleRef: ref,
-					}
-				}
-			}
-		}(wi)
-	}
-	wg.Wait()
-	return results
 }
 
 func slug(s string) string {
@@ -221,6 +74,53 @@ func truncate(s string, max int) string {
 	return s[:max] + "..."
 }
 
+func scoreExample(ex specExample, line []byte) workerpool.CaseOut {
+	id := fmt.Sprintf("cm-%03d-%s", ex.Example, slug(ex.Section))
+	ref := fmt.Sprintf("CommonMark 0.31.2 Example %d (%s)", ex.Example, ex.Section)
+	var resp workerResp
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return workerpool.CaseOut{ID: id, Outcome: "divergence", Detail: fmt.Sprintf("malformed worker JSON: %v", err), OracleRef: ref}
+	}
+	if !resp.OK {
+		return workerpool.CaseOut{ID: id, Outcome: "divergence", Detail: fmt.Sprintf("worker error: %s", truncate(resp.Error, 160)), OracleRef: ref}
+	}
+	raw, err := base64.StdEncoding.DecodeString(resp.HTMLB64)
+	if err != nil {
+		return workerpool.CaseOut{ID: id, Outcome: "divergence", Detail: fmt.Sprintf("invalid html_b64: %v", err), OracleRef: ref}
+	}
+	got := string(raw)
+	if got == ex.HTML {
+		return workerpool.CaseOut{ID: id, Outcome: "pass", Detail: "exact HTML match", OracleRef: ref}
+	}
+	return workerpool.CaseOut{
+		ID:        id,
+		Outcome:   "divergence",
+		Detail:    fmt.Sprintf("got %q, want %q", truncate(got, 180), truncate(ex.HTML, 180)),
+		OracleRef: ref,
+	}
+}
+
+func runBatchedSpec(examples []specExample, bin string, args []string, workers int) ([]workerpool.CaseOut, error) {
+	return workerpool.RunBatched(
+		examples,
+		workers,
+		32,
+		func() (*workerpool.Worker, error) { return workerpool.Spawn(bin, args) },
+		func(ex specExample) ([]byte, error) {
+			return json.Marshal(workerReq{MdB64: base64.StdEncoding.EncodeToString([]byte(ex.Markdown))})
+		},
+		scoreExample,
+		func(ex specExample, err error) workerpool.CaseOut {
+			return workerpool.CaseOut{
+				ID:        fmt.Sprintf("cm-%03d-%s", ex.Example, slug(ex.Section)),
+				Outcome:   "divergence",
+				Detail:    fmt.Sprintf("worker crashed/EOF: %v", err),
+				OracleRef: fmt.Sprintf("CommonMark 0.31.2 Example %d (%s)", ex.Example, ex.Section),
+			}
+		},
+	)
+}
+
 func main() {
 	benchMode := flag.Bool("bench", false, "run head-to-head goldmark CommonMark 0.31.2 benchmark")
 	decoder := flag.String("decoder", "", "path to Blood CLI binary")
@@ -232,93 +132,26 @@ func main() {
 		runGoldmarkBenchCLI()
 		return
 	}
-
 	if *decoder == "" {
 		fmt.Fprintln(os.Stderr, "error: --decoder is required")
 		os.Exit(2)
 	}
-
 	examples, err := loadSpec()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(2)
 	}
-
-	nWorkers := *workers
-	if nWorkers < 1 {
-		nWorkers = 1
-	}
 	var args []string
 	if *decoderArg != "" {
 		args = []string{*decoderArg}
 	}
-
-	pool := make([]*worker, nWorkers)
-	for i := 0; i < nWorkers; i++ {
-		w, err := spawnWorker(*decoder, args)
-		if err != nil {
-			for j := 0; j < i; j++ {
-				pool[j].close()
-			}
-			fmt.Fprintf(os.Stderr, "error spawning md-worker %d: %v\n", i, err)
-			os.Exit(2)
-		}
-		pool[i] = w
+	cases, err := runBatchedSpec(examples, *decoder, args, *workers)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running md-worker pool: %v\n", err)
+		os.Exit(2)
 	}
-	defer func() {
-		for _, w := range pool {
-			w.close()
-		}
-	}()
-
-	cases := make([]caseOut, len(examples))
-	var wg sync.WaitGroup
-	chunkSize := (len(examples) + nWorkers - 1) / nWorkers
-	for wi := 0; wi < nWorkers; wi++ {
-		start := wi * chunkSize
-		if start >= len(examples) {
-			break
-		}
-		end := start + chunkSize
-		if end > len(examples) {
-			end = len(examples)
-		}
-		wg.Add(1)
-		go func(workerIdx, lo, hi int) {
-			defer wg.Done()
-			const batch = 32
-			for cur := lo; cur < hi; cur += batch {
-				stop := cur + batch
-				if stop > hi {
-					stop = hi
-				}
-				mds := make([]string, stop-cur)
-				for i := cur; i < stop; i++ {
-					mds[i-cur] = examples[i].Markdown
-				}
-				outs, berr := pool[workerIdx].renderBatch(mds)
-				for i := cur; i < stop; i++ {
-					ex := examples[i]
-					id := fmt.Sprintf("cm-%03d-%s", ex.Example, slug(ex.Section))
-					ref := fmt.Sprintf("CommonMark 0.31.2 Example %d (%s)", ex.Example, ex.Section)
-					if berr != nil {
-						cases[i] = caseOut{ID: id, Outcome: "oracle-bug", Detail: berr.Error(), OracleRef: ref}
-						continue
-					}
-					got := outs[i-cur]
-					if got == ex.HTML {
-						cases[i] = caseOut{ID: id, Outcome: "pass", Detail: "exact HTML match", OracleRef: ref}
-					} else {
-						cases[i] = caseOut{ID: id, Outcome: "divergence", Detail: fmt.Sprintf("got %q, want %q", truncate(got, 180), truncate(ex.HTML, 180)), OracleRef: ref}
-					}
-				}
-			}
-		}(wi, start, end)
-	}
-	wg.Wait()
-
 	enc := json.NewEncoder(os.Stdout)
-	if err := enc.Encode(payloadOut{
+	if err := enc.Encode(workerpool.PayloadOut{
 		OracleVersion: oracleVersion,
 		Cases:         cases,
 	}); err != nil {

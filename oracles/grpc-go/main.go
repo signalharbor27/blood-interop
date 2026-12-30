@@ -94,6 +94,7 @@ type serverImpl struct {
 type h2CancelInspectConn struct {
 	net.Conn
 	cancelResets      *atomic.Uint64
+	onCancel          chan struct{}
 	lastRespWireFlag  *atomic.Uint64
 	lastRespWireBytes *atomic.Uint64
 	buf               []byte
@@ -132,6 +133,12 @@ func (c *h2CancelInspectConn) scanFrames() {
 			errCode := binary.BigEndian.Uint32(c.buf[9:13])
 			if errCode == 0x08 { // RFC 9113 §7 CANCEL
 				c.cancelResets.Add(1)
+				if c.onCancel != nil {
+					select {
+					case c.onCancel <- struct{}{}:
+					default:
+					}
+				}
 			}
 		}
 		c.buf = c.buf[9+frameLen:]
@@ -176,6 +183,7 @@ func (c *h2CancelInspectConn) scanOutFramesSlice(buf []byte, record bool) []byte
 type h2CancelInspectListener struct {
 	net.Listener
 	cancelResets      *atomic.Uint64
+	onCancel          chan struct{}
 	lastRespWireFlag  *atomic.Uint64
 	lastRespWireBytes *atomic.Uint64
 }
@@ -188,6 +196,7 @@ func (l *h2CancelInspectListener) Accept() (net.Conn, error) {
 	return &h2CancelInspectConn{
 		Conn:              c,
 		cancelResets:      l.cancelResets,
+		onCancel:          l.onCancel,
 		lastRespWireFlag:  l.lastRespWireFlag,
 		lastRespWireBytes: l.lastRespWireBytes,
 	}, nil

@@ -57,8 +57,9 @@ BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 blood test --engine native
 
 mkdir -p target
 
-echo "==> Go shared benchutil tests (-race)"
+echo "==> Go shared benchutil & workerpool tests (-race)"
 (cd oracles/benchutil && go test -count=1 -race ./...)
+(cd oracles/workerpool && go test -count=1 -race ./...)
 
 echo "==> Go oracle self-verification (-race) & builds (auto-discovered oracles/*-go)"
 for d in oracles/*-go; do

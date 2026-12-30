@@ -568,7 +568,7 @@ test "formal/verify: ShrinkColdConfirmModel explore + ReachTracker + liveness + 
 }
 
 // ===========================================================================
-// 3. Formal Model: Parallel Shard Confluence (`shards.blood` merge_min_trial_index)
+// 3. Formal Model: Parallel Shard Confluence (`interop.merge_min_trial_index`)
 //    Proves EVERY completion interleaving of 3 parallel fuzz workers yields the
 //    exact minimum failing trial_index (order-independent determinism!).
 // ===========================================================================
@@ -692,7 +692,7 @@ impl verify.Sut<ConfluenceState, ConfluenceAct> for ConfluenceSut {
                 let bit: u8 = 1u8 << w
                 if (sut.done_mask & bit) != 0u8 { fail verify.Refused {} }
                 sut.done_mask = sut.done_mask | bit
-                sut.best = merge_min_trial_index(sut.best, .None)
+                sut.best = interop.merge_min_trial_index(sut.best, .None)
             }
             .FinishHit(w) => {
                 if w >= 3u8 { fail verify.Refused {} }
@@ -700,7 +700,7 @@ impl verify.Sut<ConfluenceState, ConfluenceAct> for ConfluenceSut {
                 if (sut.done_mask & bit) != 0u8 { fail verify.Refused {} }
                 sut.done_mask = sut.done_mask | bit
                 sut.hit_mask = sut.hit_mask | bit
-                sut.best = merge_min_trial_index(sut.best, .Some((w + 1u8).to_u64()))
+                sut.best = interop.merge_min_trial_index(sut.best, .Some((w + 1u8).to_u64()))
             }
         }
     }

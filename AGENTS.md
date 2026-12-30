@@ -6,22 +6,23 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 
 | Path | Role | Capabilities |
 |---|---|---|
-| `pkg/interop/` | `Outcome`, `CaseResult`, `SuiteReport`, `MultiSuiteScoreboard`, fail-closed redaction, `@budget(0)` Markdown escaper, `DisclosureGateModel`, `ScoreboardGateModel` | `caps: []` |
+| `pkg/interop/` | `Outcome`, `CaseResult`, `SuiteReport`, `MultiSuiteScoreboard`, fail-closed redaction, shared `FuzzShard` planner (`shards.blood`), `@budget(0)` Markdown escaper, `DisclosureGateModel`, `ScoreboardGateModel` | `caps: []` |
 | `pkg/grpc_interop/` | Generated `bproto --grpc` stubs (`proto/interop/v1/interop.proto`), `h2c` client scenarios, `ServerConnection` target, unary bench helper | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `pkg/h2_interop/` | Concurrent `h2c` server pool over `http.H2Socket`, narrow RFC 7540 vs 9113 classifier for 4-shard `h2spec`, `H2ClassifyModel` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `pkg/h2_interop/` | Concurrent `h2c` server pool over `http.H2Socket`, narrow RFC 7540 vs 9113 classifier for 5-shard `h2spec`, `H2ClassifyModel` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `pkg/spanner_interop/` | Blood gRPC `h2c` client vs Google C++ `grpc++` Cloud Spanner Emulator (6 cases) + `@budget(0)` varint proof | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `pkg/{toml,md,yaml,json,url}_interop/` | Pure conformance adapters, `benches.blood`, and `pkg/verify` reuse/non-trap proofs for TOML, CommonMark, YAML, JSON, and WHATWG URL | `caps: []` |
 | `pkg/compress_interop/` | Bidirectional & adversarial-mutant `std.Tape` fuzzer (`zstd`, `gzip`, `lz4`, `xz`) vs C reference codecs | `Process`, `Scheduler` |
-| `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC conformance, pruning matrix, parallel `std.Tape` fuzzers (`parquet_diff_fuzz.blood`, `arrow_diff_fuzz.blood`), `--replay`, `OracleWorkerProtocolModel`, `ShrinkColdConfirmModel` | `Process` (pure core `caps: []`) |
-| `pkg/redis_interop/` | Live Redis 7.4+ RESP2/RESP3 conformance suite (10 cases) + exhaustive chunk-split `Decoder` unit tests | `Clock`, `Fs`, `Net`, `Random` |
-| `pkg/bench_vs/` | `BenchTimer`, deterministic shared fixtures, FNV-1a/DOM/typed/columnar/parallel (`par8`) workloads, CV noise flagger, footprint & report renderer | `Clock`, `Fs`, `Scheduler` |
+| `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC conformance, pruning matrix, parallel `std.Tape` fuzzers (`parquet_diff_fuzz.blood`, `arrow_diff_fuzz.blood`), `--replay`, `LiveFrameModel`, `OracleWorkerProtocolModel`, `ShrinkColdConfirmModel` | `Process` (pure core `caps: []`) |
+| `pkg/redis_interop/` | Live Redis 7.4+ RESP2/RESP3 conformance suite (10 cases) + `RedisDecModel` chunk-split `Decoder` proof | `Clock`, `Fs`, `Net`, `Random` |
+| `pkg/bench_vs/` | `BenchTimer` (`Clock.Test`-verified), deterministic shared fixtures, FNV-1a/DOM/typed/columnar/parallel (`par8`) workloads, CV noise flagger, `BenchGateModel`, footprint & report renderer | `Clock`, `Fs`, `Scheduler` |
 | `apps/blood-interop/` | CLI (`main.blood`, `bench_cli.blood`), modular runners (`runners.blood`, `suites_net.blood`, `suites_data.blood` with `--only`), NDJSON workers (`workers.blood`) | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `oracles/benchutil/` | Shared Go timing, RSS, FNV-1a, and `Row` JSON library | Go 1.26+ |
+| `oracles/workerpool/` | Shared Go NDJSON batch subprocess pool with mid-batch crash isolation and respawn | Go 1.26+ |
 | `oracles/*-go/` | 8 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.26+ |
 | `oracles/*-rs/` | 3 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.88+ |
-| `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (`ONLY=`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
+| `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (`ONLY=` writes `target/bench-filtered.*`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
 | `docs/ADDING_A_TARGET.md` | Plug-in guide for adding a conformance suite or head-to-head benchmark | docs |
-| `.agents/skills/verify-blood-interop/` | Synced project-local Blood formal verification skill (14/14 packages) | skill |
+| `.agents/skills/verify-blood-interop/` | Synced project-local Blood formal verification skill | skill |
 
 ## Invariants
 

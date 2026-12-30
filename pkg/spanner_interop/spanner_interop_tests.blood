@@ -31,19 +31,26 @@ test "spanner_wire_pb_encode_into_preallocated_bytes_is_zero_alloc" {
 }
 
 test "spanner_decode_result_strings_handles_result_and_partial_rows" {
-    let val = std.bytes.Bytes.new()
-    pb_str(mut val, 3u32, "hello")
+    let v1 = std.bytes.Bytes.new()
+    pb_str(mut v1, 3u32, "alpha")
+    let v2 = std.bytes.Bytes.new()
+    pb_str(mut v2, 3u32, "beta")
     let list_val = std.bytes.Bytes.new()
-    pb_bytes(mut list_val, 1u32, val.view_of())
+    pb_bytes(mut list_val, 1u32, v1.view_of())
+    pb_bytes(mut list_val, 1u32, v2.view_of())
     let rs = std.bytes.Bytes.new()
     pb_bytes(mut rs, 2u32, list_val.view_of())
     let got = decode_result_strings(rs.view_of())
-    assert(got.len() == 1u64)
-    assert(got[0] == "hello")
+    assert(got.len() == 2u64)
+    assert(got[0] == "alpha" && got[1] == "beta")
 
-    // Truncated input must return cleanly without trapping.
-    let trunc: Vec<u8> = [0x12u8, 0x7fu8, 0x0au8]
-    assert(decode_result_strings(trunc.view_of()).len() == 0u64)
+    // Truncated and empty inputs must return cleanly without trapping or falsely decoding.
+    let trunc: Vec<u8> = [0x0au8, 0x50u8, 0x41u8]
+    assert(extract_str_field(trunc.view_of(), 1u64) is .None)
+    let empty: [u8; 0] = []
+    assert(extract_str_field(empty, 1u64) is .None)
+    let trunc_rs: Vec<u8> = [0x12u8, 0x7fu8, 0x0au8]
+    assert(decode_result_strings(trunc_rs.view_of()).len() == 0u64)
 }
 
 test "formal/verify: spanner protobuf wire decoders never trap on arbitrary bytes" {
