@@ -48,6 +48,27 @@ test "shared fixtures parse cleanly under Blood JSON and TOML decoders" {
         return
     }
     assert toml_value_checksum(t) > 0u64
+
+    let cfg_res = try std.json.decode_bytes<BenchConfig>(std.bytes.of_str(build_payload_8k_json()).view_of())
+    let .Ok(cfg) = move cfg_res else {
+        assert false
+        return
+    }
+    assert cfg.services.len() == 40u64
+    assert typed_json_checksum(cfg) > 0u64
+
+    let y_bytes = std.bytes.of_str(build_payload_4k_yaml())
+    let y_sc = yaml.ParseScratch.new()
+    let y_doc = yaml.Doc.new()
+    let y_ok = try yaml.Doc.parse_all_view_into(y_bytes.view_of(), mut y_sc, mut y_doc)
+    assert y_ok is .Ok(())
+    assert yaml_doc_checksum(y_doc, y_bytes.view_of()) > 0u64
+
+    let .Ok(pq) = build_analytics_64k_parquet() else {
+        assert false
+        return
+    }
+    assert pq.len() > 20_000u64
 }
 
 test "build_comparison_report verifies checksum parity, speedup math, and NOISY CV flag" {

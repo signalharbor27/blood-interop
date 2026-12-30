@@ -1,0 +1,156 @@
+/// Pure-Blood columnar head-to-head workloads (`parquet` write+scan, `arrow` IPC stream).
+namespace bench_vs
+
+@overflow(wrap)
+priv fn parquet_checksum(
+    id_sum: u64,
+    score_count: u64,
+    min_score: f64,
+    max_score: f64,
+    tag_count: u64,
+    min_tag_len: u64,
+    max_tag_len: u64,
+) -> u64 {
+    id_sum * 31u64
+        + score_count * 17u64
+        + (min_score * 4.0f64).to_u64() * 13u64
+        + (max_score * 4.0f64).to_u64() * 11u64
+        + tag_count * 7u64
+        + min_tag_len * 5u64
+        + max_tag_len
+}
+
+pub fn bench_parquet_4096() -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let n: u64 = 4096u64
+    let schema: Vec<parquet.Field> = [
+        parquet.Field { name: "id", column_type: .Int64, nullable: false },
+        parquet.Field { name: "score", column_type: .Double, nullable: false },
+        parquet.Field { name: "tag", column_type: .String, nullable: false },
+    ]
+    let ids: Vec<i64> = Vec.with_capacity(n)
+    let scores: Vec<f64> = Vec.with_capacity(n)
+    let tags: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        ids.push(i.to_i64())
+        scores.push((i % 97u64).to_f64() * 0.25f64)
+        let tag = match i & 3u64 {
+            0u64 => "alpha",
+            1u64 => "beta",
+            2u64 => "gamma",
+            _ => "delta",
+        }
+        tags.push(tag)
+    }
+    let cols: Vec<parquet.Column> = [
+        parquet.Column { values: .Int64(move ids) },
+        parquet.Column { values: .Double(move scores) },
+        parquet.Column { values: .String(move tags) },
+    ]
+    let opts = parquet.Writer.Options { codec: .Zstd, dictionary: true, page_crc: false }
+    let out: Vec<u8> = Vec.with_capacity(65_536u64)
+    let raw_bytes: u64 = n * (8u64 + 8u64 + 5u64)
+    let t = BenchTimer.start("parquet-4096-zstd", "blood-pkg-parquet", raw_bytes, "4096 rows x 3 cols, Zstd+dict, write+3-col agg scan", 50_000u64)
+    while t.step() {
+        out.clear()
+        let step_res: Option<(u64, u64)> = try {
+            let w = parquet.Writer.new(schema.view_of(), opts)?
+            w.write_row_group(cols.view_of(), mut out)?
+            w.finish(mut out)?
+            let bytes = out.view_of()
+            let meta = parquet.read_metadata_slice(bytes)?
+            let s0 = parquet.sum_column_slice(bytes, meta, 0u64)?
+            let s1 = parquet.stats_column_slice(bytes, meta, 1u64)?
+            let s2 = parquet.stats_column_slice(bytes, meta, 2u64)?
+            (bytes.len(), parquet_checksum(s0.sum.lo, s1.count, s1.min_float, s1.max_float, s2.count, s2.min_bytes.len(), s2.max_bytes.len()))
+        }
+        if step_res is .Some((ol, ck)) {
+            t.record(ol, ck)
+        }
+    }
+    t.finish()
+}
+
+pub fn bench_parquet_64k_filter_sum(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let preds: Vec<parquet.Predicate> = [
+        parquet.Predicate { col_index: 0u64, op: .Eq, value: .Int { v: 542i64 } },
+    ]
+    let sum_cols: Vec<u64> = [1u64]
+    let t = BenchTimer.start(
+        "parquet-64k-filter-sum",
+        "blood-pkg-parquet",
+        raw.len(),
+        "65536 rows (8 RGs, 7 pruned) WHERE k=542 SUM(v), direct column scan",
+        200_000u64,
+    )
+    while t.step() {
+        let res: Option<(u64, u64)> = try {
+            let meta = parquet.read_metadata_slice(raw)?
+            let fs = parquet.filter_sum_slice(raw, meta, preds, sum_cols)?
+            let ck: u64 = fs.count.wrapping_mul(31u64).wrapping_add(fs.sums[0u64].lo)
+            (fs.count, ck)
+        }
+        if res is .Some((cnt, ck)) {
+            t.record(cnt, ck)
+        }
+    }
+    t.finish()
+}
+
+@overflow(wrap)
+priv fn arrow_batches_checksum(batches: [arrow.RecordBatch]) -> u64 {
+    let id_sum: u64 = 0u64
+    let score_sum_q: u64 = 0u64
+    for rb in batches {
+        let nrows: u64 = rb.num_rows()
+        if rb.column(0u64) is .Primitive(id_arr) {
+            for i in 0u64..nrows {
+                id_sum = id_sum + id_arr.i64_at(i).to_u64()
+            }
+        }
+        if rb.column(1u64) is .Primitive(sc_arr) {
+            for i in 0u64..nrows {
+                score_sum_q = score_sum_q + (sc_arr.f64_at(i) * 4.0f64).to_u64()
+            }
+        }
+    }
+    id_sum * 31u64 + score_sum_q
+}
+
+pub fn bench_arrow_4096() -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let n: u64 = 4096u64
+    let schema = arrow.Schema.new([
+        arrow.Field.new("id", .Int64, false),
+        arrow.Field.new("score", .Float64, false),
+    ])
+    let ib = arrow.PrimitiveBuilder.with_capacity<i64>(n)
+    let fb = arrow.PrimitiveBuilder.with_capacity<f64>(n)
+    for i in 0u64..n {
+        ib.append(i.to_i64())
+        fb.append((i % 97u64).to_f64() * 0.25f64)
+    }
+    let batch_res = try arrow.RecordBatch.new(schema.clone(), [ib.finish(), fb.finish()])
+    let .Ok(batch) = move batch_res else {
+        return BenchTimer.start("arrow-ipc-4096-lz4", "blood-pkg-arrow", 0u64, "batch build failed", 1u64).finish()
+    }
+    let batches: Vec<arrow.RecordBatch> = [move batch]
+    let opts = arrow.IpcWriteOptions { alignment: 64u64, compression: .Lz4Frame }
+    let raw_bytes: u64 = n * 16u64
+    let t = BenchTimer.start("arrow-ipc-4096-lz4", "blood-pkg-arrow", raw_bytes, "4096 rows x 2 cols, 64B align, LZ4Frame, write+read", 50_000u64)
+    while t.step() {
+        let step_res = try {
+            let wire = arrow.write_stream_with(schema, batches.view_of(), opts)?
+            let (_, dec_batches) = arrow.read_stream(wire.view_of())?
+            (wire.len(), arrow_batches_checksum(dec_batches.view_of()))
+        }
+        if step_res is .Ok((ol, ck)) {
+            t.record(ol, ck)
+        }
+    }
+    t.finish()
+}

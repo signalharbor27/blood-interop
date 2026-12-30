@@ -87,7 +87,8 @@ fn handle_request(req: Request) -> Response {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--bench") {
-        if let Err(e) = bench::run_all_benches() {
+        let analytics_path = std::env::args().nth(2);
+        if let Err(e) = bench::run_all_benches(analytics_path.as_deref()) {
             eprintln!("bench error: {e}");
             std::process::exit(2);
         }

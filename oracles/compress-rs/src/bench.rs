@@ -1,7 +1,7 @@
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -117,6 +117,58 @@ where
         rss_kib: read_vm_hwm_kib(),
         note: note.to_string(),
     }
+}
+
+#[derive(Deserialize)]
+struct BenchLimits {
+    max_streams: u64,
+    window: u64,
+}
+
+#[derive(Deserialize)]
+struct BenchService {
+    id: u64,
+    name: String,
+    port: u64,
+    delta: i64,
+    weight: f64,
+    enabled: bool,
+    last_error: Option<String>,
+    tags: Vec<String>,
+    limits: BenchLimits,
+}
+
+#[derive(Deserialize)]
+struct BenchConfig {
+    schema: String,
+    active: bool,
+    deprecated: bool,
+    owner: Option<String>,
+    services: Vec<BenchService>,
+}
+
+fn typed_json_checksum(cfg: &BenchConfig) -> u64 {
+    let mut acc = (cfg.schema.len() as u64)
+        .wrapping_mul(31)
+        .wrapping_add(if cfg.active { 3 } else { 2 })
+        .wrapping_add(if cfg.deprecated { 3 } else { 2 })
+        .wrapping_add((cfg.owner.as_deref().map_or(0, str::len) as u64).wrapping_mul(17));
+    for s in &cfg.services {
+        acc = acc
+            .wrapping_add(s.id.wrapping_mul(3))
+            .wrapping_add((s.name.len() as u64).wrapping_mul(5))
+            .wrapping_add(s.port.wrapping_mul(7))
+            .wrapping_add((s.delta as u64).wrapping_mul(11))
+            .wrapping_add(((s.weight * 4.0) as u64).wrapping_mul(13))
+            .wrapping_add(if s.enabled { 19 } else { 23 })
+            .wrapping_add((s.last_error.as_deref().map_or(0, str::len) as u64).wrapping_mul(29))
+            .wrapping_add(s.limits.max_streams.wrapping_mul(37))
+            .wrapping_add(s.limits.window.wrapping_mul(41));
+        for tag in &s.tags {
+            acc = acc.wrapping_add((tag.len() as u64).wrapping_mul(43));
+        }
+    }
+    acc
 }
 
 fn json_value_checksum(v: &serde_json::Value) -> u64 {
@@ -336,6 +388,19 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
         || {
             let v: serde_json::Value = serde_json::from_slice(&json_bytes).expect("json");
             (json_bytes.len() as u64, json_value_checksum(&v))
+        },
+    ));
+
+    // 6. Rust serde_json typed struct decode on 8 KiB nested JSON
+    rows.push(run_timed(
+        "json-8k-typed",
+        "rust-serde_json-derive",
+        "Rust (serde_json)",
+        json_bytes.len() as u64,
+        "#[derive(Deserialize)] typed struct decode + field checksum",
+        || {
+            let cfg: BenchConfig = serde_json::from_slice(&json_bytes).expect("json typed");
+            (json_bytes.len() as u64, typed_json_checksum(&cfg))
         },
     ));
 

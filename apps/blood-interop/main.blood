@@ -46,6 +46,8 @@ pub struct Args {
     pub private_json: str,
     @cli.Command(long: "cleared", default: "", help: "Comma-separated non-passing case ids cleared for public output after security triage (use suite:oracle:id in `all`)")
     pub cleared: str,
+    @cli.Command(long: "only", default: "", help: "Optional comma-separated suite/workload filter for `all` or `bench-blood`")
+    pub only: str,
     @cli.Command(long: "bench-dir", default: "target/bench-fixtures", help: "Directory for shared benchmark fixtures")
     pub bench_dir: str,
     @cli.Command(long: "cm-spec-json", default: "oracles/commonmark-go/spec.json", help: "Path to official CommonMark 0.31.2 spec.json for bench-blood")
@@ -56,6 +58,8 @@ pub struct Args {
     pub bench_workload: str,
     @cli.Command(long: "bench-inputs", default: "", help: "Comma-separated JSON BenchRow files for bench-report")
     pub bench_inputs: str,
+    @cli.Command(long: "bench-footprint", default: "", help: "Optional FootprintRow JSON file for bench-report")
+    pub bench_footprint: str,
     @cli.Command(long: "bench-md", default: "benchmarks/BENCHMARK_REPORT.md", help: "Markdown output path for bench-report")
     pub bench_md: str,
     @cli.Command(long: "bench-json", default: "benchmarks/results.json", help: "JSON output path for bench-report")
@@ -108,29 +112,31 @@ pub fn main() -> u8
         let args = cli.parse<Args>(std.os.args())?
         match args.suite {
             "all" => provide { std.tasks.PoolTasks } { run_all(args)? },
-            "grpc" => run_grpc(args)?,
-            "grpc-server" => provide { std.tasks.PoolTasks } { run_grpc_server(args)? },
-            "h2spec" => provide { std.tasks.PoolTasks } { run_h2spec(args)? },
-            "spanner" => provide { std.tasks.PoolTasks } { run_spanner(args)? },
-            "toml" => run_toml(args)?,
+            "grpc" => finish_suite(args, exec_grpc(args.server_bin, args.oracle_name, args.blood_version))?,
+            "grpc-server" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_grpc_server(args))? },
+            "grpc-serve-bench" => run_grpc_serve_bench(args)?,
+            "h2spec" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_h2spec(args))? },
+            "spanner" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_spanner(args))? },
+            "toml" => finish_suite(args, exec_toml(args))?,
             "toml-worker" => run_toml_worker()?,
-            "md" => run_md(args)?,
+            "md" => finish_suite(args, exec_corpus_oracle(CorpusSpec { oracle_bin: args.commonmark_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "md-worker", report: ReportSpec { suite: "commonmark-0.31.2", oracle_name: "commonmark-spec", blood_version: args.blood_version.clone() } }))?,
             "md-worker" => run_md_worker()?,
-            "yaml" => run_yaml(args)?,
+            "yaml" => finish_suite(args, exec_corpus_oracle(CorpusSpec { oracle_bin: args.yaml_test_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "yaml-worker", report: ReportSpec { suite: "yaml-1.2.2", oracle_name: "yaml-test-suite", blood_version: args.blood_version.clone() } }))?,
             "yaml-worker" => run_yaml_worker()?,
-            "json" => run_json(args)?,
+            "json" => finish_suite(args, exec_corpus_oracle(CorpusSpec { oracle_bin: args.json_suite_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "json-worker", report: ReportSpec { suite: "json-rfc8259", oracle_name: "JSONTestSuite", blood_version: args.blood_version.clone() } }))?,
             "json-worker" => run_json_worker()?,
-            "url" => run_url(args)?,
+            "url" => finish_suite(args, exec_corpus_oracle(CorpusSpec { oracle_bin: args.wpt_url_bin.clone(), self_bin: args.self_bin.clone(), worker_cmd: "url-worker", report: ReportSpec { suite: "url-whatwg-wpt", oracle_name: "wpt-url", blood_version: args.blood_version.clone() } }))?,
             "url-worker" => run_url_worker()?,
-            "compress" => provide { std.tasks.PoolTasks } { run_compress(args)? },
-            "parquet" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, false)? },
-            "arrow" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, true)? },
+            "compress" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_compress(args))? },
+            "parquet" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_parquet_or_arrow(args, false))? },
+            "arrow" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_parquet_or_arrow(args, true))? },
             "bench-fixtures" => run_bench_fixtures(args)?,
             "bench-blood" => run_bench_blood(args)?,
             "bench-grpc-blood" => run_bench_grpc_blood(args)?,
+            "bench-footprint" => run_bench_footprint()?,
             "bench-report" => run_bench_report(args)?,
             other => {
-                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, json, url, compress, parquet, arrow, bench-fixtures, bench-blood, bench-grpc-blood, bench-report)")
+                std.sys.Stdio.eprintln("error: unknown suite '${other}'")
                 2
             }
         }

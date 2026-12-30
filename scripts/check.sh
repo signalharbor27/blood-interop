@@ -41,25 +41,11 @@ for f in $(find pkg apps -name '*.blood' ! -path '*/gen/*' | sort); do
 done
 [ "$over" -eq 0 ]
 
-echo "==> Blood check & lint (lexicon enabled, zero warnings, zero advice)"
+echo "==> Blood check & lint (auto-discovered packages, lexicon enabled, zero warnings, zero advice)"
 blood check
-lint_out=$(blood lint \
-    pkg/interop/ \
-    pkg/h2_interop/ \
-    pkg/spanner_interop/ \
-    pkg/toml_interop/ \
-    pkg/md_interop/ \
-    pkg/yaml_interop/ \
-    pkg/json_interop/ \
-    pkg/url_interop/ \
-    pkg/compress_interop/ \
-    pkg/parquet_interop/ \
-    pkg/bench_vs/ \
-    apps/blood-interop/ \
-    pkg/grpc_interop/scenarios.blood \
-    pkg/grpc_interop/server.blood \
-    pkg/grpc_interop/bench.blood \
-    pkg/grpc_interop/grpc_interop_tests.blood)
+lint_targets=$(find pkg apps -name '*.blood' ! -path '*/gen/*' | sort)
+# shellcheck disable=SC2086
+lint_out=$(blood lint $lint_targets)
 printf '%s\n' "$lint_out"
 if [ "$lint_out" != "ok: 0 lint findings" ]; then
     echo "error: expected strictly 0 lint findings (no warnings, no advice)" >&2

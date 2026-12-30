@@ -538,9 +538,12 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:0", "loopback listen address (server mode)")
 	watchStdin := flag.Bool("watch-stdin", false, "exit immediately when stdin closes (parent death / SIGINT reaper)")
 	clientMode := flag.Bool("client", false, "run grpc-go client suite against --target instead of serving")
-	benchClientMode := flag.Bool("bench-client", false, "run 1000-RPC unary benchmark against --target and emit BenchRow JSON")
+	benchClientMode := flag.Bool("bench-client", false, "run unary/mux benchmark against --target and emit BenchRow JSON")
 	benchWorkload := flag.String("bench-workload", "grpc-unary-1000-vs-go", "workload name for --bench-client")
+	benchEngine := flag.String("bench-engine", "", "optional engine name override for --bench-client")
+	benchLang := flag.String("bench-lang", "", "optional lang label override for --bench-client")
 	benchNote := flag.String("bench-note", "1000 seq 256B unary Echo RPCs over warm h2c", "note for --bench-client")
+	benchMuxStreams := flag.Int("bench-mux-streams", 1, "concurrent H2 streams over one connection (1=1000 seq RPCs, >1=N*100 mux RPCs)")
 	target := flag.String("target", "", "host:port target for --client or --bench-client mode")
 	superviseSpannerBin := flag.String("supervise-spanner", "", "supervise Cloud Spanner Emulator binary with port 0 readiness and SIGINT/stdin-EOF reaping")
 	flag.Parse()
@@ -554,7 +557,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "--target is required with --bench-client")
 			os.Exit(2)
 		}
-		os.Exit(runBenchClientCLI(*target, *benchWorkload, *benchNote))
+		os.Exit(runBenchClientCLI(*target, *benchWorkload, *benchEngine, *benchLang, *benchNote, *benchMuxStreams))
 	}
 
 	if *clientMode {

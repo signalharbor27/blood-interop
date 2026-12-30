@@ -1,13 +1,14 @@
-use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_ipc::{CompressionType, MetadataVersion};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
+use parquet::file::statistics::Statistics;
 use serde::Serialize;
 use std::fs;
 use std::io::Cursor;
@@ -113,7 +114,7 @@ where
     }
 }
 
-pub fn run_all_benches() -> Result<(), String> {
+pub fn run_all_benches(analytics_parquet_path: Option<&str>) -> Result<(), String> {
     const N: usize = 4096;
     let ids: Vec<i64> = (0..N as i64).collect();
     let scores: Vec<f64> = (0..N).map(|i| ((i % 97) as f64) * 0.25).collect();
@@ -257,6 +258,65 @@ pub fn run_all_benches() -> Result<(), String> {
                     }
                 }
                 (wire_len, id_sum.wrapping_mul(31).wrapping_add(score_sum_q))
+            },
+        ));
+    }
+
+    // 3. Analytical Parquet pruning + projection: 65,536 rows (8 RGs, 7 pruned via stats)
+    //    WHERE k == 542 SUM(v), using full Parquet footer statistics pruning + ProjectionMask.
+    if let Some(pq_path) = analytics_parquet_path {
+        let pq_raw = Bytes::from(
+            fs::read(pq_path).map_err(|e| format!("read {pq_path}: {e}"))?,
+        );
+        let pq_len = pq_raw.len() as u64;
+        rows.push(run_timed(
+            "parquet-64k-filter-sum",
+            "rust-parquet-rs-60.3.0",
+            "Rust (parquet-rs)",
+            pq_len,
+            "65536 rows (8 RGs, 7 pruned via stats) + ProjectionMask[k,v] WHERE k=542 SUM(v)",
+            || {
+                let builder = ParquetRecordBatchReaderBuilder::try_new(pq_raw.clone())
+                    .expect("pq analytics reader");
+                let meta = builder.metadata();
+                let mut keep_rgs = Vec::new();
+                for (rg_i, rg) in meta.row_groups().iter().enumerate() {
+                    let keep = match rg.column(0).statistics() {
+                        Some(Statistics::Int32(st)) => {
+                            if let (Some(&lo), Some(&hi)) = (st.min_opt(), st.max_opt()) {
+                                lo <= 542 && 542 <= hi
+                            } else {
+                                true
+                            }
+                        }
+                        _ => true,
+                    };
+                    if keep {
+                        keep_rgs.push(rg_i);
+                    }
+                }
+                let mask = ProjectionMask::roots(builder.parquet_schema(), [0, 1]);
+                let reader = builder
+                    .with_row_groups(keep_rgs)
+                    .with_projection(mask)
+                    .with_batch_size(8192)
+                    .build()
+                    .expect("pq analytics build");
+                let mut count: u64 = 0;
+                let mut sum_v: i64 = 0;
+                for rb_res in reader {
+                    let rb = rb_res.expect("pq analytics batch");
+                    let k_col = rb.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                    let v_col = rb.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                    for i in 0..rb.num_rows() {
+                        if k_col.value(i) == 542 {
+                            count += 1;
+                            sum_v = sum_v.wrapping_add(v_col.value(i));
+                        }
+                    }
+                }
+                let ck = count.wrapping_mul(31).wrapping_add(sum_v as u64);
+                (count, ck)
             },
         ));
     }

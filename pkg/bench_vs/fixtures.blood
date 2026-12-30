@@ -78,7 +78,89 @@ pub fn build_payload_3k_toml() -> str {
     }
 }
 
-/// Writes the three shared fixture files into `dir` (creating `dir` if needed).
+/// Builds a deterministic ~4 KiB YAML 1.2 multi-service deployment manifest exercising
+/// nested mappings, sequences, plain/quoted scalars, integers, booleans, and resource limits.
+pub fn build_payload_4k_yaml() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("apiVersion: v1\n")
+    out.push_str("kind: InteropCluster\n")
+    out.push_str("metadata:\n")
+    out.push_str("  name: blood-bench-cluster\n")
+    out.push_str("  region: ap-southeast-2\n")
+    out.push_str("  strict: true\n")
+    out.push_str("services:\n")
+    for i in 0u64..20u64 {
+        let port: u64 = 9100u64 + i
+        let rep: u64 = 1u64 + (i % 4u64)
+        let enabled = if (i & 1u64) == 0u64 { "true" } else { "false" }
+        let cpu_m: u64 = 250u64 + (i % 4u64) * 250u64
+        let mem_mb: u64 = 512u64 + (i % 3u64) * 256u64
+        out.push_str("  - name: worker-svc-${i}\n")
+        out.push_str("    port: ${port}\n")
+        out.push_str("    replicas: ${rep}\n")
+        out.push_str("    enabled: ${enabled}\n")
+        out.push_str("    env:\n")
+        out.push_str("      - name: LOG_LEVEL\n")
+        out.push_str("        value: info\n")
+        out.push_str("      - name: SHARD_ID\n")
+        out.push_str("        value: shard-${i}\n")
+        out.push_str("    limits:\n")
+        out.push_str("      cpu_m: ${cpu_m}\n")
+        out.push_str("      mem_mb: ${mem_mb}\n")
+    }
+    out.to_str() catch {
+        err => "fixture-utf8-error: ${err}",
+    }
+}
+
+/// Builds a deterministic 65,536-row (8 row groups x 8,192 rows) Zstd+dictionary Parquet
+/// file with disjoint per-row-group `k` ranges (`[rg*100, rg*100+99]`) so footer min/max
+/// statistics prune 7 of 8 row groups on `WHERE k == 542`.
+pub fn build_analytics_64k_parquet() -> Result<Vec<u8>, str> {
+    let schema: Vec<parquet.Field> = [
+        parquet.Field { name: "k", column_type: .Int32, nullable: false },
+        parquet.Field { name: "v", column_type: .Int64, nullable: false },
+        parquet.Field { name: "tag", column_type: .String, nullable: false },
+    ]
+    let opts = parquet.Writer.Options { codec: .Zstd, dictionary: true, page_crc: false }
+    let out: Vec<u8> = Vec.with_capacity(262_144u64)
+    let w = parquet.Writer.new(schema.view_of(), opts) catch {
+        err => return .Err("parquet writer new: ${err}"),
+    }
+    let rows_per_rg: u64 = 8192u64
+    for rg in 0u64..8u64 {
+        let ks: Vec<i32> = Vec.with_capacity(rows_per_rg)
+        let vs: Vec<i64> = Vec.with_capacity(rows_per_rg)
+        let tags: Vec<str> = Vec.with_capacity(rows_per_rg)
+        let k_base: u64 = rg * 100u64
+        for r in 0u64..rows_per_rg {
+            let gid: u64 = rg * rows_per_rg + r
+            ks.push((k_base + (r % 100u64)).to_i32())
+            vs.push((gid * 7u64).to_i64() - 1000i64)
+            let tag = match r & 3u64 {
+                0u64 => "ingest",
+                1u64 => "fanout",
+                2u64 => "verify",
+                _ => "archive",
+            }
+            tags.push(tag)
+        }
+        let cols: Vec<parquet.Column> = [
+            parquet.Column { values: .Int32(move ks) },
+            parquet.Column { values: .Int64(move vs) },
+            parquet.Column { values: .String(move tags) },
+        ]
+        w.write_row_group(cols.view_of(), mut out) catch {
+            err => return .Err("parquet write_row_group ${rg}: ${err}"),
+        }
+    }
+    w.finish(mut out) catch {
+        err => return .Err("parquet finish: ${err}"),
+    }
+    .Ok(move out)
+}
+
+/// Writes all shared benchmark fixture files into `dir` (creating `dir` if needed).
 pub fn write_fixtures(dir: str)
     needs { std.sys.Fs }
     fails { std.sys.IoError }
@@ -88,4 +170,8 @@ pub fn write_fixtures(dir: str)
     std.sys.Fs.write("${dir}/payload-64k.bin", p64)?
     std.sys.write_text("${dir}/payload-8k.json", build_payload_8k_json())?
     std.sys.write_text("${dir}/payload-3k.toml", build_payload_3k_toml())?
+    std.sys.write_text("${dir}/payload-4k.yaml", build_payload_4k_yaml())?
+    if build_analytics_64k_parquet() is .Ok(pq_bytes) {
+        std.sys.Fs.write("${dir}/analytics-64k.parquet", pq_bytes)?
+    }
 }

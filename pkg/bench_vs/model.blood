@@ -43,6 +43,16 @@ pub struct ComparisonPair {
 }
 
 @derive(std.Json)
+pub struct FootprintRow {
+    pub engine: str,
+    pub lang: str,
+    pub binary_kib: u64,
+    pub cold_start_us: u64,
+    pub peak_rss_kib: u64,
+    pub note: str,
+}
+
+@derive(std.Json)
 pub struct BenchSuiteResult {
     pub blood_version: str,
     pub host_info: str,
@@ -50,6 +60,7 @@ pub struct BenchSuiteResult {
     pub noisy_pair_count: u64,
     pub rows: Vec<BenchRow>,
     pub comparisons: Vec<ComparisonPair>,
+    pub footprints: Vec<FootprintRow>,
 }
 
 @derive(Copy)
@@ -62,6 +73,127 @@ pub struct SampleSummary {
 pub const FNV1A_OFFSET: u64 = 14695981039346656037u64
 pub const FNV1A_PRIME: u64 = 1099511628211u64
 pub const NOISY_CV_THRESHOLD_X10: u64 = 50u64
+pub const BENCH_WARMUP_NS: u64 = 120_000_000u64
+pub const BENCH_SAMPLE_NS: u64 = 180_000_000u64
+pub const BENCH_SAMPLES: u64 = 9u64
+
+/// Reusable zero-overhead benchmark state machine: performs >=120 ms warmup, auto-calibrates
+/// `iters_per_sample` to >=180 ms, then runs 9 timed samples with zero clock syscalls inside
+/// each sample's hot iteration loop.
+pub struct BenchTimer {
+    priv workload: str,
+    priv engine: str,
+    priv input_bytes: u64,
+    priv note: str,
+    priv max_iters: u64,
+    priv min_warmup: u64,
+    priv phase: u8,
+    priv t0: u64,
+    priv w_iters: u64,
+    priv iters: u64,
+    priv rem: u64,
+    priv samples: Vec<u64>,
+    pub last_out: u64,
+    pub last_ck: u64,
+}
+
+pub fn BenchTimer.start(
+    workload: str,
+    engine: str,
+    input_bytes: u64,
+    note: str,
+    max_iters: u64,
+) -> BenchTimer
+    needs { std.sys.Clock }
+{
+    BenchTimer {
+        workload: workload.clone(),
+        engine: engine.clone(),
+        input_bytes,
+        note: note.clone(),
+        max_iters,
+        min_warmup: 3u64,
+        phase: 0u8,
+        t0: std.sys.Clock.now(),
+        w_iters: 0u64,
+        iters: 1u64,
+        rem: 0u64,
+        samples: Vec.with_capacity(BENCH_SAMPLES),
+        last_out: 0u64,
+        last_ck: 0u64,
+    }
+}
+
+@inline
+pub fn BenchTimer.record(mut t: BenchTimer, out_bytes: u64, checksum: u64) {
+    t.last_out = out_bytes
+    t.last_ck = checksum
+}
+
+@inline
+pub fn BenchTimer.step(mut t: BenchTimer) -> bool
+    needs { std.sys.Clock }
+{
+    if t.phase == 1u8 {
+        if t.rem > 0u64 {
+            t.rem -= 1u64
+            return true
+        }
+        let elapsed: u64 = std.sys.Clock.now() - t.t0
+        t.samples.push(elapsed / t.iters)
+        if t.samples.len() >= BENCH_SAMPLES {
+            t.phase = 2u8
+            return false
+        }
+        t.t0 = std.sys.Clock.now()
+        t.rem = t.iters - 1u64
+        return true
+    }
+    if t.phase == 2u8 {
+        return false
+    }
+    // Warmup phase (phase == 0).
+    let now: u64 = std.sys.Clock.now()
+    if t.w_iters >= t.min_warmup && now - t.t0 >= BENCH_WARMUP_NS {
+        let avg: u64 = (now - t.t0) / t.w_iters
+        let avg_nz: u64 = if avg > 0u64 { avg } else { 1u64 }
+        let raw: u64 = BENCH_SAMPLE_NS / avg_nz
+        t.iters = if raw < 1u64 {
+            1u64
+        } else if raw > t.max_iters {
+            t.max_iters
+        } else {
+            raw
+        }
+        t.phase = 1u8
+        t.t0 = std.sys.Clock.now()
+        t.rem = t.iters - 1u64
+        return true
+    }
+    t.w_iters += 1u64
+    true
+}
+
+pub fn BenchTimer.finish(move t: BenchTimer) -> BenchRow
+    needs { std.sys.Fs }
+{
+    let s = summarize_samples(t.samples.view_of())
+    BenchRow {
+        workload: t.workload,
+        engine: t.engine,
+        lang: "Blood (pure)",
+        input_bytes: t.input_bytes,
+        output_bytes: t.last_out,
+        checksum: t.last_ck,
+        samples: t.samples.len(),
+        iters_per_sample: t.iters,
+        median_ns: s.median_ns,
+        p95_ns: s.p95_ns,
+        cv_pct_x10: s.cv_pct_x10,
+        rss_kib: read_vm_hwm_kib(),
+        note: t.note,
+    }
+}
 
 @inline @overflow(wrap)
 pub fn fnv1a64_update(h: u64, data: [u8]) -> u64 {
@@ -190,9 +322,17 @@ priv fn fmt_throughput(workload: str, input_bytes: u64, ns: u64) -> str {
     if ns == 0u64 {
         return "-"
     }
-    if workload.starts_with("grpc-unary-1000") {
+    if workload.starts_with("grpc-unary-1000") || workload.starts_with("grpc-server-unary-1000") {
         let rpcs_per_sec: u64 = 1_000_000_000_000u64 / ns
         return "${rpcs_per_sec} RPC/s"
+    }
+    if workload.starts_with("grpc-server-mux-16x100") {
+        let rpcs_per_sec: u64 = 1_600_000_000_000u64 / ns
+        return "${rpcs_per_sec} RPC/s"
+    }
+    if workload == "parquet-64k-filter-sum" {
+        let qps: u64 = 1_000_000_000u64 / ns
+        return "${qps} q/s"
     }
     // MiB/s * 10 = (input_bytes * 10 * 1e9) / (ns * 1048576)
     let mib_x10: u64 = ((input_bytes.to_f64() * 10_000_000_000.0f64) / (ns.to_f64() * 1_048_576.0f64)).to_u64()
@@ -213,8 +353,9 @@ priv fn fmt_speedup(speedup_x100: u64) -> str {
 /// Pairs every Blood `BenchRow` against every external `BenchRow` sharing the same `workload`,
 /// verifies exact output checksum parity, flags noisy runs (`cv > 5.0%`), and returns
 /// `(markdown_report, json_report, all_checksums_match)`.
-pub fn build_comparison_report(
+pub fn build_comparison_report_with_footprints(
     rows: [BenchRow],
+    footprints: [FootprintRow],
     host_info: str,
     blood_version: str,
 ) -> (str, str, bool) {
@@ -288,6 +429,17 @@ pub fn build_comparison_report(
         md.push_str("| `${p.workload}` | `${p.blood_engine}` | `${p.external_engine}` (${p.external_lang}) | ${fmt_duration(p.blood_median_ns)} (${b_tp}) | ${fmt_duration(p.external_median_ns)} (${e_tp}) | ${fmt_speedup(p.speedup_x100)} | ${p.blood_output_bytes} / ${p.external_output_bytes} | ${fmt_fixed1(p.blood_cv_pct_x10)}% / ${fmt_fixed1(p.external_cv_pct_x10)}%${noise_tag} | ${ck_cell} |\n")
     }
 
+    if footprints.len() > 0u64 {
+        md.push_str("\n## Footprint & Cold-Start (Native Binaries)\n\n")
+        md.push_str("| Binary | Lang | Binary Size | Cold-Start Median | Peak RSS (Benchmark) | Scope |\n")
+        md.push_str("|---|---|---|---|---|---|\n")
+        for fp in footprints {
+            let sz_mb_x10: u64 = (fp.binary_kib * 10u64 + 512u64) / 1024u64
+            let rss_mb_x10: u64 = (fp.peak_rss_kib * 10u64 + 512u64) / 1024u64
+            md.push_str("| `${fp.engine}` | ${fp.lang} | ${fmt_fixed1(sz_mb_x10)} MiB | ${fmt_duration(fp.cold_start_us * 1000u64)} | ${fmt_fixed1(rss_mb_x10)} MiB | ${fp.note} |\n")
+        }
+    }
+
     md.push_str("\n## Raw Engine Details & Peak RSS\n\n")
     md.push_str("| Workload | Engine | Lang | Samples x Iters | Median | p95 | CV% | Peak RSS | Note |\n")
     md.push_str("|---|---|---|---|---|---|---|---|---|\n")
@@ -300,6 +452,10 @@ pub fn build_comparison_report(
     for r in rows {
         copy_rows.push(r.clone())
     }
+    let copy_fps: Vec<FootprintRow> = Vec.with_capacity(footprints.len())
+    for fp in footprints {
+        copy_fps.push(fp.clone())
+    }
     let suite = BenchSuiteResult {
         blood_version: blood_version.clone(),
         host_info: host_info.clone(),
@@ -307,9 +463,19 @@ pub fn build_comparison_report(
         noisy_pair_count: noisy_count,
         rows: move copy_rows,
         comparisons: move comparisons,
+        footprints: move copy_fps,
     }
     let md_str = md.to_str() catch {
         err => "benchmark-report-utf8-error: ${err}",
     }
     (md_str, std.json.encode(suite), all_ok)
+}
+
+pub fn build_comparison_report(
+    rows: [BenchRow],
+    host_info: str,
+    blood_version: str,
+) -> (str, str, bool) {
+    let empty: Vec<FootprintRow> = []
+    build_comparison_report_with_footprints(rows, empty.view_of(), host_info, blood_version)
 }

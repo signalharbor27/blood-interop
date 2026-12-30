@@ -1,0 +1,158 @@
+/// Data-format, compression, and columnar suite runners (`toml`, `md`, `yaml`, `json`, `url`,
+/// `compress`, `parquet`, `arrow`) built on one reusable NDJSON corpus oracle executor.
+namespace blood_interop
+
+@derive(std.Json)
+pub struct OracleClientCase {
+    pub id: str,
+    pub outcome: str,
+    pub detail: str,
+    pub oracle_ref: str,
+}
+
+@derive(std.Json)
+pub struct OracleClientPayload {
+    pub oracle_version: str,
+    pub cases: Vec<OracleClientCase>,
+}
+
+priv fn parse_outcome(raw: str) -> interop.Outcome {
+    match raw {
+        "pass" => .Pass,
+        "divergence" => .Divergence,
+        "documented-non-goal" => .DocumentedNonGoal,
+        "spec-ambiguous" => .SpecAmbiguous,
+        "oracle-bug" => .OracleBug,
+        _ => .Withheld,
+    }
+}
+
+pub struct ReportSpec {
+    pub suite: str,
+    pub oracle_name: str,
+    pub blood_version: str,
+}
+
+pub struct CorpusSpec {
+    pub oracle_bin: str,
+    pub self_bin: str,
+    pub worker_cmd: str,
+    pub report: ReportSpec,
+}
+
+pub fn decode_oracle_payload_report(
+    stdout_text: str,
+    spec: ReportSpec,
+) -> Result<interop.SuiteReport, str> {
+    let decoded = try std.json.decode<OracleClientPayload>(stdout_text)
+    let payload = match move decoded {
+        .Ok(p) => p,
+        .Err(_) => return .Err("failed to decode ${spec.oracle_name} oracle JSON output"),
+    }
+    let cases: Vec<interop.CaseResult> = Vec.with_capacity(payload.cases.len())
+    for c in move payload.cases {
+        cases.push(interop.CaseResult {
+            id: c.id,
+            outcome: parse_outcome(c.outcome),
+            detail: c.detail,
+            oracle_ref: c.oracle_ref,
+        })
+    }
+    let meta = interop.SuiteMeta {
+        suite: spec.suite.clone(),
+        blood_version: spec.blood_version.clone(),
+        oracle_name: spec.oracle_name.clone(),
+        oracle_version: payload.oracle_version,
+    }
+    .Ok(interop.SuiteReport.from_cases(meta, move cases))
+}
+
+priv fn exec_external_json_suite(
+    bin: str,
+    argv: [str],
+    spec: ReportSpec,
+) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command(bin)
+    for a in argv {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = 60_000_000_000
+    let stdout_text: str = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        std.sys.IoError { .. } => return .Err("${spec.oracle_name} oracle '${bin}' I/O failed"),
+        std.sys.Nonzero { .. } => return .Err("${spec.oracle_name} oracle '${bin}' exited nonzero"),
+    }
+    decode_oracle_payload_report(stdout_text, spec)
+}
+
+/// Generic runner for any NDJSON corpus oracle accepting
+/// `--decoder <self_bin> --decoder-arg <worker_cmd> --workers 4`.
+pub fn exec_corpus_oracle(spec: CorpusSpec) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let argv: [str; 6] = ["--decoder", spec.self_bin.clone(), "--decoder-arg", spec.worker_cmd.clone(), "--workers", "4"]
+    exec_external_json_suite(spec.oracle_bin, argv, spec.report)
+}
+
+pub fn exec_toml(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let argv: [str; 6] = ["--worker-bin", args.self_bin.clone(), "--versions", "1.0.0,1.1.0", "--parallel", "4"]
+    exec_external_json_suite(
+        args.toml_test_bin,
+        argv,
+        ReportSpec { suite: "toml-1.0-1.1", oracle_name: "toml-test", blood_version: args.blood_version.clone() },
+    )
+}
+
+pub fn exec_compress(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process, std.tasks.Tasks }
+{
+    let meta = interop.SuiteMeta {
+        suite: "compress-c-ref",
+        blood_version: args.blood_version.clone(),
+        oracle_name: "compress-rs",
+        oracle_version: "libzstd+liblz4+liblzma+flate2",
+    }
+    compress_interop.run_compress_suite(args.compress_rs_bin, meta, args.seed, args.trials, args.jobs)
+}
+
+pub fn exec_parquet_or_arrow(args: Args, is_arrow: bool) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process, std.tasks.Tasks }
+{
+    let worker_res = try parquet_interop.OracleWorker.spawn(args.rs_oracle_bin)
+    let worker = match move worker_res {
+        .Ok(w) => w,
+        .Err(err) => return .Err("failed to spawn Rust oracle '${args.rs_oracle_bin}': ${err}"),
+    }
+    defer parquet_interop.OracleWorker.abort(move worker)
+
+    let oracle_version = match worker.version() {
+        .Ok(v) => v,
+        .Err(e) => return .Err("Rust oracle handshake failed: ${e}"),
+    }
+    let meta = interop.SuiteMeta {
+        suite: if is_arrow { "arrow-ipc" } else { "parquet" },
+        blood_version: args.blood_version.clone(),
+        oracle_name: if is_arrow { "arrow-rs" } else { "parquet-rs" },
+        oracle_version: move oracle_version,
+    }
+    if args.replay.len() > 0u64 {
+        let rep = if is_arrow {
+            parquet_interop.replay_arrow_token(mut worker, args.rs_oracle_bin, args.replay, meta)
+        } else {
+            parquet_interop.replay_parquet_token(mut worker, args.rs_oracle_bin, args.replay, meta)
+        }
+        return .Ok(rep)
+    }
+    let rep = if is_arrow {
+        parquet_interop.run_arrow_suite(mut worker, args.rs_oracle_bin, meta, args.seed, args.trials, args.jobs)
+    } else {
+        parquet_interop.run_parquet_suite(mut worker, args.rs_oracle_bin, meta, args.seed, args.trials, args.jobs)
+    }
+    .Ok(rep)
+}

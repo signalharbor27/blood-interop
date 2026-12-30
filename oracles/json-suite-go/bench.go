@@ -78,21 +78,67 @@ func goJsonChecksum(v any) uint64 {
 	}
 }
 
-func runGoJSONBench(path string) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	runOnce := func() (uint64, uint64) {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		var v any
-		if err := dec.Decode(&v); err != nil {
-			panic(err)
-		}
-		return uint64(len(raw)), goJsonChecksum(v)
-	}
+type benchLimits struct {
+	MaxStreams uint64 `json:"max_streams"`
+	Window     uint64 `json:"window"`
+}
 
+type benchService struct {
+	ID        uint64      `json:"id"`
+	Name      string      `json:"name"`
+	Port      uint64      `json:"port"`
+	Delta     int64       `json:"delta"`
+	Weight    float64     `json:"weight"`
+	Enabled   bool        `json:"enabled"`
+	LastError *string     `json:"last_error"`
+	Tags      []string    `json:"tags"`
+	Limits    benchLimits `json:"limits"`
+}
+
+type benchConfig struct {
+	Schema     string         `json:"schema"`
+	Active     bool           `json:"active"`
+	Deprecated bool           `json:"deprecated"`
+	Owner      *string        `json:"owner"`
+	Services   []benchService `json:"services"`
+}
+
+func typedJsonChecksum(cfg *benchConfig) uint64 {
+	var ownerLen uint64
+	if cfg.Owner != nil {
+		ownerLen = uint64(len(*cfg.Owner))
+	}
+	acc := uint64(len(cfg.Schema))*31 + ownerLen*17
+	if cfg.Active {
+		acc += 3
+	} else {
+		acc += 2
+	}
+	if cfg.Deprecated {
+		acc += 3
+	} else {
+		acc += 2
+	}
+	for i := range cfg.Services {
+		s := &cfg.Services[i]
+		var errLen uint64
+		if s.LastError != nil {
+			errLen = uint64(len(*s.LastError))
+		}
+		acc += s.ID*3 + uint64(len(s.Name))*5 + s.Port*7 + uint64(s.Delta)*11 + uint64(s.Weight*4.0)*13 + errLen*29 + s.Limits.MaxStreams*37 + s.Limits.Window*41
+		if s.Enabled {
+			acc += 19
+		} else {
+			acc += 23
+		}
+		for _, tag := range s.Tags {
+			acc += uint64(len(tag)) * 43
+		}
+	}
+	return acc
+}
+
+func timeGoBench(workload, engine, lang string, inputBytes uint64, note string, runOnce func() (uint64, uint64)) benchRow {
 	w0 := time.Now()
 	var wIters uint64
 	var lastOut, lastCk uint64
@@ -131,11 +177,11 @@ func runGoJSONBench(path string) error {
 	}
 	cvX10 := uint64(math.Round((math.Sqrt(vsum/float64(samples)) / mean) * 1000.0))
 
-	rows := []benchRow{{
-		Workload:       "json-8k-parse",
-		Engine:         "go-encoding-json",
-		Lang:           "Go (stdlib)",
-		InputBytes:     uint64(len(raw)),
+	return benchRow{
+		Workload:       workload,
+		Engine:         engine,
+		Lang:           lang,
+		InputBytes:     inputBytes,
 		OutputBytes:    lastOut,
 		Checksum:       lastCk,
 		Samples:        samples,
@@ -144,8 +190,33 @@ func runGoJSONBench(path string) error {
 		P95Ns:          perIter[samples-1],
 		CvPctX10:       cvX10,
 		RssKiB:         readVmHWMKiB(),
-		Note:           "DOM Value decode + structural checksum",
-	}}
+		Note:           note,
+	}
+}
+
+func runGoJSONBench(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	rows := []benchRow{
+		timeGoBench("json-8k-parse", "go-encoding-json", "Go (stdlib)", uint64(len(raw)), "DOM Value decode + structural checksum", func() (uint64, uint64) {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			var v any
+			if err := dec.Decode(&v); err != nil {
+				panic(err)
+			}
+			return uint64(len(raw)), goJsonChecksum(v)
+		}),
+		timeGoBench("json-8k-typed", "go-encoding-json-struct", "Go (stdlib)", uint64(len(raw)), "typed struct Unmarshal + field checksum", func() (uint64, uint64) {
+			var cfg benchConfig
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				panic(err)
+			}
+			return uint64(len(raw)), typedJsonChecksum(&cfg)
+		}),
+	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(rows)

@@ -33,23 +33,49 @@ pub fn run_bench_blood(args: Args) -> u8
     let p64 = std.sys.Fs.read("${args.bench_dir}/payload-64k.bin")?
     let p8j = std.sys.Fs.read("${args.bench_dir}/payload-8k.json")?
     let p3t = std.sys.Fs.read("${args.bench_dir}/payload-3k.toml")?
+    let p4y = std.sys.Fs.read("${args.bench_dir}/payload-4k.yaml")?
+    let pq64 = std.sys.Fs.read("${args.bench_dir}/analytics-64k.parquet")?
+    let only = args.only
 
     let rows: Vec<bench_vs.BenchRow> = []
-    rows.push(bench_vs.bench_zstd_64k(p64.view_of()))
-    rows.push(bench_vs.bench_lz4_64k(p64.view_of()))
-    rows.push(bench_vs.bench_gzip_64k(p64.view_of()))
-    rows.push(bench_vs.bench_xz_64k(p64.view_of()))
-    rows.push(bench_vs.bench_json_8k(p8j.view_of()))
-    rows.push(bench_vs.bench_toml_3k(p3t.view_of()))
-    match bench_vs.bench_commonmark_652(args.cm_spec_json) {
-        .Ok(r) => rows.push(move r),
-        .Err(e) => {
-            std.sys.Stdio.eprintln("error: commonmark bench failed: ${e}")
-            return 2u8
+    if only_matches(only, "compress") || only_matches(only, "zstd") {
+        rows.push(bench_vs.bench_zstd_64k(p64.view_of()))
+    }
+    if only_matches(only, "compress") || only_matches(only, "lz4") {
+        rows.push(bench_vs.bench_lz4_64k(p64.view_of()))
+    }
+    if only_matches(only, "compress") || only_matches(only, "gzip") {
+        rows.push(bench_vs.bench_gzip_64k(p64.view_of()))
+    }
+    if only_matches(only, "compress") || only_matches(only, "xz") {
+        rows.push(bench_vs.bench_xz_64k(p64.view_of()))
+    }
+    if only_matches(only, "json") {
+        rows.push(bench_vs.bench_json_8k(p8j.view_of()))
+        rows.push(bench_vs.bench_json_8k_typed(p8j.view_of()))
+    }
+    if only_matches(only, "toml") {
+        rows.push(bench_vs.bench_toml_3k(p3t.view_of()))
+    }
+    if only_matches(only, "yaml") {
+        rows.push(bench_vs.bench_yaml_4k(p4y.view_of()))
+    }
+    if only_matches(only, "md") {
+        match bench_vs.bench_commonmark_652(args.cm_spec_json) {
+            .Ok(r) => rows.push(move r),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: commonmark bench failed: ${e}")
+                return 2u8
+            }
         }
     }
-    rows.push(bench_vs.bench_parquet_4096())
-    rows.push(bench_vs.bench_arrow_4096())
+    if only_matches(only, "parquet") {
+        rows.push(bench_vs.bench_parquet_4096())
+        rows.push(bench_vs.bench_parquet_64k_filter_sum(pq64.view_of()))
+    }
+    if only_matches(only, "arrow") {
+        rows.push(bench_vs.bench_arrow_4096())
+    }
 
     std.sys.Stdio.write_out(std.json.encode(rows))?
     std.sys.Stdio.write_out("\n")?
@@ -96,6 +122,77 @@ pub fn run_bench_grpc_blood(args: Args) -> u8
     0u8
 }
 
+pub fn run_bench_footprint() -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let specs: [(str, str, str, str); 6] = [
+        ("./target/blood-interop", "Blood (pure)", "--help", "13 conformance suites + 12 head-to-head benchmarks"),
+        ("./target/grpc-go-oracle", "Go (grpc-go)", "-h", "gRPC server/client oracle + Spanner supervisor"),
+        ("./target/commonmark-oracle", "Go (goldmark)", "-h", "CommonMark 0.31.2 spec oracle + goldmark"),
+        ("./target/yaml-test-oracle", "Go (yaml.v3)", "-h", "YAML 1.2.2 test-suite oracle + yaml.v3"),
+        ("./target/compress-rs", "Rust/C (libzstd/lz4/lzma)", "--help", "C compression + serde_json oracle"),
+        ("./target/parquet-arrow-rs", "Rust (parquet-rs/arrow-rs)", "--help", "Apache Parquet + Arrow IPC oracle"),
+    ]
+    let out: Vec<bench_vs.FootprintRow> = Vec.with_capacity(6u64)
+    for (bin_path, lang, arg_flag, note) in specs {
+        let raw_bin = std.sys.Fs.read(bin_path) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let bin_kib: u64 = (raw_bin.len() + 1023u64) / 1024u64
+        let samples: Vec<u64> = Vec.with_capacity(9u64)
+        for _ in 0u64..9u64 {
+            let cmd = std.sys.command(bin_path)
+            cmd.args.push(arg_flag.clone())
+            let t0: u64 = std.sys.Clock.now()
+            let _code: u64 = try {
+                let _ = std.sys.Process.run(cmd)?
+                0u64
+            } catch {
+                std.sys.IoError { .. } => 2u64,
+                std.sys.Nonzero { .. } => 1u64,
+            }
+            let dt: u64 = std.sys.Clock.now() - t0
+            samples.push(dt / 1000u64)
+        }
+        let sum = bench_vs.summarize_samples(samples.view_of())
+        let parts = bin_path.split("/")
+        let name = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { bin_path.clone() }
+        out.push(bench_vs.FootprintRow {
+            engine: move name,
+            lang: lang.clone(),
+            binary_kib: bin_kib,
+            cold_start_us: sum.median_ns,
+            peak_rss_kib: 0u64,
+            note: note.clone(),
+        })
+    }
+    std.sys.Stdio.write_out(std.json.encode(out))?
+    std.sys.Stdio.write_out("\n")?
+    0u8
+}
+
+priv fn fill_footprint_rss(mut fps: Vec<bench_vs.FootprintRow>, rows: [bench_vs.BenchRow]) {
+    for i in 0u64..fps.len() {
+        let max_rss: u64 = 0u64
+        for r in rows {
+            let matched = match fps[i].engine {
+                "blood-interop" => r.engine.starts_with("blood-std") || r.engine.starts_with("blood-pkg"),
+                "grpc-go-oracle" => r.engine.starts_with("go-grpc-go"),
+                "commonmark-oracle" => r.engine.starts_with("go-goldmark"),
+                "yaml-test-oracle" => r.engine.starts_with("go-yaml"),
+                "compress-rs" => r.engine.starts_with("c-lib") || r.engine.starts_with("rust-flate2") || r.engine.starts_with("rust-serde_json"),
+                "parquet-arrow-rs" => r.engine.starts_with("rust-parquet") || r.engine.starts_with("rust-arrow"),
+                _ => false,
+            }
+            if matched && r.rss_kib > max_rss {
+                max_rss = r.rss_kib
+            }
+        }
+        fps[i].peak_rss_kib = max_rss
+    }
+}
+
 pub fn run_bench_report(args: Args) -> u8
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError }
@@ -117,8 +214,23 @@ pub fn run_bench_report(args: Args) -> u8
             all_rows.push(r.clone())
         }
     }
-    let (md, json_out, all_ok) = bench_vs.build_comparison_report(
+    let footprints: Vec<bench_vs.FootprintRow> = []
+    if args.bench_footprint.len() > 0u64 {
+        let fp_text = std.sys.Fs.read(args.bench_footprint)?.into_str_lossy()
+        let fp_dec = std.json.decode<Vec<bench_vs.FootprintRow>>(fp_text) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: failed to decode footprint ${args.bench_footprint}: ${err}")
+                return 2u8
+            }
+        }
+        for fp in fp_dec {
+            footprints.push(fp.clone())
+        }
+        fill_footprint_rss(mut footprints, all_rows.view_of())
+    }
+    let (md, json_out, all_ok) = bench_vs.build_comparison_report_with_footprints(
         all_rows.view_of(),
+        footprints.view_of(),
         args.host_info,
         args.blood_version,
     )

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -57,17 +58,24 @@ func benchFnv1a64Update(h uint64, b []byte) uint64 {
 	return h
 }
 
-func runBenchClientCLI(target, workload, note string) int {
-	if err := runBenchClient(target, workload, note); err != nil {
+func runBenchClientCLI(target, workload, engine, lang, note string, muxStreams int) int {
+	if err := runBenchClient(target, workload, engine, lang, note, muxStreams); err != nil {
 		fmt.Fprintf(os.Stderr, "grpc bench error: %v\n", err)
 		return 2
 	}
 	return 0
 }
 
-func runBenchClient(target, workload, note string) error {
-	const rpcsPerBatch = 1000
+func runBenchClient(target, workload, engine, lang, note string, muxStreams int) error {
 	const payloadLen = 256
+	if muxStreams < 1 {
+		muxStreams = 1
+	}
+	rpcsPerStream := 1000
+	if muxStreams > 1 {
+		rpcsPerStream = 100
+	}
+	totalRPCs := muxStreams * rpcsPerStream
 
 	conn, err := grpc.NewClient(
 		target,
@@ -78,9 +86,9 @@ func runBenchClient(target, workload, note string) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Prebuild 1000 deterministic 256-byte payloads (same byte formula in Blood client).
-	payloads := make([][]byte, rpcsPerBatch)
-	for i := 0; i < rpcsPerBatch; i++ {
+	// Prebuild deterministic 256-byte payloads (same byte formula in Blood client).
+	payloads := make([][]byte, totalRPCs)
+	for i := 0; i < totalRPCs; i++ {
 		p := make([]byte, payloadLen)
 		for j := 0; j < payloadLen; j++ {
 			p[j] = byte((i*31 + j) & 0xff)
@@ -91,25 +99,73 @@ func runBenchClient(target, workload, note string) error {
 	runBatch := func() (uint64, uint64, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		var h uint64 = 0xcbf29ce484222325
-		var totalOut uint64
-		req := newMsg("EchoRequest")
-		resp := newMsg("EchoResponse")
-		for i := 0; i < rpcsPerBatch; i++ {
-			setField(req, "payload", protoreflect.ValueOfBytes(payloads[i]))
-			setField(req, "seq", protoreflect.ValueOfUint32(uint32(i)))
-			resp.Reset()
-			if err := conn.Invoke(ctx, "/interop.v1.InteropService/Unary", req, resp); err != nil {
-				return 0, 0, fmt.Errorf("rpc %d failed: %w", i, err)
+		if muxStreams == 1 {
+			var h uint64 = 0xcbf29ce484222325
+			var totalOut uint64
+			req := newMsg("EchoRequest")
+			resp := newMsg("EchoResponse")
+			for i := 0; i < totalRPCs; i++ {
+				setField(req, "payload", protoreflect.ValueOfBytes(payloads[i]))
+				setField(req, "seq", protoreflect.ValueOfUint32(uint32(i)))
+				resp.Reset()
+				if err := conn.Invoke(ctx, "/interop.v1.InteropService/Unary", req, resp); err != nil {
+					return 0, 0, fmt.Errorf("rpc %d failed: %w", i, err)
+				}
+				got := getField(resp, "payload").Bytes()
+				if len(got) != payloadLen || getField(resp, "seq").Uint() != uint64(i) {
+					return 0, 0, fmt.Errorf("rpc %d mismatch len=%d seq=%d", i, len(got), getField(resp, "seq").Uint())
+				}
+				h = benchFnv1a64Update(h, got)
+				totalOut += uint64(len(got))
 			}
-			got := getField(resp, "payload").Bytes()
-			if len(got) != payloadLen || getField(resp, "seq").Uint() != uint64(i) {
-				return 0, 0, fmt.Errorf("rpc %d mismatch len=%d seq=%d", i, len(got), getField(resp, "seq").Uint())
-			}
-			h = benchFnv1a64Update(h, got)
-			totalOut += uint64(len(got))
+			return totalOut, h, nil
 		}
-		return totalOut, h, nil
+
+		// Multiplexed H2 mode: muxStreams concurrent goroutines sharing one h2c ClientConn.
+		streamCks := make([]uint64, muxStreams)
+		streamOuts := make([]uint64, muxStreams)
+		errs := make([]error, muxStreams)
+		var wg sync.WaitGroup
+		wg.Add(muxStreams)
+		for s := 0; s < muxStreams; s++ {
+			go func(sid int) {
+				defer wg.Done()
+				var h uint64 = 0xcbf29ce484222325
+				var outN uint64
+				req := newMsg("EchoRequest")
+				resp := newMsg("EchoResponse")
+				base := sid * rpcsPerStream
+				for k := 0; k < rpcsPerStream; k++ {
+					idx := base + k
+					setField(req, "payload", protoreflect.ValueOfBytes(payloads[idx]))
+					setField(req, "seq", protoreflect.ValueOfUint32(uint32(idx)))
+					resp.Reset()
+					if err := conn.Invoke(ctx, "/interop.v1.InteropService/Unary", req, resp); err != nil {
+						errs[sid] = fmt.Errorf("stream %d rpc %d failed: %w", sid, idx, err)
+						return
+					}
+					got := getField(resp, "payload").Bytes()
+					if len(got) != payloadLen || getField(resp, "seq").Uint() != uint64(idx) {
+						errs[sid] = fmt.Errorf("stream %d rpc %d mismatch", sid, idx)
+						return
+					}
+					h = benchFnv1a64Update(h, got)
+					outN += uint64(len(got))
+				}
+				streamCks[sid] = h
+				streamOuts[sid] = outN
+			}(s)
+		}
+		wg.Wait()
+		var totalOut, combinedCk uint64
+		for s := 0; s < muxStreams; s++ {
+			if errs[s] != nil {
+				return 0, 0, errs[s]
+			}
+			totalOut += streamOuts[s]
+			combinedCk += streamCks[s]
+		}
+		return totalOut, combinedCk, nil
 	}
 
 	// Warmup >= 120ms (at least 2 full batches of 1000 RPCs).
@@ -159,11 +215,17 @@ func runBenchClient(target, workload, note string) error {
 	}
 	cvX10 := uint64(math.Round((math.Sqrt(vsum/float64(samples)) / mean) * 1000.0))
 
+	if engine == "" {
+		engine = "go-grpc-go-" + grpcGoVersion()
+	}
+	if lang == "" {
+		lang = "Go (grpc-go)"
+	}
 	rows := []benchRow{{
 		Workload:       workload,
-		Engine:         "go-grpc-go-" + grpcGoVersion(),
-		Lang:           "Go (grpc-go)",
-		InputBytes:     uint64(rpcsPerBatch * payloadLen),
+		Engine:         engine,
+		Lang:           lang,
+		InputBytes:     uint64(totalRPCs * payloadLen),
 		OutputBytes:    lastOut,
 		Checksum:       lastCk,
 		Samples:        samples,

@@ -1,0 +1,225 @@
+/// Pure-Blood parsing & rendering head-to-head workloads (`json` DOM & typed, `toml`, `yaml`, `commonmark`).
+namespace bench_vs
+
+@derive(std.Json)
+priv struct SpecExample {
+    pub markdown: str,
+}
+
+@derive(Copy, std.Json)
+pub struct BenchLimits {
+    pub max_streams: u64,
+    pub window: u64,
+}
+
+@derive(std.Json)
+pub struct BenchService {
+    pub id: u64,
+    pub name: str,
+    pub port: u64,
+    pub delta: i64,
+    pub weight: f64,
+    pub enabled: bool,
+    pub last_error: Option<str>,
+    pub tags: Vec<str>,
+    pub limits: BenchLimits,
+}
+
+@derive(std.Json)
+pub struct BenchConfig {
+    pub schema: str,
+    pub active: bool,
+    pub deprecated: bool,
+    pub owner: Option<str>,
+    pub services: Vec<BenchService>,
+}
+
+@overflow(wrap)
+pub fn typed_json_checksum(config: BenchConfig) -> u64 {
+    let owner_len: u64 = match config.owner {
+        .Some(s) => s.len(),
+        .None => 0u64,
+    }
+    let acc: u64 = config.schema.len() * 31u64
+        + (if config.active { 3u64 } else { 2u64 })
+        + (if config.deprecated { 3u64 } else { 2u64 })
+        + owner_len * 17u64
+    for s in config.services {
+        let err_len: u64 = match s.last_error {
+            .Some(e) => e.len(),
+            .None => 0u64,
+        }
+        acc = acc
+            + s.id * 3u64
+            + s.name.len() * 5u64
+            + s.port * 7u64
+            + s.delta.to_u64() * 11u64
+            + (s.weight * 4.0f64).to_u64() * 13u64
+            + (if s.enabled { 19u64 } else { 23u64 })
+            + err_len * 29u64
+            + s.limits.max_streams * 37u64
+            + s.limits.window * 41u64
+        for tag in s.tags {
+            acc = acc + tag.len() * 43u64
+        }
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn yaml_doc_checksum(doc: yaml.Doc, raw: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let n: u64 = doc.node_count()
+    for i in 0u64..n {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        match doc.kind(id) {
+            .Map => acc = acc + 23u64,
+            .Seq => acc = acc + 17u64,
+            .Scalar => {
+                let b = doc.as_bytes_with(raw, id)
+                acc = acc + b.len() * 31u64 + 13u64
+            }
+            .Doc | .Alias => {}
+        }
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn json_value_checksum(v: std.json.Value) -> u64 {
+    match v {
+        .Null => 1u64,
+        .Bool { value } => if value { 3u64 } else { 2u64 },
+        .Number { value } => {
+            let n = std.num.parse_i64(value.text) catch {
+                std.Malformed { .. } => return 11u64,
+                std.Overflow { .. } => return 11u64,
+            }
+            n.to_u64() + 7u64
+        }
+        .Str { value } => value.len() * 31u64 + 13u64,
+        .List { items } => {
+            let acc: u64 = items.len() * 17u64
+            for i in 0u64..items.len() {
+                acc = acc + json_value_checksum(items[i])
+            }
+            acc
+        }
+        .Object { keys, values } => {
+            let acc: u64 = keys.len() * 23u64
+            for i in 0u64..keys.len() {
+                acc = acc + keys[i].len() * 37u64
+                acc = acc + json_value_checksum(values[i])
+            }
+            acc
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn toml_value_checksum(v: toml.Value) -> u64 {
+    match v {
+        .Bool { v: b } => if b { 3u64 } else { 2u64 },
+        .Int { v: n } => n.to_u64() + 7u64,
+        .Float { .. } => 11u64,
+        .Str { v: s } => s.len() * 31u64 + 13u64,
+        .DateTime { .. } => 19u64,
+        .Array { items } => {
+            let acc: u64 = items.len() * 17u64
+            for el in items {
+                acc = acc + toml_value_checksum(el)
+            }
+            acc
+        }
+        .Table { entries } => {
+            let acc: u64 = entries.len() * 23u64
+            for e in entries {
+                acc = acc + e.key.len() * 37u64
+                acc = acc + toml_value_checksum(e.value)
+            }
+            acc
+        }
+    }
+}
+
+pub fn bench_json_8k(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let t = BenchTimer.start("json-8k-parse", "blood-std-json", raw.len(), "DOM Value parse + structural checksum", 500_000u64)
+    while t.step() {
+        if (try std.json.Value.parse_bytes(raw)) is .Ok(v) {
+            t.record(raw.len(), json_value_checksum(v))
+        }
+    }
+    t.finish()
+}
+
+pub fn bench_json_8k_typed(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let t = BenchTimer.start("json-8k-typed", "blood-std-json-derive", raw.len(), "@derive(std.Json) typed struct decode + field checksum", 500_000u64)
+    while t.step() {
+        if (try std.json.decode_bytes<BenchConfig>(raw)) is .Ok(cfg) {
+            t.record(raw.len(), typed_json_checksum(cfg))
+        }
+    }
+    t.finish()
+}
+
+pub fn bench_yaml_4k(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    let t = BenchTimer.start("yaml-4k-parse", "blood-pkg-yaml", raw.len(), "zero-copy ParseScratch/Doc arena parse + node checksum", 500_000u64)
+    while t.step() {
+        if (try yaml.Doc.parse_all_view_into(raw, mut scratch, mut doc)) is .Ok(()) {
+            t.record(raw.len(), yaml_doc_checksum(doc, raw))
+        }
+    }
+    t.finish()
+}
+
+pub fn bench_toml_3k(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let t = BenchTimer.start("toml-3k-parse", "blood-pkg-toml", raw.len(), "full TOML DOM decode + structural checksum", 500_000u64)
+    while t.step() {
+        if (try toml.parse_bytes_with(raw, .V1_1)) is .Ok(v) {
+            t.record(raw.len(), toml_value_checksum(v))
+        }
+    }
+    t.finish()
+}
+
+pub fn bench_commonmark_652(spec_json_path: str) -> Result<BenchRow, str>
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let raw_spec = std.sys.Fs.read(spec_json_path) catch {
+        err => return .Err("read ${spec_json_path}: ${err}"),
+    }
+    let examples = std.json.decode<Vec<SpecExample>>(raw_spec.into_str_lossy()) catch {
+        err => return .Err("decode spec.json: ${err}"),
+    }
+    let total_in: u64 = 0u64
+    let inputs: Vec<Vec<u8>> = Vec.with_capacity(examples.len())
+    for ex in examples {
+        let b = std.bytes.of_str(ex.markdown)
+        total_in += b.len()
+        inputs.push(move b)
+    }
+    let r = md.Renderer.html(md_interop.commonmark_options())
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    let t = BenchTimer.start("commonmark-652-corpus", "blood-pkg-md", total_in, "all 652 official CommonMark 0.31.2 examples, reused Renderer", 50_000u64)
+    while t.step() {
+        let out_n: u64 = 0u64
+        let h: u64 = FNV1A_OFFSET
+        for src in inputs {
+            md_interop.render_commonmark_into(mut r, mut buf, src.view_of())
+            out_n += buf.len()
+            h = fnv1a64_update(h, buf.view_of())
+        }
+        t.record(out_n, h)
+    }
+    .Ok(t.finish())
+}
