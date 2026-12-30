@@ -3,11 +3,13 @@
 Package {
     name: "parquet_interop"
     src: "."
-    caps: [.Process]
+    caps: [.Process, .Scheduler]
     deps: [
         Dep { name: "interop" }
         Dep { name: "parquet", source: .Blood }
         Dep { name: "arrow", source: .Blood }
+    ]
+    test_deps: [
         Dep { name: "verify", source: .Blood, caps: [] }
     ]
 }

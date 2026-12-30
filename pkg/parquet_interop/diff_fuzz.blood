@@ -207,27 +207,36 @@ priv fn confirm_parquet_cold(bin_path: str, draws: [u64], expected_kind: str) ->
     }
 }
 
-priv fn case_parquet_diff_fuzz(
+priv struct ShardHit {
+    pub trial_index: u64,
+    pub result: interop.CaseResult,
+}
+
+priv fn run_parquet_shard(
     mut worker: OracleWorker,
     bin_path: str,
     seed: u64,
-    trials: u64,
-) -> interop.CaseResult
+    shard: FuzzShard,
+) -> Option<ShardHit>
     needs { std.sys.Process }
 {
     let id = "parquet-writer-diff-fuzz"
-    for ti in 0u64..trials {
+    for local_i in 0u64..shard.count {
+        let ti = shard.start_offset + local_i
         let trial_seed = seed.wrapping_add(ti)
         let tape = std.tape.fresh_biased(trial_seed)
         match run_parquet_tape_trial(mut worker, mut tape) {
             .Pass => continue,
             .TransportErr { detail } => {
-                return interop.CaseResult {
-                    id,
-                    outcome: .OracleBug,
-                    detail: "trial=${ti} seed=${trial_seed} worker transport failure: ${detail}",
-                    oracle_ref: PARQUET_ORACLE_REF,
-                }
+                return .Some(ShardHit {
+                    trial_index: ti,
+                    result: interop.CaseResult {
+                        id,
+                        outcome: .OracleBug,
+                        detail: "trial=${ti} seed=${trial_seed} worker transport failure: ${detail}",
+                        oracle_ref: PARQUET_ORACLE_REF,
+                    },
+                })
             }
             .Mismatch { kind, detail } => {
                 let initial_kind = kind
@@ -254,7 +263,7 @@ priv fn case_parquet_diff_fuzz(
                 let best_draws = cursor.best().used_draws()
                 let token = std.tape.replay_token(id, trial_seed, best_draws)
                 let stats = cursor.stats()
-                return match confirm_parquet_cold(bin_path, best_draws.view_of(), initial_kind) {
+                let res = match confirm_parquet_cold(bin_path, best_draws.view_of(), initial_kind) {
                     .Ok(cold_detail) => interop.CaseResult {
                         id,
                         outcome: .Divergence,
@@ -268,13 +277,70 @@ priv fn case_parquet_diff_fuzz(
                         oracle_ref: PARQUET_ORACLE_REF,
                     },
                 }
+                return .Some(ShardHit { trial_index: ti, result: move res })
             }
+        }
+    }
+    .None
+}
+
+priv fn pick_earliest_hit(move hits: Vec<Option<ShardHit>>) -> Option<interop.CaseResult> {
+    let best_idx: u64 = std.u64.MAX
+    let best: Option<interop.CaseResult> = .None
+    for item in move hits {
+        if item is .Some(hit) {
+            if hit.trial_index < best_idx {
+                best_idx = hit.trial_index
+                best = .Some(move hit.result)
+            }
+        }
+    }
+    best
+}
+
+priv fn case_parquet_diff_fuzz(
+    mut worker: OracleWorker,
+    bin_path: str,
+    seed: u64,
+    trials: u64,
+    jobs: u64,
+) -> interop.CaseResult
+    needs { std.sys.Process, std.tasks.Tasks }
+{
+    let id = "parquet-writer-diff-fuzz"
+    let shards = plan_fuzz_shards(trials, jobs)
+    if shards.len() <= 1u64 {
+        let one = FuzzShard { start_offset: 0u64, count: trials }
+        if run_parquet_shard(mut worker, bin_path, seed, one) is .Some(hit) {
+            return hit.result
+        }
+    } else {
+        let hits: Vec<Option<ShardHit>> = std.tasks.par_map(shards) { shard =>
+            let bp = bin_path.clone()
+            let w_res = try OracleWorker.spawn(bp)
+            let w = match move w_res {
+                .Ok(ok_w) => ok_w,
+                .Err(err) => return .Some(ShardHit {
+                    trial_index: shard.start_offset,
+                    result: interop.CaseResult {
+                        id: "parquet-writer-diff-fuzz",
+                        outcome: .OracleBug,
+                        detail: "parallel worker spawn failed: ${err}",
+                        oracle_ref: PARQUET_ORACLE_REF,
+                    },
+                }),
+            }
+            defer OracleWorker.abort(move w)
+            run_parquet_shard(mut w, bp, seed, shard)
+        }
+        if pick_earliest_hit(move hits) is .Some(res) {
+            return res
         }
     }
     interop.CaseResult {
         id,
         outcome: .Pass,
-        detail: "${trials} biased std.Tape differential trials (seed=${seed}) passed bit-exact against parquet-rs",
+        detail: "${trials} biased std.Tape differential trials (seed=${seed}, workers=${shards.len()}) passed bit-exact against parquet-rs",
         oracle_ref: PARQUET_ORACLE_REF,
     }
 }
@@ -450,27 +516,31 @@ priv fn confirm_arrow_cold(bin_path: str, draws: [u64], expected_kind: str) -> R
     }
 }
 
-priv fn case_arrow_diff_fuzz(
+priv fn run_arrow_shard(
     mut worker: OracleWorker,
     bin_path: str,
     seed: u64,
-    trials: u64,
-) -> interop.CaseResult
+    shard: FuzzShard,
+) -> Option<ShardHit>
     needs { std.sys.Process }
 {
     let id = "arrow-ipc-diff-fuzz"
-    for ti in 0u64..trials {
+    for local_i in 0u64..shard.count {
+        let ti = shard.start_offset + local_i
         let trial_seed = seed.wrapping_add(ti)
         let tape = std.tape.fresh_biased(trial_seed)
         match run_arrow_tape_trial(mut worker, mut tape) {
             .Pass => continue,
             .TransportErr { detail } => {
-                return interop.CaseResult {
-                    id,
-                    outcome: .OracleBug,
-                    detail: "trial=${ti} seed=${trial_seed} worker transport failure: ${detail}",
-                    oracle_ref: ARROW_ORACLE_REF,
-                }
+                return .Some(ShardHit {
+                    trial_index: ti,
+                    result: interop.CaseResult {
+                        id,
+                        outcome: .OracleBug,
+                        detail: "trial=${ti} seed=${trial_seed} worker transport failure: ${detail}",
+                        oracle_ref: ARROW_ORACLE_REF,
+                    },
+                })
             }
             .Mismatch { kind, detail } => {
                 let initial_kind = kind
@@ -497,7 +567,7 @@ priv fn case_arrow_diff_fuzz(
                 let best_draws = cursor.best().used_draws()
                 let token = std.tape.replay_token(id, trial_seed, best_draws)
                 let stats = cursor.stats()
-                return match confirm_arrow_cold(bin_path, best_draws.view_of(), initial_kind) {
+                let res = match confirm_arrow_cold(bin_path, best_draws.view_of(), initial_kind) {
                     .Ok(cold_detail) => interop.CaseResult {
                         id,
                         outcome: .Divergence,
@@ -511,13 +581,56 @@ priv fn case_arrow_diff_fuzz(
                         oracle_ref: ARROW_ORACLE_REF,
                     },
                 }
+                return .Some(ShardHit { trial_index: ti, result: move res })
             }
+        }
+    }
+    .None
+}
+
+priv fn case_arrow_diff_fuzz(
+    mut worker: OracleWorker,
+    bin_path: str,
+    seed: u64,
+    trials: u64,
+    jobs: u64,
+) -> interop.CaseResult
+    needs { std.sys.Process, std.tasks.Tasks }
+{
+    let id = "arrow-ipc-diff-fuzz"
+    let shards = plan_fuzz_shards(trials, jobs)
+    if shards.len() <= 1u64 {
+        let one = FuzzShard { start_offset: 0u64, count: trials }
+        if run_arrow_shard(mut worker, bin_path, seed, one) is .Some(hit) {
+            return hit.result
+        }
+    } else {
+        let hits: Vec<Option<ShardHit>> = std.tasks.par_map(shards) { shard =>
+            let bp = bin_path.clone()
+            let w_res = try OracleWorker.spawn(bp)
+            let w = match move w_res {
+                .Ok(ok_w) => ok_w,
+                .Err(err) => return .Some(ShardHit {
+                    trial_index: shard.start_offset,
+                    result: interop.CaseResult {
+                        id: "arrow-ipc-diff-fuzz",
+                        outcome: .OracleBug,
+                        detail: "parallel worker spawn failed: ${err}",
+                        oracle_ref: ARROW_ORACLE_REF,
+                    },
+                }),
+            }
+            defer OracleWorker.abort(move w)
+            run_arrow_shard(mut w, bp, seed, shard)
+        }
+        if pick_earliest_hit(move hits) is .Some(res) {
+            return res
         }
     }
     interop.CaseResult {
         id,
         outcome: .Pass,
-        detail: "${trials} biased std.Tape differential trials (seed=${seed}, unsliced-derived slice expectations) passed bit-exact against arrow-rs",
+        detail: "${trials} biased std.Tape differential trials (seed=${seed}, workers=${shards.len()}, unsliced-derived slice expectations) passed bit-exact against arrow-rs",
         oracle_ref: ARROW_ORACLE_REF,
     }
 }

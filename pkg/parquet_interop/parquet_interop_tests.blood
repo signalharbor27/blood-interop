@@ -121,3 +121,54 @@ test "oracle_worker_retires_permanently_on_eof" {
         assert w.is_broken()
     }
 }
+
+test "formal/verify: plan_fuzz_shards partitions 0..trials exactly with zero overlap or gap" {
+    verify.property(seed: 909, trials: 250) { mut t =>
+        let trials = t.uint_span(0u64, 250u64)
+        let jobs = t.uint_span(0u64, 32u64)
+        let shards = plan_fuzz_shards(trials, jobs)
+        if trials == 0u64 {
+            return shards.len() == 0u64
+        }
+        if shards.len() == 0u64 || shards.len() > 16u64 || shards.len() > trials {
+            return false
+        }
+        let cursor: u64 = 0u64
+        let min_c: u64 = std.u64.MAX
+        let max_c: u64 = 0u64
+        for s in shards {
+            if s.count == 0u64 || s.start_offset != cursor {
+                return false
+            }
+            if s.count < min_c { min_c = s.count }
+            if s.count > max_c { max_c = s.count }
+            cursor += s.count
+        }
+        cursor == trials && (max_c - min_c) <= 1u64
+    }
+}
+
+/// Independent bit-by-bit reference oracle for big-endian two's-complement encoding.
+priv fn ref_encode_i64_be_twos(val: i64, width: u64) -> Vec<u8> {
+    let sign_byte: u8 = if val < 0i64 { 0xffu8 } else { 0x00u8 }
+    let out: Vec<u8> = Vec.filled(width, sign_byte)
+    let bits: u64 = val.to_u64()
+    let take = if width < 8u64 { width } else { 8u64 }
+    for i in 0u64..take {
+        out[width - 1u64 - i] = ((bits >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    out
+}
+
+test "formal/verify: encode_i64_be_twos matches independent bit-oracle across widths" {
+    verify.compare(
+        .{ seed: 404, trials: 200 },
+        |mut t: std.Tape| -> (i64, u64) {
+            let v = t.int_span(std.i64.MIN, std.i64.MAX)
+            let w = t.uint_span(8u64, 16u64)
+            (v, w)
+        },
+        |inp: (i64, u64)| -> Vec<u8> { encode_i64_be_twos(inp.0, inp.1) },
+        |inp: (i64, u64)| -> Vec<u8> { ref_encode_i64_be_twos(inp.0, inp.1) },
+    )
+}

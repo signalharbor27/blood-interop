@@ -641,15 +641,16 @@ priv fn case_arrow_negative_bounds() -> interop.CaseResult {
     }
 }
 
-/// Run the full Arrow IPC external-oracle suite (bidirectional matrix + seeded `std.Tape` fuzzer).
+/// Run the full Arrow IPC external-oracle suite (bidirectional matrix + parallel `std.Tape` fuzzer).
 pub fn run_arrow_suite(
     mut worker: OracleWorker,
     bin_path: str,
     meta: interop.SuiteMeta,
     seed: u64,
     trials: u64,
+    jobs: u64,
 ) -> interop.SuiteReport
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.tasks.Tasks }
 {
     let cases: Vec<interop.CaseResult> = []
     cases.push(case_blood_to_rs_stream_flat(mut worker))
@@ -659,6 +660,6 @@ pub fn run_arrow_suite(
     cases.push(case_rs_to_blood_file_compressed(mut worker))
     cases.push(case_rs_to_blood_nested_dict(mut worker))
     cases.push(case_arrow_negative_bounds())
-    cases.push(case_arrow_diff_fuzz(mut worker, bin_path, seed, trials))
+    cases.push(case_arrow_diff_fuzz(mut worker, bin_path, seed, trials, jobs))
     interop.SuiteReport.from_cases(meta, move cases)
 }

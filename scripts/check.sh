@@ -45,6 +45,7 @@ lint_out=$(blood lint \
     pkg/interop/ \
     pkg/h2_interop/ \
     pkg/spanner_interop/ \
+    pkg/toml_interop/ \
     pkg/parquet_interop/ \
     apps/blood-interop/ \
     pkg/grpc_interop/scenarios.blood \
@@ -56,7 +57,7 @@ if [ "$lint_out" != "ok: 0 lint findings" ]; then
     exit 1
 fi
 
-echo "==> Blood unit & formal pkg/verify tests (uncached native + BLOOD_RT_SCRUB=1)"
+echo "==> Blood unit, @budget(0), & formal pkg/verify tests (uncached native + BLOOD_RT_SCRUB=1)"
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
 BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 blood test --engine native
 
@@ -68,13 +69,16 @@ echo "==> Go grpc-go oracle self-verification (-race) & build"
 echo "==> Go h2spec oracle self-verification (-race) & build"
 (cd oracles/h2spec-go && go test -count=1 -race ./... && go build -o ../../target/h2spec-oracle .)
 
+echo "==> Go toml-test oracle self-verification (-race) & build"
+(cd oracles/toml-test-go && go test -count=1 -race ./... && go build -o ../../target/toml-test-oracle .)
+
 echo "==> Rust grpc-tonic-rs oracle self-verification & build"
 (cd oracles/grpc-tonic-rs && cargo test --locked && cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)
 
 echo "==> Rust parquet-arrow-rs oracle self-verification & build"
 (cd oracles/parquet-arrow-rs && cargo test --locked && cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
 
-echo "==> Build blood-interop CLI binary"
-blood build --dev blood_interop.main -o target/blood-interop
+echo "==> Build blood-interop CLI binary (--opt 3)"
+blood build --opt 3 blood_interop.main -o target/blood-interop
 
 echo "ok: blood-interop check gate passed"

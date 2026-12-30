@@ -1,0 +1,13 @@
+/// `toml_interop`: pure-Blood TOML 1.0 / 1.1 conformance adapter (`caps: []`) speaking
+/// the official `toml-lang/toml-test v2` tagged-JSON protocol over NDJSON.
+Package {
+    name: "toml_interop"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

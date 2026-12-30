@@ -1,0 +1,44 @@
+/// Independent-oracle unit tests and `pkg/verify` property proofs for `toml_interop`.
+namespace toml_interop
+
+test "toml_tagged_json_basic_types_and_spec_versions" {
+    let sample = std.bytes.of_str("title = \"blood\"\nn = 42\nok = true\n")
+    let .Ok(out) = decode_toml_tagged(sample.view_of(), toml.Spec.V1_0) else {
+        assert false
+        return
+    }
+    assert out.contains("\"type\":\"string\"")
+    assert out.contains("\"value\":\"blood\"")
+    assert out.contains("\"type\":\"integer\"")
+    assert out.contains("\"value\":\"42\"")
+    assert out.contains("\"type\":\"bool\"")
+    assert out.contains("\"value\":\"true\"")
+
+    // Invalid duplicate key must fail cleanly.
+    let bad = std.bytes.of_str("a = 1\na = 2\n")
+    assert decode_toml_tagged(bad.view_of(), toml.Spec.V1_0) is .Err { .. }
+}
+
+test "toml_ndjson_worker_roundtrip" {
+    let payload = std.enc.base64_str(std.bytes.of_str("k = 7\n").view_of(), .Standard)
+    let req_line = std.json.encode(TomlDecodeReq { toml_b64: move payload, spec: "1.0.0" })
+    let resp_line = handle_ndjson_line(req_line)
+    let resp = std.json.decode<TomlDecodeResp>(resp_line)?
+    assert resp.ok
+    assert resp.json.contains("\"value\":\"7\"")
+}
+
+test "formal/verify: arbitrary bytes never trap pkg/toml parser in V1_0 or V1_1" {
+    verify.property(seed: 1337, trials: 200) { mut t =>
+        let n = t.uint_span(0u64, 48u64)
+        let bytes: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            bytes.push(t.pick(256u64).to_u8())
+        }
+        let spec = if t.bool() { toml.Spec.V1_0 } else { toml.Spec.V1_1 }
+        match decode_toml_tagged(bytes.view_of(), spec) {
+            .Ok(j) => j.len() >= 2u64,
+            .Err(e) => e.len() > 0u64,
+        }
+    }
+}

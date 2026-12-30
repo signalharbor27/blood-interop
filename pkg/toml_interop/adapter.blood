@@ -1,0 +1,63 @@
+/// Pure-Blood `toml-test v2` tagged-JSON decoder adapter (`caps: []`).
+namespace toml_interop
+
+@derive(std.Json)
+pub struct TomlDecodeReq {
+    pub toml_b64: str,
+    pub spec: str,
+}
+
+@derive(std.Json)
+pub struct TomlDecodeResp {
+    pub ok: bool,
+    pub json: str,
+    pub error: str,
+}
+
+pub fn parse_spec(raw: str) -> toml.Spec {
+    if raw == "1.0" || raw == "1.0.0" {
+        toml.Spec.V1_0
+    } else {
+        toml.Spec.V1_1
+    }
+}
+
+/// Parses raw TOML bytes under `spec` and emits official `toml-test` tagged JSON.
+pub fn decode_toml_tagged(raw_bytes: [u8], spec: toml.Spec) -> Result<str, str> {
+    let doc = toml.parse_bytes_with(raw_bytes, spec) catch {
+        err => return .Err("${err}"),
+    }
+    .Ok(toml.encode_json(doc, true))
+}
+
+/// Handles one NDJSON line (`TomlDecodeReq`) and returns one NDJSON line (`TomlDecodeResp`).
+pub fn handle_ndjson_line(line: str) -> str {
+    let req = std.json.decode<TomlDecodeReq>(line) catch {
+        err => return std.json.encode(TomlDecodeResp {
+            ok: false,
+            json: "",
+            error: "bad worker request json: ${err}",
+        }),
+    }
+    let b64_bytes: [u8] = req.toml_b64
+    let raw_bytes = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        err => return std.json.encode(TomlDecodeResp {
+            ok: false,
+            json: "",
+            error: "bad toml_b64: ${err}",
+        }),
+    }
+    let spec = parse_spec(req.spec)
+    match decode_toml_tagged(raw_bytes.view_of(), spec) {
+        .Ok(tagged) => std.json.encode(TomlDecodeResp {
+            ok: true,
+            json: move tagged,
+            error: "",
+        }),
+        .Err(msg) => std.json.encode(TomlDecodeResp {
+            ok: false,
+            json: "",
+            error: move msg,
+        }),
+    }
+}

@@ -1,0 +1,34 @@
+/// Pure deterministic trial shard planner (`caps: []`) for parallel differential fuzzing.
+namespace parquet_interop
+
+@derive(Copy, Eq)
+pub struct FuzzShard {
+    pub start_offset: u64,
+    pub count: u64,
+}
+
+/// Partitions `0..trials` across `min(trials, clamp(jobs, 1, 16))` contiguous non-empty
+/// shards so parallel workers explore disjoint seed ranges with zero overlap or gap.
+pub fn plan_fuzz_shards(trials: u64, jobs: u64) -> Vec<FuzzShard> {
+    if trials == 0u64 {
+        return []
+    }
+    let clamped_jobs = if jobs == 0u64 {
+        1u64
+    } else if jobs > 16u64 {
+        16u64
+    } else {
+        jobs
+    }
+    let width = if clamped_jobs > trials { trials } else { clamped_jobs }
+    let base = trials / width
+    let rem = trials % width
+    let out: Vec<FuzzShard> = Vec.with_capacity(width)
+    let cursor: u64 = 0u64
+    for i in 0u64..width {
+        let len = base + (if i < rem { 1u64 } else { 0u64 })
+        out.push(FuzzShard { start_offset: cursor, count: len })
+        cursor += len
+    }
+    out
+}

@@ -1,0 +1,188 @@
+/// Formal verification suite (`pkg/verify`) for `h2_interop.classify_h2spec_case`.
+///
+/// Proves via exhaustive BFS (`explore`), real production `verify.Sut` `conform`,
+/// `ReachTracker` non-vacuity assertions, and `verify.breaks` mutation kills that:
+/// 1. Only positive-evidence RFC 9113 matches (`stream_id:1` DATA on `5.3.1/1`, or
+///    same-connection PING ACK + 200 probe on `5.3.1/2`) become `SpecAmbiguous`.
+/// 2. Unprobed `Timeout`, wrong stream IDs, or non-5.3.1 failures NEVER get waived.
+namespace h2_interop
+
+// CaseKind: 0 = 5.3.1/1, 1 = 5.3.1/2, 2 = 6.9.2/3
+// Evidence: 0 = pass, 1 = 5.3.1/1 stream-1 DATA, 2 = 5.3.1/1 wrong stream-3 DATA,
+//           3 = 5.3.1/2 raw Timeout, 4 = 5.3.1/2 positive RFC 9113 probe
+// OutcomeCode: 0 = Pass, 1 = Divergence, 2 = SpecAmbiguous
+@derive(Copy, Eq, Hash)
+priv struct ClassifyState {
+    pub case_kind: u8,
+    pub evidence: u8,
+    pub outcome: u8,
+}
+
+@derive(Copy, Eq)
+priv enum ClassifyAct {
+    SetCase(u8),
+    SetEvidence(u8),
+}
+
+@derive(Copy)
+priv struct H2ClassifyModel {
+    pub bug_waive_raw_timeout: bool = false,
+    pub bug_waive_wrong_stream: bool = false,
+}
+
+priv fn expected_outcome(m: H2ClassifyModel, case_kind: u8, evidence: u8) -> u8 {
+    if evidence == 0u8 {
+        return 0u8
+    }
+    if case_kind == 0u8 && (evidence == 1u8 || (m.bug_waive_wrong_stream && evidence == 2u8)) {
+        return 2u8
+    }
+    if case_kind == 1u8 && (evidence == 4u8 || (m.bug_waive_raw_timeout && evidence == 3u8)) {
+        return 2u8
+    }
+    1u8
+}
+
+impl verify.Model<ClassifyState, ClassifyAct> for H2ClassifyModel {
+    fn init(m: Self, mut out: Vec<ClassifyState>) {
+        out.push(ClassifyState { case_kind: 0u8, evidence: 0u8, outcome: expected_outcome(m, 0u8, 0u8) })
+    }
+
+    fn actions(_m: Self, s: ClassifyState, mut out: Vec<ClassifyAct>) {
+        for c in 0u8..3u8 {
+            if c != s.case_kind { out.push(.SetCase(c)) }
+        }
+        for e in 0u8..5u8 {
+            if e != s.evidence { out.push(.SetEvidence(e)) }
+        }
+    }
+
+    fn step(m: Self, s: ClassifyState, a: ClassifyAct) -> Option<ClassifyState> {
+        match a {
+            .SetCase(c) => if c < 3u8 {
+                .Some(ClassifyState { case_kind: c, evidence: s.evidence, outcome: expected_outcome(m, c, s.evidence) })
+            } else { .None },
+            .SetEvidence(e) => if e < 5u8 {
+                .Some(ClassifyState { case_kind: s.case_kind, evidence: e, outcome: expected_outcome(m, s.case_kind, e) })
+            } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: ClassifyState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Raw Timeout without positive follow-up probe must NEVER become SpecAmbiguous.
+        if s.evidence == 3u8 && s.outcome == 2u8 {
+            broken.push(verify.FailureId.invariant("no_raw_timeout_waiver", .Custom("unprobed_timeout_waived")))
+        }
+        // Invariant 2: Wrong stream ID must NEVER become SpecAmbiguous.
+        if s.evidence == 2u8 && s.outcome == 2u8 {
+            broken.push(verify.FailureId.invariant("no_wrong_stream_waiver", .Custom("wrong_stream_waived")))
+        }
+        // Invariant 3: Non-5.3.1 failures must NEVER become SpecAmbiguous.
+        if s.case_kind == 2u8 && s.evidence != 0u8 && s.outcome != 1u8 {
+            broken.push(verify.FailureId.invariant("other_cases_stay_divergence", .Custom("unexpected_waiver")))
+        }
+    }
+}
+
+impl verify.Named<ClassifyAct> for H2ClassifyModel {
+    fn action_name(_m: Self, a: ClassifyAct) -> str {
+        match a {
+            .SetCase(_) => "set_case",
+            .SetEvidence(_) => "set_evidence",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct H2ClassifySut {
+    pub case_kind: u8,
+    pub evidence: u8,
+}
+
+impl verify.Sut<ClassifyState, ClassifyAct> for H2ClassifySut {
+    fn reset(mut sut: Self) {
+        sut.case_kind = 0u8
+        sut.evidence = 0u8
+    }
+
+    fn apply(mut sut: Self, a: ClassifyAct) fails { verify.Refused } {
+        match a {
+            .SetCase(c) => {
+                if c >= 3u8 { fail verify.Refused {} }
+                sut.case_kind = c
+            }
+            .SetEvidence(e) => {
+                if e >= 5u8 { fail verify.Refused {} }
+                sut.evidence = e
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ClassifyState {
+        let id = match sut.case_kind {
+            0u8 => "http2/5.3.1/1",
+            1u8 => "http2/5.3.1/2",
+            _ => "http2/6.9.2/3",
+        }
+        let raw_outcome = if sut.evidence == 0u8 { "pass" } else { "divergence" }
+        let detail = match sut.evidence {
+            0u8 => "ok",
+            1u8 => "Sends HEADERS -> DATA Frame (length:15, flags:0x01, stream_id:1)",
+            2u8 => "Sends HEADERS -> DATA Frame (length:15, flags:0x01, stream_id:3)",
+            3u8 => "Sends PRIORITY -> Connection closed | Timeout",
+            _ => "Sends PRIORITY -> Timeout [rfc9113-probe: priority-ignored-ping-ack-and-200-ok]",
+        }
+        let res = classify_h2spec_case(RawH2SpecCase {
+            id,
+            outcome: raw_outcome,
+            detail,
+            oracle_ref: "RFC 7540 / h2spec v2.2.1",
+        })
+        let code: u8 = match res.outcome {
+            .Pass => 0u8,
+            .SpecAmbiguous => 2u8,
+            _ => 1u8,
+        }
+        ClassifyState { case_kind: sut.case_kind, evidence: sut.evidence, outcome: code }
+    }
+}
+
+test "formal/verify: H2ClassifyModel exhaustive explore + production conform + mutation kills" {
+    let sp = verify.spec<H2ClassifyModel, ClassifyState, ClassifyAct>(H2ClassifyModel {})
+    let space = sp.explore(.{ name: "h2_classify", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 15u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "stream1_531_1_waived")
+    rt.expect(.Sometimes, "probe_531_2_waived")
+    rt.expect(.Sometimes, "raw_timeout_stays_divergence")
+    rt.expect(.Sometimes, "wrong_stream_stays_divergence")
+    rt.expect(.Sometimes, "non_531_stays_divergence")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("stream1_531_1_waived", st.case_kind == 0u8 && st.evidence == 1u8 && st.outcome == 2u8)
+            let _ = rt.sometimes("probe_531_2_waived", st.case_kind == 1u8 && st.evidence == 4u8 && st.outcome == 2u8)
+            let _ = rt.sometimes("raw_timeout_stays_divergence", st.case_kind == 1u8 && st.evidence == 3u8 && st.outcome == 1u8)
+            let _ = rt.sometimes("wrong_stream_stays_divergence", st.case_kind == 0u8 && st.evidence == 2u8 && st.outcome == 1u8)
+            let _ = rt.sometimes("non_531_stays_divergence", st.case_kind == 2u8 && st.evidence == 1u8 && st.outcome == 1u8)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = H2ClassifySut { case_kind: 0u8, evidence: 0u8 }
+    sp.conform(space, mut sut, .{ name: "h2_classify" })
+
+    let m_timeout = verify.spec<H2ClassifyModel, ClassifyState, ClassifyAct>(
+        H2ClassifyModel { bug_waive_raw_timeout: true }
+    ).try_explore(.{ name: "mutant_raw_timeout", deadlock: true }).verdict
+
+    let m_stream = verify.spec<H2ClassifyModel, ClassifyState, ClassifyAct>(
+        H2ClassifyModel { bug_waive_wrong_stream: true }
+    ).try_explore(.{ name: "mutant_wrong_stream", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("raw_timeout_not_waived", m_timeout, .{ op: .Some("no_raw_timeout_waiver") }),
+        verify.breaks("wrong_stream_not_waived", m_stream, .{ op: .Some("no_wrong_stream_waiver") }),
+    ])
+}

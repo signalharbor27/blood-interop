@@ -695,15 +695,16 @@ priv fn case_statistics_parity(mut worker: OracleWorker) -> interop.CaseResult {
     }
 }
 
-/// Run the full Parquet external-oracle suite (deterministic matrix + seeded `std.Tape` fuzzer).
+/// Run the full Parquet external-oracle suite (deterministic matrix + parallel `std.Tape` fuzzer).
 pub fn run_parquet_suite(
     mut worker: OracleWorker,
     bin_path: str,
     meta: interop.SuiteMeta,
     seed: u64,
     trials: u64,
+    jobs: u64,
 ) -> interop.SuiteReport
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.tasks.Tasks }
 {
     let cases: Vec<interop.CaseResult> = []
     cases.push(case_all_codecs(mut worker, false))
@@ -715,6 +716,6 @@ pub fn run_parquet_suite(
     cases.push(case_reader_vs_parquet_rs(mut worker))
     cases.push(case_reader_pruning_matrix(mut worker))
     cases.push(case_parquet_negative_bounds())
-    cases.push(case_parquet_diff_fuzz(mut worker, bin_path, seed, trials))
+    cases.push(case_parquet_diff_fuzz(mut worker, bin_path, seed, trials, jobs))
     interop.SuiteReport.from_cases(meta, move cases)
 }

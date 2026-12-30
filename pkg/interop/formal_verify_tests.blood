@@ -242,6 +242,28 @@ impl verify.Sut<GateState, GateAct> for DisclosureGateSut {
 test "formal/verify: DisclosureGateModel exhaustive explore + production conform + mutation kills" {
     let sp = verify.spec<DisclosureGateModel, GateState, GateAct>(DisclosureGateModel {})
     let space = sp.explore(.{ name: "disclosure_gate", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 144u64
+
+    // Non-vacuity proof via ReachTracker: verify every critical security regime was reached.
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "withheld_blocked_even_when_cleared")
+    rt.expect(.Sometimes, "uncleared_divergence_hidden")
+    rt.expect(.Sometimes, "cleared_divergence_visible")
+    rt.expect(.Sometimes, "exit_code_0_reached")
+    rt.expect(.Sometimes, "exit_code_1_reached")
+    rt.expect(.Sometimes, "exit_code_2_reached")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("withheld_blocked_even_when_cleared", st.s0 == 5u8 && (st.clear_mask & 1u8) != 0u8 && (st.leaked_mask & 1u8) == 0u8)
+            let _ = rt.sometimes("uncleared_divergence_hidden", st.s0 == 2u8 && (st.clear_mask & 1u8) == 0u8 && (st.leaked_mask & 1u8) == 0u8)
+            let _ = rt.sometimes("cleared_divergence_visible", st.s0 == 2u8 && (st.clear_mask & 1u8) != 0u8 && (st.leaked_mask & 1u8) != 0u8)
+            let _ = rt.sometimes("exit_code_0_reached", st.exit_code == 0u8)
+            let _ = rt.sometimes("exit_code_1_reached", st.exit_code == 1u8)
+            let _ = rt.sometimes("exit_code_2_reached", st.exit_code == 2u8)
+        }
+    }
+    assert rt.check_all().len() == 0u64
 
     // Exhaustive edge-for-edge conformance against real SuiteReport.redact_for_public,
     // to_markdown, to_json, and exit_code across all 144 reachable states!
@@ -265,5 +287,199 @@ test "formal/verify: DisclosureGateModel exhaustive explore + production conform
         verify.breaks("clear_withheld_blocked", m_withheld, .{ op: .Some("withheld_never_cleared") }),
         verify.breaks("uncleared_div_blocked", m_leak_div, .{ op: .Some("no_uncleared_leak") }),
         verify.breaks("zero_exit_on_div_blocked", m_zero_exit, .{ op: .Some("exit_code_sound") }),
+    ])
+}
+
+// ===========================================================================
+// 2. Formal Model: MultiSuiteScoreboard Scoped Clearance (`scoreboard.blood`)
+//    Exhaustive BFS + Production `conform` (duplicate case IDs across 2 oracles)
+//    + JSON parseability + `verify.breaks` mutation kills
+// ===========================================================================
+
+// ClearMode: 0 = none, 1 = bare "dup", 2 = "grpc:go:dup", 3 = "grpc:rs:dup", 4 = both qualified
+@derive(Copy, Eq, Hash)
+priv struct BoardState {
+    pub go_div: bool,
+    pub rs_div: bool,
+    pub clear_mode: u8,
+    pub go_visible: bool,
+    pub rs_visible: bool,
+    pub leak_detected: bool,
+    pub json_valid: bool,
+}
+
+@derive(Copy, Eq)
+priv enum BoardAct {
+    ToggleGoDiv,
+    ToggleRsDiv,
+    SetClearMode(u8),
+}
+
+@derive(Copy)
+priv struct ScoreboardGateModel {
+    pub bug_allow_bare_clear: bool = false,
+}
+
+priv fn eval_board_state(m: ScoreboardGateModel, go_div: bool, rs_div: bool, clear_mode: u8) -> BoardState {
+    let bare = m.bug_allow_bare_clear && clear_mode == 1u8
+    let go_cleared = clear_mode == 2u8 || clear_mode == 4u8 || bare
+    let rs_cleared = clear_mode == 3u8 || clear_mode == 4u8 || bare
+    let go_visible = !go_div || go_cleared
+    let rs_visible = !rs_div || rs_cleared
+    let go_should_hide = go_div && !(clear_mode == 2u8 || clear_mode == 4u8)
+    let rs_should_hide = rs_div && !(clear_mode == 3u8 || clear_mode == 4u8)
+    BoardState {
+        go_div,
+        rs_div,
+        clear_mode,
+        go_visible,
+        rs_visible,
+        leak_detected: (go_should_hide && go_visible) || (rs_should_hide && rs_visible),
+        json_valid: true,
+    }
+}
+
+impl verify.Model<BoardState, BoardAct> for ScoreboardGateModel {
+    fn init(m: Self, mut out: Vec<BoardState>) {
+        out.push(eval_board_state(m, true, true, 0u8))
+    }
+
+    fn actions(_m: Self, s: BoardState, mut out: Vec<BoardAct>) {
+        out.push(.ToggleGoDiv)
+        out.push(.ToggleRsDiv)
+        for cm in 0u8..5u8 {
+            if cm != s.clear_mode { out.push(.SetClearMode(cm)) }
+        }
+    }
+
+    fn step(m: Self, s: BoardState, a: BoardAct) -> Option<BoardState> {
+        match a {
+            .ToggleGoDiv => .Some(eval_board_state(m, !s.go_div, s.rs_div, s.clear_mode)),
+            .ToggleRsDiv => .Some(eval_board_state(m, s.go_div, !s.rs_div, s.clear_mode)),
+            .SetClearMode(cm) => if cm < 5u8 { .Some(eval_board_state(m, s.go_div, s.rs_div, cm)) } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: BoardState, mut broken: Vec<verify.FailureId>) {
+        if s.leak_detected {
+            broken.push(verify.FailureId.invariant("scoped_clearance_isolates_oracles", .Custom("cross_oracle_leak")))
+        }
+        if !s.json_valid {
+            broken.push(verify.FailureId.invariant("scoreboard_json_always_valid", .Custom("invalid_json")))
+        }
+    }
+}
+
+impl verify.Named<BoardAct> for ScoreboardGateModel {
+    fn action_name(_m: Self, a: BoardAct) -> str {
+        match a {
+            .ToggleGoDiv => "toggle_go_div",
+            .ToggleRsDiv => "toggle_rs_div",
+            .SetClearMode(_) => "set_clear_mode",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ScoreboardGateSut {
+    pub go_div: bool,
+    pub rs_div: bool,
+    pub clear_mode: u8,
+}
+
+impl verify.Sut<BoardState, BoardAct> for ScoreboardGateSut {
+    fn reset(mut sut: Self) {
+        sut.go_div = true
+        sut.rs_div = true
+        sut.clear_mode = 0u8
+    }
+
+    fn apply(mut sut: Self, a: BoardAct) fails { verify.Refused } {
+        match a {
+            .ToggleGoDiv => sut.go_div = !sut.go_div,
+            .ToggleRsDiv => sut.rs_div = !sut.rs_div,
+            .SetClearMode(cm) => {
+                if cm >= 5u8 { fail verify.Refused {} }
+                sut.clear_mode = cm
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> BoardState {
+        let m_go = SuiteMeta { suite: "grpc", blood_version: "0.0.27\"q", oracle_name: "go", oracle_version: "1" }
+        let m_rs = SuiteMeta { suite: "grpc", blood_version: "0.0.27\"q", oracle_name: "rs", oracle_version: "1" }
+        let c_go = if sut.go_div {
+            CaseResult.divergence("dup", "GO_SECRET", "GO_REF")
+        } else {
+            CaseResult.pass("dup", "ok", "GO_OK")
+        }
+        let c_rs = if sut.rs_div {
+            CaseResult.divergence("dup", "RS_SECRET", "RS_REF")
+        } else {
+            CaseResult.pass("dup", "ok", "RS_OK")
+        }
+        let raw = MultiSuiteScoreboard.new("0.0.27\"q", [
+            SuiteReport.from_cases(m_go, [move c_go]),
+            SuiteReport.from_cases(m_rs, [move c_rs]),
+        ])
+        let cleared: Vec<str> = match sut.clear_mode {
+            1u8 => ["dup"],
+            2u8 => ["grpc:go:dup"],
+            3u8 => ["grpc:rs:dup"],
+            4u8 => ["grpc:go:dup", "grpc:rs:dup"],
+            _ => [],
+        }
+        let pub_b = raw.redact_for_public(cleared.view_of())
+        let js = pub_b.to_json()
+        let md = pub_b.to_markdown()
+        let json_valid = (try std.json.decode<std.json.Value>(js)) is .Ok { .. }
+        let go_visible = pub_b.suites[0].cases[0].outcome != .Withheld
+        let rs_visible = pub_b.suites[1].cases[0].outcome != .Withheld
+        let go_should_hide = sut.go_div && !(sut.clear_mode == 2u8 || sut.clear_mode == 4u8)
+        let rs_should_hide = sut.rs_div && !(sut.clear_mode == 3u8 || sut.clear_mode == 4u8)
+        let go_leak = go_should_hide && (go_visible || js.contains("GO_SECRET") || js.contains("GO_REF") || md.contains("GO_SECRET"))
+        let rs_leak = rs_should_hide && (rs_visible || js.contains("RS_SECRET") || js.contains("RS_REF") || md.contains("RS_SECRET"))
+        BoardState {
+            go_div: sut.go_div,
+            rs_div: sut.rs_div,
+            clear_mode: sut.clear_mode,
+            go_visible,
+            rs_visible,
+            leak_detected: go_leak || rs_leak,
+            json_valid,
+        }
+    }
+}
+
+test "formal/verify: ScoreboardGateModel exhaustive explore + production conform + mutation kill" {
+    let sp = verify.spec<ScoreboardGateModel, BoardState, BoardAct>(ScoreboardGateModel {})
+    let space = sp.explore(.{ name: "scoreboard_gate", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 20u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "bare_clear_hides_both")
+    rt.expect(.Sometimes, "qualified_go_isolates_rs")
+    rt.expect(.Sometimes, "qualified_rs_isolates_go")
+    rt.expect(.Sometimes, "both_qualified_visible")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("bare_clear_hides_both", st.go_div && st.rs_div && st.clear_mode == 1u8 && !st.go_visible && !st.rs_visible)
+            let _ = rt.sometimes("qualified_go_isolates_rs", st.go_div && st.rs_div && st.clear_mode == 2u8 && st.go_visible && !st.rs_visible)
+            let _ = rt.sometimes("qualified_rs_isolates_go", st.go_div && st.rs_div && st.clear_mode == 3u8 && !st.go_visible && st.rs_visible)
+            let _ = rt.sometimes("both_qualified_visible", st.go_div && st.rs_div && st.clear_mode == 4u8 && st.go_visible && st.rs_visible)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = ScoreboardGateSut { go_div: true, rs_div: true, clear_mode: 0u8 }
+    sp.conform(space, mut sut, .{ name: "scoreboard_gate" })
+
+    let m_bare = verify.spec<ScoreboardGateModel, BoardState, BoardAct>(
+        ScoreboardGateModel { bug_allow_bare_clear: true }
+    ).try_explore(.{ name: "mutant_bare_clear", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("bare_clear_blocked_in_all", m_bare, .{ op: .Some("scoped_clearance_isolates_oracles") }),
     ])
 }

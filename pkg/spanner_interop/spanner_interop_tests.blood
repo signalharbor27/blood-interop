@@ -1,5 +1,17 @@
-/// Pure unit tests for Spanner protobuf wire encoders and decoders.
+/// Unit tests, `@budget(max_heap_allocs: 0)` zero-alloc proof, and `pkg/verify`
+/// property tests for Spanner protobuf wire encoders and decoders.
 namespace spanner_interop
+
+@budget(max_heap_allocs: 0)
+priv fn encode_hot_varints_zero_alloc(mut buf: std.bytes.Bytes, payload: [u8]) -> u64 {
+    buf.clear()
+    pb_u64(mut buf, 1u32, 0u64)
+    pb_u64(mut buf, 2u32, 127u64)
+    pb_u64(mut buf, 3u32, 16384u64)
+    pb_u64(mut buf, 4u32, std.u64.MAX)
+    pb_bytes(mut buf, 5u32, payload)
+    buf.len()
+}
 
 test "spanner_wire_encode_decode_roundtrip" {
     let db = "projects/p/instances/i/databases/d"
@@ -11,8 +23,14 @@ test "spanner_wire_encode_decode_roundtrip" {
     assert(extract_str_field(sql_req.view_of(), 3u64) == .Some("SELECT 1"))
 }
 
+test "spanner_wire_pb_encode_into_preallocated_bytes_is_zero_alloc" {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let payload: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let n = encode_hot_varints_zero_alloc(mut buf, payload)
+    assert n > 12u64
+}
+
 test "spanner_decode_result_strings_handles_result_and_partial_rows" {
-    // ResultSet { rows (2) = ListValue { values (1) = Value { string_value (3) = "hello" } } }
     let val = std.bytes.Bytes.new()
     pb_str(mut val, 3u32, "hello")
     let list_val = std.bytes.Bytes.new()
@@ -26,4 +44,19 @@ test "spanner_decode_result_strings_handles_result_and_partial_rows" {
     // Truncated input must return cleanly without trapping.
     let trunc: Vec<u8> = [0x12u8, 0x7fu8, 0x0au8]
     assert(decode_result_strings(trunc.view_of()).len() == 0u64)
+}
+
+test "formal/verify: spanner protobuf wire decoders never trap on arbitrary bytes" {
+    verify.property(seed: 707, trials: 200) { mut t =>
+        let n = t.uint_span(0u64, 64u64)
+        let bytes: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            bytes.push(t.pick(256u64).to_u8())
+        }
+        let field = t.uint_span(1u64, 8u64)
+        let _b = extract_bytes_field(bytes.view_of(), field)
+        let _s = extract_str_field(bytes.view_of(), field)
+        let _r = decode_result_strings(bytes.view_of())
+        true
+    }
 }

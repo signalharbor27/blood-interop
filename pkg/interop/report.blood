@@ -82,6 +82,7 @@ pub struct SuiteReport {
     pub oracle_name: str,
     pub oracle_version: str,
     pub redacted: bool,
+    pub duration_ms: u64 = 0u64,
     pub counts: SummaryCounts,
     pub cases: Vec<CaseResult>,
 }
@@ -102,6 +103,7 @@ pub struct JsonReport {
     pub oracle_name: str,
     pub oracle_version: str,
     pub redacted: bool,
+    pub duration_ms: u64 = 0u64,
     pub counts: SummaryCounts,
     pub cases: Vec<JsonCase>,
 }
@@ -143,8 +145,23 @@ pub fn SuiteReport.from_cases(meta: SuiteMeta, move cases: Vec<CaseResult>) -> S
         oracle_name: meta.oracle_name.clone(),
         oracle_version: meta.oracle_version.clone(),
         redacted: false,
+        duration_ms: 0u64,
         counts,
         cases,
+    }
+}
+
+pub fn SuiteReport.with_duration_ms(move report: SuiteReport, ms: u64) -> SuiteReport {
+    SuiteReport {
+        schema_version: report.schema_version,
+        suite: report.suite,
+        blood_version: report.blood_version,
+        oracle_name: report.oracle_name,
+        oracle_version: report.oracle_version,
+        redacted: report.redacted,
+        duration_ms: ms,
+        counts: report.counts,
+        cases: report.cases,
     }
 }
 
@@ -195,6 +212,7 @@ pub fn SuiteReport.redact_for_public(report: SuiteReport, cleared_ids: [str]) ->
         oracle_name: report.oracle_name.clone(),
         oracle_version: report.oracle_version.clone(),
         redacted: true,
+        duration_ms: report.duration_ms,
         counts,
         cases: cleaned,
     }
@@ -229,6 +247,7 @@ pub fn SuiteReport.to_json_model(report: SuiteReport) -> JsonReport {
         oracle_name: report.oracle_name.clone(),
         oracle_version: report.oracle_version.clone(),
         redacted: report.redacted,
+        duration_ms: report.duration_ms,
         counts: report.counts,
         cases: wire_cases,
     }

@@ -1,28 +1,30 @@
 # blood-interop
 
-External-oracle conformance, formal verification (`pkg/verify`), and differential test harnesses for pure-Blood packages in `anomalyco/blood`.
+External-oracle conformance, formal verification (`pkg/verify`), statistical microbenchmarks (`blood bench`), and parallel differential fuzzing for pure-Blood packages in `anomalyco/blood`.
 
 ## Architecture & Owners
 
 | Path | Role | Authority |
 |---|---|---|
-| `pkg/interop/` | Canonical conformance model (`Outcome`, `CaseResult`, `SuiteReport`, `MultiSuiteScoreboard`), fail-closed redaction gate, JSON/Markdown renderers, and `pkg/verify` formal `DisclosureGateModel` + production `conform` | pure (`caps: []`) |
+| `pkg/interop/` | Canonical conformance model (`Outcome`, `CaseResult`, `SuiteReport`, `MultiSuiteScoreboard` with `duration_ms`/`wall_ms`), fail-closed redaction gate, JSON/Markdown renderers, `benches.blood`, and `pkg/verify` formal models (`DisclosureGateModel`, `ScoreboardGateModel`) + `ReachTracker` + production `conform` | pure (`caps: []`) |
 | `pkg/grpc_interop/` | Generated `bproto --grpc` client/server stubs (`proto/interop/v1/interop.proto`), cleartext `h2c` client scenarios (run against both `grpc-go` and `tonic-rs`), and Blood `grpc.ServerConnection` target | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `pkg/h2_interop/` | Concurrent cleartext `h2c` server pool over Blood `http.H2Socket` + narrow RFC 7540 vs RFC 9113 classification for `h2spec v2.2.1` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `pkg/spanner_interop/` | Pure-Blood gRPC cleartext `h2c` client exercising Google's C++ `grpc++` Cloud Spanner Emulator (`v1.5.50`: InstanceAdmin, DatabaseAdmin DDL, Sessions, RW Txn + gzip DML + Commit, gzip `ExecuteStreamingSql`, C++ `NotFound` + channel reuse) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC bidirectional conformance, row-group pruning matrix, negative-bounds tests, `std.Tape` + `ShrinkCursor` differential fuzzers, `--replay`, and `pkg/verify` formal models (`OracleWorkerProtocolModel`, `ShrinkColdConfirmModel`) | `Process` (canonical/formal helpers pure `caps: []`) |
-| `apps/blood-interop/` | CLI entrypoint (`blood_interop.main`, `@derive(cli.Command)`) running `all`, `grpc`, `grpc-server`, `h2spec`, `spanner`, `parquet`, `arrow`, and `--replay <bt1_token>` | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
-| `oracles/grpc-go/` | Pinned `grpc-go v1.86.0` cleartext `h2c` reference server & client with `dynamicpb`, wire-compression stats, and passive TCP `RST_STREAM(CANCEL)` inspector | Go 1.26+ |
-| `oracles/grpc-tonic-rs/` | Pinned Rust `tonic 0.14.11` (`hyper` / `h2`) cleartext `h2c` reference server with `gzip`/`deflate`/`zstd`, wire-byte counter, and passive TCP `RST_STREAM(CANCEL)` inspector | Rust 1.88+ |
+| `pkg/h2_interop/` | Concurrent cleartext `h2c` server pool over Blood `http.H2Socket`, narrow RFC 7540 vs RFC 9113 classification for `h2spec v2.2.1`, and `pkg/verify` formal `H2ClassifyModel` + `ReachTracker` + production `conform` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `pkg/spanner_interop/` | Pure-Blood gRPC cleartext `h2c` client exercising Google's C++ `grpc++` Cloud Spanner Emulator (`InstanceAdmin`, `DatabaseAdmin` DDL, Sessions, RW Txn + gzip DML + Commit, gzip `ExecuteStreamingSql`, C++ `NotFound` + channel reuse) + `@budget(max_heap_allocs: 0)` hot-varint proof | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `pkg/toml_interop/` | Official `toml-test v2.2.0` (TOML 1.0 + 1.1) adapter encoding Blood `toml.Value` to canonical `toml-test` tagged JSON (`base64` wire bridge, `benches.blood`, `verify.property` non-trap proof) | pure (`caps: []`) |
+| `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC bidirectional conformance, row-group pruning matrix, negative-bounds tests, `shards.blood` + `std.tasks.par_map` deterministic multi-worker `std.Tape` + `ShrinkCursor` differential fuzzers, `--replay`, `benches.blood`, `verify.compare` bit-oracle proof, and `pkg/verify` formal models (`OracleWorkerProtocolModel`, `ShrinkColdConfirmModel`) | `Process` (canonical/formal helpers pure `caps: []`) |
+| `apps/blood-interop/` | Thin CLI entrypoint (`main.blood`) + concurrent `scope { fork }` runners & process supervision (`runners.blood`) for `all`, `grpc`, `grpc-server`, `h2spec`, `spanner`, `toml`, `toml-worker`, `parquet`, `arrow`, and `--replay <bt1_token>` | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
+| `oracles/grpc-go/` | Pinned `grpc-go v1.86.0` cleartext `h2c` reference server & client with `dynamicpb`, pre-write HTTP/2 DATA wire-compression stats, passive TCP `RST_STREAM(CANCEL)` inspector, and Spanner emulator supervisor (`Setpgid`, `Pdeathsig`, stdin-EOF reap, SHA-256 provenance) | Go 1.26+ |
+| `oracles/grpc-tonic-rs/` | Pinned Rust `tonic 0.14.11` (`hyper` / `h2`) cleartext `h2c` reference server (`main.rs` + `inspect.rs`) with `gzip`/`deflate`/`zstd`, pre-write HTTP/2 DATA envelope inspection, and passive TCP `RST_STREAM(CANCEL)` inspector | Rust 1.88+ |
 | `oracles/h2spec-go/` | Pinned `h2spec v2.2.1` official RFC 7540/9113 HTTP/2 + HPACK conformance oracle (145 cases) self-tested against `golang.org/x/net/http2/h2c` | Go 1.26+ |
+| `oracles/toml-test-go/` | Pinned `github.com/toml-lang/toml-test/v2 v2.2.0` official TOML 1.0 + 1.1 runner (1,360 cases) driving a persistent 4-worker NDJSON pool of `blood-interop toml-worker` (zero per-case exec), self-tested against `BurntSushi/toml` | Go 1.26+ |
 | `oracles/parquet-arrow-rs/` | Pinned Apache `parquet 60.3.0` (with `crc`) + `arrow-ipc 60.3.0` (`lz4`, `zstd`) persistent NDJSON oracle with strict depth-bounded Thrift `PageHeader` CRC verification | Rust 1.88+ |
-| `scripts/check.sh` | Single local gate (hygiene, `blood check`, `blood lint`, uncached `BLOOD_NO_VERDICT_CACHE=1` + `BLOOD_RT_SCRUB=1` tests, Go `-race` & Rust `--locked` oracle self-tests, builds) | POSIX `sh` |
+| `scripts/check.sh` | Single local gate (hygiene, `blood check`, `blood lint`, uncached `BLOOD_NO_VERDICT_CACHE=1` + `BLOOD_RT_SCRUB=1` tests, Go `-race` & Rust `--locked` oracle self-tests, `--opt 3` build) | POSIX `sh` |
 
 ## Invariants
 
-- **Blood house style:** Follow `anomalyco/blood`'s `docs/style.md` and `skills/blood/SKILL.md`. `blood-lint.json` enforces `{"lexicon": true, "allow": []}` with zero warnings and zero advice. Keep hand-written `.blood` files under 800 lines, flat package roots (no `src/`), sibling plural `*_tests.blood`, `pub` on exported items/fields and `priv` on hidden ones, zero `unsafe`, zero `/* */` comments, no trailing `;`.
+- **Blood house style:** Follow `anomalyco/blood`'s `docs/style.md` and `skills/blood/SKILL.md`. `blood-lint.json` enforces `{"lexicon": true, "allow": []}` with zero warnings, zero advice, and zero dead hand-written definitions (`blood lint --dead`). Keep hand-written `.blood` files under 800 lines, flat package roots (no `src/`), sibling plural `*_tests.blood`, `verify` strictly in `test_deps` (never runtime `deps`), `pub` on exported items/fields and `priv` on hidden ones, zero `unsafe`, zero `/* */` comments, no trailing `;`.
 - **Zero Python in repo tooling:** All harnesses, runners, and checks are written in Blood, pinned reference languages (Go/Rust), and minimal POSIX `sh`.
-- **Pure domain & formal core:** `pkg/interop` stays `caps: []` with zero I/O or FFI so redaction, exit-code, and `pkg/verify` formal proofs remain deterministic and run uncached (`BLOOD_NO_VERDICT_CACHE=1`).
+- **Pure domain & formal core:** `pkg/interop` and `pkg/toml_interop` stay `caps: []` with zero I/O or FFI so redaction, exit-code, TOML canonicalization, and `pkg/verify` formal proofs remain deterministic and run uncached (`BLOOD_NO_VERDICT_CACHE=1`).
 - **Private-first disclosure gate (`anomalyco/blood/.github/SECURITY.md`):** Never run raw fuzzers or unscreened suites in public CI, and never commit `results/private/`. `SuiteReport.redact_for_public` keeps `Pass` and `DocumentedNonGoal` visible, strips id/detail/oracle_ref from uncleared `Divergence`/`SpecAmbiguous`/`OracleBug`, and redacts `Withheld` unconditionally. In `all` mode, clearances must be qualified as `<suite>:<oracle>:<case_id>`.
 - **Upstream issue etiquette (`anomalyco/blood/CONTRIBUTING.md`):** Never open PRs against `anomalyco/blood`, never paste patches or fix prescriptions, never bulk-file, deduplicate against open and closed issues, and require agreement from an authoritative spec or >=2 independent oracles before calling a mismatch a Blood bug.
 - **Oracle self-verification:** Every external reference oracle must pass its own native client/self-test suite (`go test -count=1 -race ./...`, `cargo test --locked`) before blaming Blood.
@@ -31,5 +33,6 @@ External-oracle conformance, formal verification (`pkg/verify`), and differentia
 
 ```sh
 BLOOD_CC="${BLOOD_CC:-clang-18}" sh scripts/check.sh
+BLOOD_CC="${BLOOD_CC:-clang-18}" blood bench
 sh scripts/run-all.sh
 ```

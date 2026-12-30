@@ -139,28 +139,38 @@ func (c *h2CancelInspectConn) scanFrames() {
 }
 
 func (c *h2CancelInspectConn) Write(p []byte) (int, error) {
+	// Scan outbound HTTP/2 DATA frames BEFORE writing to the TCP socket so
+	// lastRespWireFlag/lastRespWireBytes establish a strict happens-before edge
+	// before the peer can receive the response trailers and issue the follow-up probe.
+	if len(p) > 0 {
+		preview := make([]byte, len(c.outBuf)+len(p))
+		copy(preview, c.outBuf)
+		copy(preview[len(c.outBuf):], p)
+		c.scanOutFramesSlice(preview, true)
+	}
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.outBuf = append(c.outBuf, p[:n]...)
-		c.scanOutFrames()
+		c.outBuf = c.scanOutFramesSlice(c.outBuf, false)
 	}
 	return n, err
 }
 
-func (c *h2CancelInspectConn) scanOutFrames() {
-	for len(c.outBuf) >= 9 {
-		frameLen := int(c.outBuf[0])<<16 | int(c.outBuf[1])<<8 | int(c.outBuf[2])
-		if len(c.outBuf) < 9+frameLen {
-			return
+func (c *h2CancelInspectConn) scanOutFramesSlice(buf []byte, record bool) []byte {
+	for len(buf) >= 9 {
+		frameLen := int(buf[0])<<16 | int(buf[1])<<8 | int(buf[2])
+		if len(buf) < 9+frameLen {
+			return buf
 		}
-		frameType := c.outBuf[3]
-		if frameType == 0x00 && frameLen >= 5 {
-			c.lastRespWireFlag.Store(uint64(c.outBuf[9]))
-			msgLen := binary.BigEndian.Uint32(c.outBuf[10:14])
+		frameType := buf[3]
+		if record && frameType == 0x00 && frameLen >= 5 {
+			c.lastRespWireFlag.Store(uint64(buf[9]))
+			msgLen := binary.BigEndian.Uint32(buf[10:14])
 			c.lastRespWireBytes.Store(uint64(msgLen))
 		}
-		c.outBuf = c.outBuf[9+frameLen:]
+		buf = buf[9+frameLen:]
 	}
+	return buf
 }
 
 type h2CancelInspectListener struct {

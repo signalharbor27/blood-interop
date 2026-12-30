@@ -1,0 +1,15 @@
+/// Statistical `blood bench` microbenchmark for `pkg/toml_interop` TOML -> tagged JSON.
+namespace toml_interop
+
+pub fn bench_toml_parse_and_tagged_json(mut b: std.perf.Bencher) -> u64 {
+    let sample = std.bytes.of_str(
+        "title = \"blood-interop\"\n[server]\nhost = \"127.0.0.1\"\nports = [8080, 8443, 9010]\nenabled = true\n[[targets]]\nname = \"grpc\"\nscore = 99.5\n"
+    )
+    let acc: u64 = 0u64
+    while b.step() {
+        if decode_toml_tagged(sample.view_of(), toml.Spec.V1_1) is .Ok(out) {
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}

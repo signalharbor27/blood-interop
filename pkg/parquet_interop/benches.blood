@@ -1,0 +1,63 @@
+/// Statistical `blood bench` microbenchmarks for pure-Blood `pkg/parquet` and `pkg/arrow`.
+namespace parquet_interop
+
+pub fn bench_parquet_encode_512_rows_zstd(mut b: std.perf.Bencher) -> u64 {
+    let schema: Vec<parquet.Field> = [
+        parquet.Field { name: "id", column_type: .Int64, nullable: false },
+        parquet.Field { name: "score", column_type: .Double, nullable: false },
+        parquet.Field { name: "tag", column_type: .String, nullable: false },
+    ]
+    let ids: Vec<i64> = Vec.with_capacity(512u64)
+    let scores: Vec<f64> = Vec.with_capacity(512u64)
+    let tags: Vec<str> = Vec.with_capacity(512u64)
+    for i in 0u64..512u64 {
+        ids.push(i.to_i64())
+        scores.push((i % 97u64).to_f64() * 0.25f64)
+        tags.push(if (i & 3u64) == 0u64 { "alpha" } else { "beta" })
+    }
+    let cols: Vec<parquet.Column> = [
+        parquet.Column { values: .Int64(move ids) },
+        parquet.Column { values: .Double(move scores) },
+        parquet.Column { values: .String(move tags) },
+    ]
+    let opts = parquet.Writer.Options { codec: .Zstd, dictionary: true, page_crc: true }
+    let out: Vec<u8> = Vec.with_capacity(8192u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let wrote = try {
+            let w = parquet.Writer.new(schema.view_of(), opts)?
+            w.write_row_group(cols.view_of(), mut out)?
+            w.finish(mut out)?
+            out.len()
+        }
+        if wrote is .Ok(n) {
+            acc = acc.wrapping_add(n)
+        }
+    }
+    acc
+}
+
+pub fn bench_arrow_ipc_stream_512_rows(mut b: std.perf.Bencher) -> u64 {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("id", .Int64, false),
+        arrow.Field.new("score", .Float64, false),
+    ])
+    let ib = arrow.PrimitiveBuilder.with_capacity<i64>(512u64)
+    let fb = arrow.PrimitiveBuilder.with_capacity<f64>(512u64)
+    for i in 0u64..512u64 {
+        ib.append(i.to_i64())
+        fb.append(i.to_f64() * 0.5f64)
+    }
+    let batch_res = try arrow.RecordBatch.new(schema.clone(), [ib.finish(), fb.finish()])
+    let .Ok(batch) = move batch_res else { return 0u64 }
+    let batches: Vec<arrow.RecordBatch> = [move batch]
+    let opts = arrow.IpcWriteOptions { alignment: 64u64, compression: .Lz4Frame }
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try arrow.write_stream_with(schema, batches.view_of(), opts)) is .Ok(buf) {
+            acc = acc.wrapping_add(buf.len())
+        }
+    }
+    acc
+}

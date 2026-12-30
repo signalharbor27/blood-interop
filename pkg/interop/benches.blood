@@ -1,0 +1,50 @@
+/// Statistical `blood bench` microbenchmarks for `pkg/interop` redaction and rendering.
+namespace interop
+
+pub fn bench_redact_and_json_16_cases(mut b: std.perf.Bencher) -> u64 {
+    let meta = SuiteMeta {
+        suite: "grpc-h2c-client",
+        blood_version: "0.0.27",
+        oracle_name: "grpc-go",
+        oracle_version: "v1.86.0",
+    }
+    let cases: Vec<CaseResult> = Vec.with_capacity(16u64)
+    for i in 0u64..14u64 {
+        cases.push(CaseResult.pass("case-${i}", "ok detail payload", "grpc-go@v1.86.0"))
+    }
+    cases.push(CaseResult.spec_ambiguous("edge-space", "RFC 9113 edge space", "grpc-go@v1.86.0"))
+    cases.push(CaseResult.divergence("secret-div", "withheld repro", "grpc-go@v1.86.0"))
+    let report = SuiteReport.from_cases(meta, move cases)
+    let cleared: Vec<str> = ["edge-space"]
+    let acc: u64 = 0u64
+    while b.step() {
+        let pub_rep = report.redact_for_public(cleared.view_of())
+        acc = acc.wrapping_add(pub_rep.to_json().len())
+    }
+    acc
+}
+
+pub fn bench_scoreboard_redact_8_suites(mut b: std.perf.Bencher) -> u64 {
+    let suites: Vec<SuiteReport> = Vec.with_capacity(8u64)
+    for si in 0u64..8u64 {
+        let meta = SuiteMeta {
+            suite: "suite-${si}",
+            blood_version: "0.0.27",
+            oracle_name: "oracle-${si}",
+            oracle_version: "v1.0.0",
+        }
+        let cases: Vec<CaseResult> = [
+            CaseResult.pass("p1", "ok", "ref"),
+            CaseResult.spec_ambiguous("amb", "detail", "ref"),
+        ]
+        suites.push(SuiteReport.from_cases(meta, move cases))
+    }
+    let board = MultiSuiteScoreboard.new("0.0.27", move suites)
+    let cleared: Vec<str> = ["suite-0:oracle-0:amb"]
+    let acc: u64 = 0u64
+    while b.step() {
+        let pub_board = board.redact_for_public(cleared.view_of())
+        acc = acc.wrapping_add(pub_board.to_markdown().len())
+    }
+    acc
+}

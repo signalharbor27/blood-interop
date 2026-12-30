@@ -1,10 +1,10 @@
-/// CLI entrypoint (`blood_interop.main`) driving Blood packages against pinned external oracles.
+/// Thin CLI entrypoint (`blood_interop.main`) parsing flags and dispatching to suite runners.
 namespace blood_interop
 
-/// `blood-interop <grpc|grpc-server|parquet|arrow> [--server-bin PATH] [--rs-oracle-bin PATH] [--oracle-name NAME] [--blood-version VER] [--seed N] [--trials N] [--private-json PATH] [--cleared ID1,ID2] [--json]`
+/// `blood-interop <all|grpc|grpc-server|h2spec|spanner|parquet|arrow> [flags...]`
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, spanner, parquet, or arrow)")
+    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, spanner, toml, toml-worker, parquet, or arrow)")
     pub suite: str,
     @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external gRPC oracle binary")
     pub server_bin: str,
@@ -12,6 +12,10 @@ pub struct Args {
     pub tonic_bin: str,
     @cli.Command(long: "h2spec-bin", default: "./target/h2spec-oracle", help: "Path to external h2spec oracle binary")
     pub h2spec_bin: str,
+    @cli.Command(long: "toml-test-bin", default: "./target/toml-test-oracle", help: "Path to external toml-test v2 oracle binary")
+    pub toml_test_bin: str,
+    @cli.Command(long: "self-bin", default: "./target/blood-interop", help: "Path to this blood-interop binary (used by toml-test worker pool)")
+    pub self_bin: str,
     @cli.Command(long: "spanner-bin", default: "/tmp/cloud-spanner-emulator/emulator_main", help: "Path to Google Cloud Spanner Emulator C++ binary")
     pub spanner_bin: str,
     @cli.Command(long: "rs-oracle-bin", default: "./target/parquet-arrow-rs", help: "Path to external Rust parquet/arrow oracle binary")
@@ -24,11 +28,13 @@ pub struct Args {
     pub seed: u64,
     @cli.Command(long: "trials", default: "25", help: "Number of std.Tape differential fuzz trials")
     pub trials: u64,
+    @cli.Command(long: "jobs", default: "4", help: "Parallel fuzz worker count for parquet/arrow differential trials")
+    pub jobs: u64,
     @cli.Command(long: "replay", default: "", help: "Optional bt1_ replay token for parquet/arrow differential reproduction")
     pub replay: str,
     @cli.Command(long: "private-json", default: "", help: "Optional path for unredacted private JSON output")
     pub private_json: str,
-    @cli.Command(long: "cleared", default: "", help: "Comma-separated non-passing case ids cleared for public output after security triage")
+    @cli.Command(long: "cleared", default: "", help: "Comma-separated non-passing case ids cleared for public output after security triage (use suite:oracle:id in `all`)")
     pub cleared: str,
     @cli.Command(long: "json", help: "Emit redacted public JSON instead of Markdown on stdout")
     pub json: bool,
@@ -69,416 +75,6 @@ pub fn parse_ready_line(line: str) -> Option<ReadyBanner> {
     .Some(ReadyBanner { port: port_u64.to_u16(), version: parts[2].clone() })
 }
 
-priv fn wait_for_ready(mut child: std.sys.IoChild) -> Option<ReadyBanner> {
-    let buf = std.bytes.Bytes.new()
-    for _ in 0u64..40u64 {
-        let n = child.read_stdout_within(mut buf, 100_000_000u64) catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        if n > 0 {
-            let text = buf.to_str() catch {
-                std.Malformed { .. } => return .None,
-            }
-            if text.contains("\n") {
-                let lines = text.lines()
-                if lines.len() > 0 {
-                    return parse_ready_line(lines[0])
-                }
-            }
-        }
-    }
-    .None
-}
-
-@derive(std.Json)
-priv struct OracleClientCase {
-    pub id: str,
-    pub outcome: str,
-    pub detail: str,
-    pub oracle_ref: str,
-}
-
-@derive(std.Json)
-priv struct OracleClientPayload {
-    pub oracle_version: str,
-    pub cases: Vec<OracleClientCase>,
-}
-
-priv fn parse_outcome(raw: str) -> interop.Outcome {
-    match raw {
-        "pass" => .Pass,
-        "divergence" => .Divergence,
-        "documented-non-goal" => .DocumentedNonGoal,
-        "spec-ambiguous" => .SpecAmbiguous,
-        "oracle-bug" => .OracleBug,
-        _ => .Withheld,
-    }
-}
-
-priv fn emit_report(args: Args, raw_report: interop.SuiteReport) -> u8
-    needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError }
-{
-    if args.private_json.len() > 0 {
-        std.sys.write_text(args.private_json, raw_report.to_json())?
-    }
-    let cleared_ids = parse_cleared_ids(args.cleared)
-    let pub_report = raw_report.redact_for_public(cleared_ids.view_of())
-    let output = if args.json { pub_report.to_json() } else { pub_report.to_markdown() }
-    std.sys.Stdio.write_out(output)?
-    if args.json {
-        std.sys.Stdio.write_out("\n")?
-    }
-    raw_report.exit_code()
-}
-
-priv fn exec_grpc(server_bin: str, oracle_name: str, blood_version: str) -> Result<interop.SuiteReport, str>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random }
-{
-    let cmd = std.sys.command(server_bin)
-    cmd.args.push("--addr")
-    cmd.args.push("127.0.0.1:0")
-    cmd.args.push("--watch-stdin")
-    let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
-    let child = match move child_res {
-        .Ok(c) => c,
-        .Err(err) => return .Err("failed to spawn oracle '${server_bin}': ${err}"),
-    }
-    defer std.sys.IoChild.abort(move child)
-
-    let .Some(banner) = wait_for_ready(mut child) else {
-        return .Err("oracle '${server_bin}' did not emit READY <port> <version>")
-    }
-
-    let meta = interop.SuiteMeta {
-        suite: "grpc-h2c-client",
-        blood_version: blood_version.clone(),
-        oracle_name: oracle_name.clone(),
-        oracle_version: banner.version.clone(),
-    }
-    .Ok(provide { http.LiteralLookup, tls.Disabled } {
-        grpc_interop.run_client_suite("127.0.0.1", banner.port, meta)
-    })
-}
-
-priv fn run_grpc(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
-    fails { std.sys.IoError }
-{
-    match exec_grpc(args.server_bin, args.oracle_name, args.blood_version) {
-        .Ok(rep) => emit_report(args, rep)?,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("error: ${msg}")
-            2
-        }
-    }
-}
-
-priv fn exec_grpc_server(args: Args) -> Result<interop.SuiteReport, str>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
-{
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 }) catch {
-        err => return .Err("listen failed: ${err}"),
-    }
-    defer { std.sys.Net.close(move listener) ?? () }
-    let port = std.sys.Net.local_port(listener) catch {
-        err => return .Err("local_port failed: ${err}"),
-    }
-
-    let run_out: Option<str> = provide { tls.Disabled } {
-        scope {
-            let srv_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
-                grpc_interop.serve_one_connection(listener, 30_000_000_000)
-            }
-            let cmd = std.sys.command(args.server_bin)
-            cmd.args.push("--client")
-            cmd.args.push("--target")
-            cmd.args.push("127.0.0.1:${port}")
-            cmd.timeout_ns = 25_000_000_000
-            let out_opt: Option<str> = try {
-                let out = std.sys.Process.run(cmd)?
-                .Some(out.stdout.clone())
-            } catch {
-                std.sys.IoError { .. } => .None,
-                std.sys.Nonzero { .. } => .None,
-            }
-            // Release the listener/accept server task immediately when the client exits
-            // (including early exits before connecting, e.g. `/bin/false`).
-            std.tasks.Task.cancel(move srv_task)
-            out_opt
-        }
-    }
-
-    let .Some(stdout_text) = run_out else {
-        return .Err("oracle client '${args.server_bin}' failed against Blood server on 127.0.0.1:${port}")
-    }
-    let decoded = try std.json.decode<OracleClientPayload>(stdout_text)
-    let payload = match move decoded {
-        .Ok(p) => p,
-        .Err(_) => return .Err("failed to decode oracle client JSON output"),
-    }
-    let cases: Vec<interop.CaseResult> = Vec.with_capacity(payload.cases.len())
-    for c in payload.cases {
-        cases.push(interop.CaseResult {
-            id: c.id.clone(),
-            outcome: parse_outcome(c.outcome),
-            detail: c.detail.clone(),
-            oracle_ref: c.oracle_ref.clone(),
-        })
-    }
-    let meta = interop.SuiteMeta {
-        suite: "grpc-h2c-server",
-        blood_version: args.blood_version.clone(),
-        oracle_name: args.oracle_name.clone(),
-        oracle_version: payload.oracle_version.clone(),
-    }
-    .Ok(interop.SuiteReport.from_cases(meta, move cases))
-}
-
-priv fn run_grpc_server(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError }
-{
-    match exec_grpc_server(args) {
-        .Ok(rep) => emit_report(args, rep)?,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("error: ${msg}")
-            2
-        }
-    }
-}
-
-priv fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
-{
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 }) catch {
-        err => return .Err("listen failed: ${err}"),
-    }
-    defer { std.sys.Net.close(move listener) ?? () }
-    let port = std.sys.Net.local_port(listener) catch {
-        err => return .Err("local_port failed: ${err}"),
-    }
-
-    let run_out: Option<str> = provide { tls.Disabled } {
-        scope {
-            let srv_task: std.tasks.Task<u64, std.tasks.NoError> = fork {
-                h2_interop.serve_h2spec_loop(listener, 512u64)
-            }
-            let cmd = std.sys.command(args.h2spec_bin)
-            cmd.args.push("--host")
-            cmd.args.push("127.0.0.1")
-            cmd.args.push("--port")
-            cmd.args.push("${port}")
-            cmd.args.push("--timeout")
-            cmd.args.push("1s")
-            cmd.timeout_ns = 90_000_000_000
-            let out_opt: Option<str> = try {
-                let out = std.sys.Process.run(cmd)?
-                .Some(out.stdout.clone())
-            } catch {
-                std.sys.IoError { .. } => .None,
-                std.sys.Nonzero { .. } => .None,
-            }
-            std.tasks.Task.cancel(move srv_task)
-            out_opt
-        }
-    }
-
-    let .Some(stdout_text) = run_out else {
-        return .Err("h2spec oracle '${args.h2spec_bin}' failed against Blood H2Socket on 127.0.0.1:${port}")
-    }
-    let decoded = try std.json.decode<OracleClientPayload>(stdout_text)
-    let payload = match move decoded {
-        .Ok(p) => p,
-        .Err(_) => return .Err("failed to decode h2spec oracle JSON output"),
-    }
-    let cases: Vec<interop.CaseResult> = Vec.with_capacity(payload.cases.len())
-    for c in payload.cases {
-        cases.push(h2_interop.classify_h2spec_case(h2_interop.RawH2SpecCase {
-            id: c.id.clone(),
-            outcome: c.outcome.clone(),
-            detail: c.detail.clone(),
-            oracle_ref: c.oracle_ref.clone(),
-        }))
-    }
-    let meta = interop.SuiteMeta {
-        suite: "http2-h2spec",
-        blood_version: args.blood_version.clone(),
-        oracle_name: "h2spec",
-        oracle_version: payload.oracle_version.clone(),
-    }
-    .Ok(interop.SuiteReport.from_cases(meta, move cases))
-}
-
-priv fn run_h2spec(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError }
-{
-    match exec_h2spec(args) {
-        .Ok(rep) => emit_report(args, rep)?,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("error: ${msg}")
-            2
-        }
-    }
-}
-
-priv fn exec_spanner(args: Args) -> Result<interop.SuiteReport, str>
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random }
-{
-    let exists = std.sys.Fs.exists(args.spanner_bin) catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !exists {
-        return .Err("Spanner emulator binary not found at '${args.spanner_bin}'")
-    }
-    // Launch through the stdin-EOF/Pdeathsig supervisor so Ctrl-C/SIGINT always reaps
-    // the emulator process group and readiness is proven from the child's own port 0 bind.
-    let cmd = std.sys.command(args.server_bin)
-    cmd.args.push("--supervise-spanner")
-    cmd.args.push(args.spanner_bin.clone())
-    cmd.args.push("--watch-stdin")
-    let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
-    let child = match move child_res {
-        .Ok(c) => c,
-        .Err(err) => return .Err("failed to spawn Spanner supervisor '${args.server_bin}': ${err}"),
-    }
-    defer std.sys.IoChild.abort(move child)
-
-    let .Some(banner) = wait_for_ready(mut child) else {
-        return .Err("Spanner supervisor did not emit child-owned READY <port> <version>")
-    }
-    let meta = interop.SuiteMeta {
-        suite: "grpc-spanner-cpp",
-        blood_version: args.blood_version.clone(),
-        oracle_name: "cloud-spanner-emulator",
-        oracle_version: banner.version.clone(),
-    }
-    .Ok(provide { http.LiteralLookup, tls.Disabled } {
-        spanner_interop.run_spanner_suite("127.0.0.1", banner.port, meta)
-    })
-}
-
-priv fn run_spanner(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
-    fails { std.sys.IoError }
-{
-    match exec_spanner(args) {
-        .Ok(rep) => emit_report(args, rep)?,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("error: ${msg}")
-            2
-        }
-    }
-}
-
-priv fn exec_parquet_or_arrow(args: Args, is_arrow: bool) -> Result<interop.SuiteReport, str>
-    needs { std.sys.Process }
-{
-    let worker_res = try parquet_interop.OracleWorker.spawn(args.rs_oracle_bin)
-    let worker = match move worker_res {
-        .Ok(w) => w,
-        .Err(err) => return .Err("failed to spawn Rust oracle '${args.rs_oracle_bin}': ${err}"),
-    }
-    defer parquet_interop.OracleWorker.abort(move worker)
-
-    let oracle_version = match worker.version() {
-        .Ok(v) => v,
-        .Err(e) => return .Err("Rust oracle handshake failed: ${e}"),
-    }
-    let meta = interop.SuiteMeta {
-        suite: if is_arrow { "arrow-ipc" } else { "parquet" },
-        blood_version: args.blood_version.clone(),
-        oracle_name: if is_arrow { "arrow-rs" } else { "parquet-rs" },
-        oracle_version: move oracle_version,
-    }
-    if args.replay.len() > 0u64 {
-        let rep = if is_arrow {
-            parquet_interop.replay_arrow_token(mut worker, args.rs_oracle_bin, args.replay, meta)
-        } else {
-            parquet_interop.replay_parquet_token(mut worker, args.rs_oracle_bin, args.replay, meta)
-        }
-        return .Ok(rep)
-    }
-    let rep = if is_arrow {
-        parquet_interop.run_arrow_suite(mut worker, args.rs_oracle_bin, meta, args.seed, args.trials)
-    } else {
-        parquet_interop.run_parquet_suite(mut worker, args.rs_oracle_bin, meta, args.seed, args.trials)
-    }
-    .Ok(rep)
-}
-
-priv fn run_parquet_or_arrow(args: Args, is_arrow: bool) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError }
-{
-    match exec_parquet_or_arrow(args, is_arrow) {
-        .Ok(rep) => emit_report(args, rep)?,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("error: ${msg}")
-            2
-        }
-    }
-}
-
-priv fn oracle_error_report(meta: interop.SuiteMeta, detail: str) -> interop.SuiteReport {
-    let cases: Vec<interop.CaseResult> = [
-        interop.CaseResult.oracle_bug("${meta.suite}-oracle", detail, meta.oracle_name),
-    ]
-    interop.SuiteReport.from_cases(meta, move cases)
-}
-
-priv fn unwrap_or_oracle_err(
-    move res: Result<interop.SuiteReport, str>,
-    meta: interop.SuiteMeta,
-) -> interop.SuiteReport {
-    match move res {
-        .Ok(r) => r,
-        .Err(e) => oracle_error_report(meta, e),
-    }
-}
-
-priv fn fallback_meta(suite: str, oracle_name: str, blood_version: str) -> interop.SuiteMeta {
-    interop.SuiteMeta {
-        suite: suite.clone(),
-        blood_version: blood_version.clone(),
-        oracle_name: oracle_name.clone(),
-        oracle_version: "unavailable",
-    }
-}
-
-priv fn run_all(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError }
-{
-    let suites: Vec<interop.SuiteReport> = []
-    suites.push(unwrap_or_oracle_err(exec_grpc(args.server_bin, "grpc-go", args.blood_version), fallback_meta("grpc-h2c-client", "grpc-go", args.blood_version)))
-    suites.push(unwrap_or_oracle_err(exec_grpc(args.tonic_bin, "tonic-rs", args.blood_version), fallback_meta("grpc-h2c-client", "tonic-rs", args.blood_version)))
-    suites.push(unwrap_or_oracle_err(exec_grpc_server(args), fallback_meta("grpc-h2c-server", args.oracle_name, args.blood_version)))
-    suites.push(unwrap_or_oracle_err(exec_h2spec(args), fallback_meta("http2-h2spec", "h2spec", args.blood_version)))
-    let has_spanner = std.sys.Fs.exists(args.spanner_bin) catch {
-        std.sys.IoError { .. } => false,
-    }
-    if has_spanner {
-        suites.push(unwrap_or_oracle_err(exec_spanner(args), fallback_meta("grpc-spanner-cpp", "cloud-spanner-emulator", args.blood_version)))
-    }
-    suites.push(unwrap_or_oracle_err(exec_parquet_or_arrow(args, false), fallback_meta("parquet", "parquet-rs", args.blood_version)))
-    suites.push(unwrap_or_oracle_err(exec_parquet_or_arrow(args, true), fallback_meta("arrow-ipc", "arrow-rs", args.blood_version)))
-
-    let raw_board = interop.MultiSuiteScoreboard.new(args.blood_version, move suites)
-    if args.private_json.len() > 0u64 {
-        std.sys.write_text(args.private_json, raw_board.to_json())?
-    }
-    let cleared_ids = parse_cleared_ids(args.cleared)
-    let pub_board = raw_board.redact_for_public(cleared_ids.view_of())
-    let output = if args.json { pub_board.to_json() } else { pub_board.to_markdown() }
-    std.sys.Stdio.write_out(output)?
-    if args.json {
-        std.sys.Stdio.write_out("\n")?
-    }
-    raw_board.exit_code()
-}
-
 pub fn main() -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
@@ -490,10 +86,12 @@ pub fn main() -> u8
             "grpc-server" => provide { std.tasks.PoolTasks } { run_grpc_server(args)? },
             "h2spec" => provide { std.tasks.PoolTasks } { run_h2spec(args)? },
             "spanner" => run_spanner(args)?,
-            "parquet" => run_parquet_or_arrow(args, false)?,
-            "arrow" => run_parquet_or_arrow(args, true)?,
+            "toml" => run_toml(args)?,
+            "toml-worker" => run_toml_worker()?,
+            "parquet" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, false)? },
+            "arrow" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, true)? },
             other => {
-                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, parquet, arrow)")
+                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, parquet, arrow)")
                 2
             }
         }
