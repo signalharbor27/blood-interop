@@ -222,10 +222,16 @@ func truncate(s string, max int) string {
 }
 
 func main() {
+	benchMode := flag.Bool("bench", false, "run head-to-head goldmark CommonMark 0.31.2 benchmark")
 	decoder := flag.String("decoder", "", "path to Blood CLI binary")
 	decoderArg := flag.String("decoder-arg", "md-worker", "subcommand passed to Blood CLI")
 	workers := flag.Int("workers", 4, "number of persistent worker processes")
 	flag.Parse()
+
+	if *benchMode {
+		runGoldmarkBenchCLI()
+		return
+	}
 
 	if *decoder == "" {
 		fmt.Fprintln(os.Stderr, "error: --decoder is required")

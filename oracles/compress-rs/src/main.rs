@@ -1,3 +1,5 @@
+mod bench;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use flate2::read::MultiGzDecoder;
@@ -173,6 +175,20 @@ fn handle_line(line: &str) -> Resp {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--bench") {
+        let p64 = args.get(2).map(|s| s.as_str()).unwrap_or("");
+        let j8 = args.get(3).map(|s| s.as_str()).unwrap_or("");
+        if p64.is_empty() || j8.is_empty() {
+            eprintln!("usage: compress-rs --bench <payload-64k.bin> <payload-8k.json>");
+            std::process::exit(2);
+        }
+        if let Err(e) = bench::run_all_benches(p64, j8) {
+            eprintln!("bench error: {e}");
+            std::process::exit(2);
+        }
+        return;
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());

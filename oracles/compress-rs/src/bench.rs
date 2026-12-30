@@ -1,0 +1,345 @@
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::Serialize;
+use std::fs;
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+use xz2::read::XzDecoder;
+use xz2::write::XzEncoder;
+
+#[derive(Serialize)]
+pub struct BenchRow {
+    pub workload: String,
+    pub engine: String,
+    pub lang: String,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub checksum: u64,
+    pub samples: u64,
+    pub iters_per_sample: u64,
+    pub median_ns: u64,
+    pub p95_ns: u64,
+    pub cv_pct_x10: u64,
+    pub rss_kib: u64,
+    pub note: String,
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub fn read_vm_hwm_kib() -> u64 {
+    let Ok(s) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let tok = rest.split_whitespace().next().unwrap_or("0");
+            return tok.parse::<u64>().unwrap_or(0);
+        }
+    }
+    0
+}
+
+pub fn run_timed<F>(
+    workload: &str,
+    engine: &str,
+    lang: &str,
+    input_bytes: u64,
+    note: &str,
+    mut f: F,
+) -> BenchRow
+where
+    F: FnMut() -> (u64, u64), // returns (output_bytes, checksum)
+{
+    // Warmup >= 120ms and measure 1-iter cost to calibrate >= 180ms per sample.
+    let w0 = Instant::now();
+    let mut w_iters: u64 = 0;
+    let mut last = (0u64, 0u64);
+    while w0.elapsed() < Duration::from_millis(120) || w_iters < 3 {
+        last = f();
+        w_iters += 1;
+    }
+    let avg_ns = (w0.elapsed().as_nanos() as u64 / w_iters.max(1)).max(1);
+    let target_ns: u64 = 180_000_000;
+    let iters = (target_ns / avg_ns).clamp(1, 500_000);
+
+    const SAMPLES: usize = 9;
+    let mut per_iter_ns = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        let mut acc: u64 = 0;
+        for _ in 0..iters {
+            let (ob, ck) = f();
+            last = (ob, ck);
+            acc = acc.wrapping_add(ck);
+        }
+        std::hint::black_box(acc);
+        let dt = t0.elapsed().as_nanos() as u64;
+        per_iter_ns.push(dt / iters);
+    }
+    per_iter_ns.sort_unstable();
+    let median_ns = per_iter_ns[SAMPLES / 2];
+    let p95_ns = per_iter_ns[SAMPLES - 1];
+    let mean = per_iter_ns.iter().map(|&x| x as f64).sum::<f64>() / (SAMPLES as f64);
+    let var = per_iter_ns
+        .iter()
+        .map(|&x| {
+            let d = x as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (SAMPLES as f64);
+    let cv_pct_x10 = if mean > 0.0 {
+        ((var.sqrt() / mean) * 1000.0).round() as u64
+    } else {
+        0
+    };
+
+    BenchRow {
+        workload: workload.to_string(),
+        engine: engine.to_string(),
+        lang: lang.to_string(),
+        input_bytes,
+        output_bytes: last.0,
+        checksum: last.1,
+        samples: SAMPLES as u64,
+        iters_per_sample: iters,
+        median_ns,
+        p95_ns,
+        cv_pct_x10,
+        rss_kib: read_vm_hwm_kib(),
+        note: note.to_string(),
+    }
+}
+
+fn json_value_checksum(v: &serde_json::Value) -> u64 {
+    match v {
+        serde_json::Value::Null => 1,
+        serde_json::Value::Bool(b) => if *b { 3 } else { 2 },
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                (i as u64).wrapping_add(7)
+            } else {
+                11
+            }
+        }
+        serde_json::Value::String(s) => (s.len() as u64).wrapping_mul(31).wrapping_add(13),
+        serde_json::Value::Array(arr) => {
+            let mut acc: u64 = (arr.len() as u64).wrapping_mul(17);
+            for x in arr {
+                acc = acc.wrapping_add(json_value_checksum(x));
+            }
+            acc
+        }
+        serde_json::Value::Object(map) => {
+            let mut acc: u64 = (map.len() as u64).wrapping_mul(23);
+            for (k, val) in map {
+                acc = acc.wrapping_add((k.len() as u64).wrapping_mul(37));
+                acc = acc.wrapping_add(json_value_checksum(val));
+            }
+            acc
+        }
+    }
+}
+
+pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(), String> {
+    let data = fs::read(payload_64k_path).map_err(|e| format!("read {payload_64k_path}: {e}"))?;
+    let json_bytes = fs::read(json_8k_path).map_err(|e| format!("read {json_8k_path}: {e}"))?;
+    let in_ck = fnv1a64(&data);
+    let mut rows = Vec::new();
+
+    // 1. C libzstd level 1 & level 3 (reusable Compressor + Decompressor, checksum ON)
+    for lvl in [1i32, 3i32] {
+        let mut comp = zstd::bulk::Compressor::new(lvl).map_err(|e| e.to_string())?;
+        comp.include_checksum(true).map_err(|e| e.to_string())?;
+        let mut dec = zstd::bulk::Decompressor::new().map_err(|e| e.to_string())?;
+        let mut cbuf = Vec::with_capacity(data.len() + 1024);
+        let mut dbuf = Vec::with_capacity(data.len() + 1024);
+        let eng = format!("c-libzstd-1.6.0-L{lvl}");
+        let note = format!("level={lvl}, checksum=on, reusable ctx");
+        rows.push(run_timed(
+            "zstd-64k-roundtrip",
+            &eng,
+            "C (libzstd)",
+            data.len() as u64,
+            &note,
+            || {
+                cbuf.clear();
+                dbuf.clear();
+                comp.compress_to_buffer(&data, &mut cbuf).expect("zstd c");
+                dec.decompress_to_buffer(&cbuf, &mut dbuf).expect("zstd d");
+                debug_assert_eq!(dbuf.len(), data.len());
+                (cbuf.len() as u64, fnv1a64(&dbuf))
+            },
+        ));
+    }
+
+    // 2. C liblz4 frame (content checksum ON, fair reusable LZ4F cctx + dctx + buffers)
+    {
+        use lz4::liblz4::{
+            BlockMode, BlockSize, ContentChecksum, FrameType, LZ4FCompressionContext,
+            LZ4FDecompressionContext, LZ4FFrameInfo, LZ4FPreferences, LZ4F_compressBegin,
+            LZ4F_compressBound, LZ4F_compressEnd, LZ4F_compressUpdate,
+            LZ4F_createCompressionContext, LZ4F_createDecompressionContext, LZ4F_decompress,
+            LZ4F_freeCompressionContext, LZ4F_freeDecompressionContext, LZ4F_isError,
+            LZ4F_VERSION,
+        };
+        let prefs = LZ4FPreferences {
+            frame_info: LZ4FFrameInfo {
+                block_size_id: BlockSize::Max64KB,
+                block_mode: BlockMode::Linked,
+                content_checksum_flag: ContentChecksum::ChecksumEnabled,
+                frame_type: FrameType::Frame,
+                content_size: 0,
+                dict_id: 0,
+                block_checksum_flag: lz4::liblz4::BlockChecksum::NoBlockChecksum,
+            },
+            compression_level: 0,
+            auto_flush: 1,
+            favor_dec_speed: 0,
+            reserved: [0; 3],
+        };
+        let mut cctx = LZ4FCompressionContext(std::ptr::null_mut());
+        let mut dctx = LZ4FDecompressionContext(std::ptr::null_mut());
+        unsafe {
+            assert_eq!(LZ4F_isError(LZ4F_createCompressionContext(&mut cctx, LZ4F_VERSION)), 0);
+            assert_eq!(LZ4F_isError(LZ4F_createDecompressionContext(&mut dctx, LZ4F_VERSION)), 0);
+        }
+        let max_comp = unsafe { LZ4F_compressBound(data.len(), &prefs) } + 32;
+        let mut cbuf = vec![0u8; max_comp];
+        let mut dbuf = vec![0u8; data.len() + 64];
+        rows.push(run_timed(
+            "lz4-frame-64k-roundtrip",
+            "c-liblz4-1.10.0",
+            "C (liblz4)",
+            data.len() as u64,
+            "level=0, 64KB blocks, checksum=on, reusable LZ4F ctx",
+            || unsafe {
+                let mut pos = LZ4F_compressBegin(cctx, cbuf.as_mut_ptr(), cbuf.len(), &prefs);
+                assert_eq!(LZ4F_isError(pos), 0);
+                let u = LZ4F_compressUpdate(
+                    cctx,
+                    cbuf.as_mut_ptr().add(pos),
+                    cbuf.len() - pos,
+                    data.as_ptr(),
+                    data.len(),
+                    std::ptr::null(),
+                );
+                assert_eq!(LZ4F_isError(u), 0);
+                pos += u;
+                let e = LZ4F_compressEnd(
+                    cctx,
+                    cbuf.as_mut_ptr().add(pos),
+                    cbuf.len() - pos,
+                    std::ptr::null(),
+                );
+                assert_eq!(LZ4F_isError(e), 0);
+                pos += e;
+
+                let mut src_off = 0usize;
+                let mut dst_off = 0usize;
+                loop {
+                    let mut src_sz = pos - src_off;
+                    let mut dst_sz = dbuf.len() - dst_off;
+                    let hint = LZ4F_decompress(
+                        dctx,
+                        dbuf.as_mut_ptr().add(dst_off),
+                        &mut dst_sz,
+                        cbuf.as_ptr().add(src_off),
+                        &mut src_sz,
+                        std::ptr::null(),
+                    );
+                    assert_eq!(LZ4F_isError(hint), 0);
+                    src_off += src_sz;
+                    dst_off += dst_sz;
+                    if hint == 0 {
+                        break;
+                    }
+                }
+                debug_assert_eq!(dst_off, data.len());
+                (pos as u64, fnv1a64(&dbuf[..dst_off]))
+            },
+        ));
+        unsafe {
+            LZ4F_freeCompressionContext(cctx);
+            LZ4F_freeDecompressionContext(dctx);
+        }
+    }
+
+    // 3. Rust flate2 gzip level 6 (matching Blood default level 6; miniz_oxide backend)
+    {
+        let mut cbuf = Vec::with_capacity(data.len() + 1024);
+        let mut dbuf = Vec::with_capacity(data.len() + 1024);
+        rows.push(run_timed(
+            "gzip-64k-roundtrip",
+            "rust-flate2-1.2.0",
+            "Rust (flate2/miniz_oxide)",
+            data.len() as u64,
+            "level=6 (miniz_oxide backend, matches Blood default)",
+            || {
+                cbuf.clear();
+                dbuf.clear();
+                let mut enc = GzEncoder::new(&mut cbuf, Compression::new(6));
+                enc.write_all(&data).expect("gz write");
+                enc.finish().expect("gz finish");
+                let mut dec = MultiGzDecoder::new(&cbuf[..]);
+                dec.read_to_end(&mut dbuf).expect("gz read");
+                (cbuf.len() as u64, fnv1a64(&dbuf))
+            },
+        ));
+    }
+
+    // 4. C liblzma xz level 1 (CRC64 default)
+    {
+        let mut cbuf = Vec::with_capacity(data.len() + 1024);
+        let mut dbuf = Vec::with_capacity(data.len() + 1024);
+        rows.push(run_timed(
+            "xz-64k-roundtrip",
+            "c-liblzma-xz2",
+            "C (liblzma)",
+            data.len() as u64,
+            "level=1, check=crc64",
+            || {
+                cbuf.clear();
+                dbuf.clear();
+                let mut enc = XzEncoder::new(&mut cbuf, 1);
+                enc.write_all(&data).expect("xz write");
+                enc.finish().expect("xz finish");
+                let mut dec = XzDecoder::new(&cbuf[..]);
+                dec.read_to_end(&mut dbuf).expect("xz read");
+                (cbuf.len() as u64, fnv1a64(&dbuf))
+            },
+        ));
+    }
+
+    // Sanity check our roundtrips preserved input checksum.
+    for r in &rows {
+        if r.checksum != in_ck {
+            return Err(format!("checksum mismatch on {}", r.workload));
+        }
+    }
+
+    // 5. Rust serde_json Value parse on 8 KiB nested JSON
+    rows.push(run_timed(
+        "json-8k-parse",
+        "rust-serde_json-1.0",
+        "Rust (serde_json)",
+        json_bytes.len() as u64,
+        "DOM Value parse + structural checksum",
+        || {
+            let v: serde_json::Value = serde_json::from_slice(&json_bytes).expect("json");
+            (json_bytes.len() as u64, json_value_checksum(&v))
+        },
+    ));
+
+    let out = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
+    println!("{out}");
+    Ok(())
+}

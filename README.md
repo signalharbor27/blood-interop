@@ -21,6 +21,7 @@ External-oracle conformance, formal verification (`pkg/verify`), statistical mic
 | `arrow` | `pkg/arrow` IPC Stream & File | Apache `arrow-rs 60.3.0` (Rust) | 8 bidirectional + parallel `--jobs` `std.Tape` differential fuzz suites: Stream & Feather v2 File, `None`/`Lz4Frame`/`Zstd`, 8/64 alignment, flat + nested (`List`/`FixedSizeList`/`Struct`/`Dictionary`), zero-copy `BatchLayout` & `into_slice`, negative bounds, `--replay` |
 | Formal (`pkg/verify`) | `pkg/{interop,h2_interop,parquet_interop,compress_interop,spanner_interop,toml_interop,md_interop,yaml_interop,json_interop,url_interop}` + `apps/blood-interop` (`MemFs`) | Built-in `pkg/verify` + `@budget(0)` + `MemFs` | 10 exhaustive BFS models (`DisclosureGate`, `ScoreboardGate`, `H2Classify`, `OracleWorkerProtocol`, `ShrinkColdConfirm`, `ParallelShardConfluence`, `CompressMutantVerdict`, plus N×N live-SUT `MdRendererReuse`, `YamlScratchReuse`, `CompressScratchReuse`) with `space.is_exhausted()`, `ReachTracker` non-vacuity, 8 production `verify.Sut` `conform` harnesses, 2 temporal `liveness` proofs, 18 `verify.breaks` mutation kills, 2 `verify.compare` proofs, `std.sys.MemFs` private-JSON proof, and 5 `@budget(max_heap_allocs: 0)` proofs (`BLOOD_NO_VERDICT_CACHE=1`) |
 | Empirical (`scripts/prove-empirical.sh`) | All compiled `--opt 3` + Go/Rust/C++ binaries | Live fault injection + SIGINT + 3x determinism | Proves real binaries catch injected wrong answers & fail closed on stdout, reject bad `--replay` / dead oracles without hanging, reap child process groups on SIGINT, and match counts identically across 3x consecutive 13-suite runs (~163–196 ms wall time) |
+| Head-to-Head Benchmarks (`scripts/bench-vs.sh`) | Pure-Blood `zstd`, `lz4`, `gzip`, `xz`, `json`, `toml`, `md`, `parquet`, `arrow`, `grpc` | C `libzstd` 1.6.0, C `liblz4` 1.10.0, C `liblzma`, Rust `flate2`/`serde_json`/`parquet-rs`/`arrow-rs`, Go `encoding/json`/`BurntSushi/toml`/`goldmark`/`grpc-go` | Apples-to-apples native-tuned (`BLOOD_CPU=native --opt 3`, `-C target-cpu=native`, `GOAMD64=v3`), CPU-pinned (`taskset`), 9x180 ms samples, 100% verified output checksum parity ([`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md)) |
 
 ## Quickstart
 
@@ -30,10 +31,11 @@ Prerequisites: Blood `0.0.27`, Clang 16+ (`BLOOD_CC`), Go 1.26+, and Rust 1.88+ 
 # 1. Full local gate (hygiene, blood check/lint, uncached pkg/verify + scrub tests, Go -race & Rust --locked self-tests, --opt 3 build)
 BLOOD_CC=clang-18 sh scripts/check.sh
 
-# 2. Run statistical -O3 microbenchmarks
+# 2. Run statistical -O3 microbenchmarks & fair Blood vs C/Rust/Go head-to-head benchmarks
 BLOOD_CC=clang-18 blood bench
+BLOOD_CC=clang-18 sh scripts/bench-vs.sh
 
-# 3. Run the entire 8-suite parallel multi-oracle matrix (stdout fails closed; raw output in results/private/all.json)
+# 3. Run the entire 13-suite parallel multi-oracle matrix (stdout fails closed; raw output in results/private/all.json)
 sh scripts/run-all.sh
 
 # 4. Run individual suites, parallel fuzzing, or replay a bt1_ differential token

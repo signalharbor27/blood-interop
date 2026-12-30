@@ -1,0 +1,315 @@
+/// Core data types, FNV-1a 64-bit hashing, statistical summary, and fair comparison report
+/// renderer for Blood vs External (Go / Rust / C) head-to-head benchmarks.
+namespace bench_vs
+
+@derive(std.Json)
+pub struct BenchRow {
+    pub workload: str,
+    pub engine: str,
+    pub lang: str,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub checksum: u64,
+    pub samples: u64,
+    pub iters_per_sample: u64,
+    pub median_ns: u64,
+    pub p95_ns: u64,
+    pub cv_pct_x10: u64,
+    pub rss_kib: u64,
+    pub note: str,
+}
+
+@derive(std.Json)
+pub struct ComparisonPair {
+    pub workload: str,
+    pub blood_engine: str,
+    pub external_engine: str,
+    pub external_lang: str,
+    pub input_bytes: u64,
+    pub blood_output_bytes: u64,
+    pub external_output_bytes: u64,
+    pub checksum_match: bool,
+    pub blood_checksum: u64,
+    pub external_checksum: u64,
+    pub blood_median_ns: u64,
+    pub external_median_ns: u64,
+    pub speedup_x100: u64,
+    pub blood_cv_pct_x10: u64,
+    pub external_cv_pct_x10: u64,
+    pub noisy: bool,
+    pub blood_rss_kib: u64,
+    pub external_rss_kib: u64,
+    pub note: str,
+}
+
+@derive(std.Json)
+pub struct BenchSuiteResult {
+    pub blood_version: str,
+    pub host_info: str,
+    pub all_checksums_match: bool,
+    pub noisy_pair_count: u64,
+    pub rows: Vec<BenchRow>,
+    pub comparisons: Vec<ComparisonPair>,
+}
+
+@derive(Copy)
+pub struct SampleSummary {
+    pub median_ns: u64,
+    pub p95_ns: u64,
+    pub cv_pct_x10: u64,
+}
+
+pub const FNV1A_OFFSET: u64 = 14695981039346656037u64
+pub const FNV1A_PRIME: u64 = 1099511628211u64
+pub const NOISY_CV_THRESHOLD_X10: u64 = 50u64
+
+@inline @overflow(wrap)
+pub fn fnv1a64_update(h: u64, data: [u8]) -> u64 {
+    let acc: u64 = h
+    for b in data {
+        acc = (acc ^ b.to_u64()) * FNV1A_PRIME
+    }
+    acc
+}
+
+@inline
+pub fn fnv1a64(data: [u8]) -> u64 {
+    fnv1a64_update(FNV1A_OFFSET, data)
+}
+
+pub fn read_vm_hwm_kib() -> u64
+    needs { std.sys.Fs }
+{
+    let raw = std.sys.Fs.read("/proc/self/status") catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let text = raw.into_str_lossy()
+    for line in text.lines() {
+        if line.starts_with("VmHWM:") {
+            let rest = line[6u64..].trim()
+            let parts = rest.split(" ")
+            if parts.len() > 0u64 {
+                return std.num.parse_u64(parts[0u64]) catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn sort_u64(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: u64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn isqrt_u64(n: u64) -> u64 {
+    if n < 2u64 {
+        return n
+    }
+    let x: u64 = n
+    let y: u64 = (x + 1u64) >> 1u64
+    while y < x {
+        x = y
+        y = (x + n / x) >> 1u64
+    }
+    x
+}
+
+/// Computes median, max/p95 (for N=7), and coefficient of variation (`cv_pct_x10`, tenths of %).
+pub fn summarize_samples(raw_samples: [u64]) -> SampleSummary {
+    let n: u64 = raw_samples.len()
+    if n == 0u64 {
+        return SampleSummary { median_ns: 0u64, p95_ns: 0u64, cv_pct_x10: 0u64 }
+    }
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    let sum: u64 = 0u64
+    for x in raw_samples {
+        sorted.push(x)
+        sum = sum.wrapping_add(x)
+    }
+    sort_u64(mut sorted)
+    let median_ns: u64 = sorted[n / 2u64]
+    let p95_ns: u64 = sorted[n - 1u64]
+    let mean: u64 = sum / n
+    if mean == 0u64 {
+        return SampleSummary { median_ns, p95_ns, cv_pct_x10: 0u64 }
+    }
+    let var_sum: f64 = 0.0f64
+    let mean_f: f64 = mean.to_f64()
+    for x in raw_samples {
+        let d: f64 = x.to_f64() - mean_f
+        var_sum += d * d
+    }
+    let var_u64: u64 = (var_sum / n.to_f64()).to_u64()
+    let std_u64: u64 = isqrt_u64(var_u64)
+    let cv_pct_x10: u64 = (std_u64 * 1000u64 + mean / 2u64) / mean
+    SampleSummary { median_ns, p95_ns, cv_pct_x10 }
+}
+
+priv fn fmt_fixed1(val_x10: u64) -> str {
+    let whole: u64 = val_x10 / 10u64
+    let frac: u64 = val_x10 % 10u64
+    "${whole}.${frac}"
+}
+
+priv fn fmt_fixed2(val_x100: u64) -> str {
+    let whole: u64 = val_x100 / 100u64
+    let frac: u64 = val_x100 % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn fmt_duration(ns: u64) -> str {
+    if ns >= 1_000_000u64 {
+        let ms_x100: u64 = (ns * 100u64 + 500_000u64) / 1_000_000u64
+        "${fmt_fixed2(ms_x100)} ms"
+    } else if ns >= 1_000u64 {
+        let us_x10: u64 = (ns * 10u64 + 500u64) / 1_000u64
+        "${fmt_fixed1(us_x10)} us"
+    } else {
+        "${ns} ns"
+    }
+}
+
+priv fn fmt_throughput(workload: str, input_bytes: u64, ns: u64) -> str {
+    if ns == 0u64 {
+        return "-"
+    }
+    if workload.starts_with("grpc-unary-1000") {
+        let rpcs_per_sec: u64 = 1_000_000_000_000u64 / ns
+        return "${rpcs_per_sec} RPC/s"
+    }
+    // MiB/s * 10 = (input_bytes * 10 * 1e9) / (ns * 1048576)
+    let mib_x10: u64 = ((input_bytes.to_f64() * 10_000_000_000.0f64) / (ns.to_f64() * 1_048_576.0f64)).to_u64()
+    "${fmt_fixed1(mib_x10)} MiB/s"
+}
+
+priv fn fmt_speedup(speedup_x100: u64) -> str {
+    if speedup_x100 >= 100u64 {
+        "**${fmt_fixed2(speedup_x100)}x Blood**"
+    } else if speedup_x100 > 0u64 {
+        let inv: u64 = (10_000u64 + speedup_x100 / 2u64) / speedup_x100
+        "${fmt_fixed2(inv)}x Ext (${fmt_fixed2(speedup_x100)}x)"
+    } else {
+        "n/a"
+    }
+}
+
+/// Pairs every Blood `BenchRow` against every external `BenchRow` sharing the same `workload`,
+/// verifies exact output checksum parity, flags noisy runs (`cv > 5.0%`), and returns
+/// `(markdown_report, json_report, all_checksums_match)`.
+pub fn build_comparison_report(
+    rows: [BenchRow],
+    host_info: str,
+    blood_version: str,
+) -> (str, str, bool) {
+    let comparisons: Vec<ComparisonPair> = []
+    let all_ok: bool = true
+    let noisy_count: u64 = 0u64
+
+    for b in rows {
+        if !b.lang.starts_with("Blood") {
+            continue
+        }
+        for e in rows {
+            if e.lang.starts_with("Blood") || e.workload != b.workload {
+                continue
+            }
+            let ck_ok: bool = b.checksum == e.checksum
+            if !ck_ok {
+                all_ok = false
+            }
+            let speedup_x100: u64 = if b.median_ns > 0u64 {
+                ((e.median_ns.to_f64() * 100.0f64) / b.median_ns.to_f64() + 0.5f64).to_u64()
+            } else {
+                0u64
+            }
+            let noisy: bool = b.cv_pct_x10 > NOISY_CV_THRESHOLD_X10 || e.cv_pct_x10 > NOISY_CV_THRESHOLD_X10
+            if noisy {
+                noisy_count += 1u64
+            }
+            comparisons.push(ComparisonPair {
+                workload: b.workload.clone(),
+                blood_engine: b.engine.clone(),
+                external_engine: e.engine.clone(),
+                external_lang: e.lang.clone(),
+                input_bytes: b.input_bytes,
+                blood_output_bytes: b.output_bytes,
+                external_output_bytes: e.output_bytes,
+                checksum_match: ck_ok,
+                blood_checksum: b.checksum,
+                external_checksum: e.checksum,
+                blood_median_ns: b.median_ns,
+                external_median_ns: e.median_ns,
+                speedup_x100,
+                blood_cv_pct_x10: b.cv_pct_x10,
+                external_cv_pct_x10: e.cv_pct_x10,
+                noisy,
+                blood_rss_kib: b.rss_kib,
+                external_rss_kib: e.rss_kib,
+                note: "${b.note} | ext: ${e.note}",
+            })
+        }
+    }
+
+    let md = std.bytes.Bytes.new()
+    md.push_str("# Blood vs External Head-to-Head Benchmarks\n\n")
+    md.push_str("- **Blood toolchain:** `blood ${blood_version}` (`BLOOD_CPU=native --release --opt 3`)\n")
+    md.push_str("- **External builds:** Rust/C `RUSTFLAGS=\"-C target-cpu=native\" cargo build --locked --release`; Go `GOAMD64=v3 go build`\n")
+    md.push_str("- **Host:** ${host_info}\n")
+    md.push_str("- **Methodology:** Shared byte-exact fixture files, identical verified output checksums (`FNV-1a 64` or structural DOM/row checksum), CPU-pinned (`taskset`), >=120 ms warmup, 9 timed samples auto-calibrated to >=180 ms each, CV > 5.0% flagged `NOISY`, fair buffer/context reuse on both sides (including C `libzstd` & `liblz4` reusable contexts), compressed byte sizes reported side-by-side.\n")
+    let ck_status = if all_ok { "PASS (100% checksum parity across ${comparisons.len()} pairs)" } else { "FAIL (CHECKSUM MISMATCH)" }
+    md.push_str("- **Correctness parity:** ${ck_status}\n")
+    md.push_str("- **Noisy pairs (CV > 5.0%):** ${noisy_count}\n\n")
+
+    md.push_str("## Head-to-Head Summary\n\n")
+    md.push_str("| Workload | Blood | External | Blood Median (Throughput) | External Median (Throughput) | Ratio | Out Bytes (Blood / Ext) | CV% (B / E) | Checksum |\n")
+    md.push_str("|---|---|---|---|---|---|---|---|---|\n")
+    for p in comparisons {
+        let b_tp = fmt_throughput(p.workload, p.input_bytes, p.blood_median_ns)
+        let e_tp = fmt_throughput(p.workload, p.input_bytes, p.external_median_ns)
+        let ck_cell = if p.checksum_match { "MATCH" } else { "CHECKSUM MISMATCH" }
+        let noise_tag = if p.noisy { " NOISY" } else { "" }
+        md.push_str("| `${p.workload}` | `${p.blood_engine}` | `${p.external_engine}` (${p.external_lang}) | ${fmt_duration(p.blood_median_ns)} (${b_tp}) | ${fmt_duration(p.external_median_ns)} (${e_tp}) | ${fmt_speedup(p.speedup_x100)} | ${p.blood_output_bytes} / ${p.external_output_bytes} | ${fmt_fixed1(p.blood_cv_pct_x10)}% / ${fmt_fixed1(p.external_cv_pct_x10)}%${noise_tag} | ${ck_cell} |\n")
+    }
+
+    md.push_str("\n## Raw Engine Details & Peak RSS\n\n")
+    md.push_str("| Workload | Engine | Lang | Samples x Iters | Median | p95 | CV% | Peak RSS | Note |\n")
+    md.push_str("|---|---|---|---|---|---|---|---|---|\n")
+    for r in rows {
+        let rss_mb_x10: u64 = (r.rss_kib * 10u64 + 512u64) / 1024u64
+        md.push_str("| `${r.workload}` | `${r.engine}` | ${r.lang} | ${r.samples} x ${r.iters_per_sample} | ${fmt_duration(r.median_ns)} | ${fmt_duration(r.p95_ns)} | ${fmt_fixed1(r.cv_pct_x10)}% | ${fmt_fixed1(rss_mb_x10)} MiB | ${r.note} |\n")
+    }
+
+    let copy_rows: Vec<BenchRow> = Vec.with_capacity(rows.len())
+    for r in rows {
+        copy_rows.push(r.clone())
+    }
+    let suite = BenchSuiteResult {
+        blood_version: blood_version.clone(),
+        host_info: host_info.clone(),
+        all_checksums_match: all_ok,
+        noisy_pair_count: noisy_count,
+        rows: move copy_rows,
+        comparisons: move comparisons,
+    }
+    let md_str = md.to_str() catch {
+        err => "benchmark-report-utf8-error: ${err}",
+    }
+    (md_str, std.json.encode(suite), all_ok)
+}

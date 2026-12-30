@@ -46,6 +46,22 @@ pub struct Args {
     pub private_json: str,
     @cli.Command(long: "cleared", default: "", help: "Comma-separated non-passing case ids cleared for public output after security triage (use suite:oracle:id in `all`)")
     pub cleared: str,
+    @cli.Command(long: "bench-dir", default: "target/bench-fixtures", help: "Directory for shared benchmark fixtures")
+    pub bench_dir: str,
+    @cli.Command(long: "cm-spec-json", default: "oracles/commonmark-go/spec.json", help: "Path to official CommonMark 0.31.2 spec.json for bench-blood")
+    pub cm_spec_json: str,
+    @cli.Command(long: "grpc-target", default: "", help: "host:port target for bench-grpc-blood")
+    pub grpc_target: str,
+    @cli.Command(long: "bench-workload", default: "grpc-unary-1000-vs-go", help: "Workload label for bench-grpc-blood")
+    pub bench_workload: str,
+    @cli.Command(long: "bench-inputs", default: "", help: "Comma-separated JSON BenchRow files for bench-report")
+    pub bench_inputs: str,
+    @cli.Command(long: "bench-md", default: "benchmarks/BENCHMARK_REPORT.md", help: "Markdown output path for bench-report")
+    pub bench_md: str,
+    @cli.Command(long: "bench-json", default: "benchmarks/results.json", help: "JSON output path for bench-report")
+    pub bench_json: str,
+    @cli.Command(long: "host-info", default: "linux-x86_64", help: "Host CPU/kernel summary string for bench-report")
+    pub host_info: str,
     @cli.Command(long: "json", help: "Emit redacted public JSON instead of Markdown on stdout")
     pub json: bool,
 }
@@ -109,8 +125,12 @@ pub fn main() -> u8
             "compress" => provide { std.tasks.PoolTasks } { run_compress(args)? },
             "parquet" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, false)? },
             "arrow" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, true)? },
+            "bench-fixtures" => run_bench_fixtures(args)?,
+            "bench-blood" => run_bench_blood(args)?,
+            "bench-grpc-blood" => run_bench_grpc_blood(args)?,
+            "bench-report" => run_bench_report(args)?,
             other => {
-                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, json, url, compress, parquet, arrow)")
+                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, json, url, compress, parquet, arrow, bench-fixtures, bench-blood, bench-grpc-blood, bench-report)")
                 2
             }
         }

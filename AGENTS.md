@@ -17,7 +17,8 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 | `pkg/url_interop/` | Official WHATWG WPT `urltestdata.json` adapter extracting all 11 URL components (`benches.blood`, non-trap proof) | pure (`caps: []`) |
 | `pkg/compress_interop/` | Bidirectional & Frostbyrne-style adversarial-mutant parallel `std.Tape` fuzzer (`std.compress.{zstd,gzip}`, `pkg/{lz4,xz}`) vs C `libzstd`/`liblz4`/`liblzma`/`flate2` | `Process`, `Scheduler` |
 | `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC bidirectional conformance, pruning matrix, negative bounds, `par_map` `std.Tape` + `ShrinkCursor` fuzzers, `--replay`, `verify.compare`, `OracleWorkerProtocolModel`, `ShrinkColdConfirmModel` | `Process` (pure core `caps: []`) |
-| `apps/blood-interop/` | Thin CLI (`main.blood`), SIMD NDJSON workers (`workers.blood`), & concurrent `scope { fork }` runners (`runners.blood`) for all 13 suites + `--replay` | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
+| `pkg/bench_vs/` | Fair Blood vs External (C/Rust/Go) head-to-head benchmark suite, deterministic shared fixtures, FNV-1a/DOM checksum verifier, CV noise detector, and `benchmarks/BENCHMARK_REPORT.md` renderer | `Clock`, `Fs` |
+| `apps/blood-interop/` | Thin CLI (`main.blood`, `bench_cli.blood`), SIMD NDJSON workers (`workers.blood`), & concurrent `scope { fork }` runners (`runners.blood`) for all 13 suites + head-to-head benchmarks | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `oracles/*-go/` | 7 pinned Go `-race` oracles: `grpc-go` (`v1.86.0` + Spanner supervisor), `h2spec-go` (`v2.2.1`), `toml-test-go` (`v2.2.0`), `commonmark-go` (`0.31.2`), `yaml-test-go` (`2022-01-17`), `json-suite-go` (`1ef36fa`), `wpt-url-go` (`3a3b289`) | Go 1.26+ |
 | `oracles/*-rs/` | 3 pinned Rust `--locked` oracles: `grpc-tonic-rs` (`0.14.11`), `compress-rs` (`libzstd`+`liblz4`+`liblzma`+`flate2`), `parquet-arrow-rs` (`60.3.0` + strict Thrift CRC) | Rust 1.88+ |
 | `scripts/check.sh` | Single local gate (hygiene, `blood check/lint`, uncached native + `BLOOD_RT_SCRUB=1` tests, 7 Go `-race` + 3 Rust `--locked` self-tests, `--opt 3` build) | POSIX `sh` |
@@ -36,6 +37,7 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 ```sh
 BLOOD_CC="${BLOOD_CC:-clang-18}" sh scripts/check.sh
 BLOOD_CC="${BLOOD_CC:-clang-18}" blood bench
+BLOOD_CC="${BLOOD_CC:-clang-18}" sh scripts/bench-vs.sh
 sh scripts/prove-empirical.sh
 sh scripts/run-all.sh
 ```

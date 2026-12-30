@@ -1,0 +1,101 @@
+/// Head-to-head unary gRPC client benchmark helper (`1,000 sequential 256-byte Echo RPCs`
+/// over one warm cleartext `h2c` channel, identical payload and FNV-1a checksum to `oracles/grpc-go/bench.go`).
+namespace grpc_interop
+
+pub struct GrpcUnaryBenchResult {
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub checksum: u64,
+    pub iters_per_sample: u64,
+    pub sample_ns: Vec<u64>,
+}
+
+priv fn make_bench_payloads(count: u64, size: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let p: Vec<u8> = Vec.with_capacity(size)
+        for j in 0u64..size {
+            p.push(((i * 31u64 + j) & 255u64).to_u8())
+        }
+        out.push(move p)
+    }
+    out
+}
+
+priv fn run_one_unary_batch(
+    mut client: interop.v1.InteropServiceClient,
+    payloads: [Vec<u8>],
+) -> Result<(u64, u64), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let h: u64 = 14695981039346656037u64
+    let total_out: u64 = 0u64
+    let n: u64 = payloads.len()
+    for i in 0u64..n {
+        let req = interop.v1.EchoRequest {
+            payload: payloads[i].clone(),
+            response_encoding: "",
+            seq: i.to_u32(),
+        }
+        let resp = client.unary(req) catch {
+            st => return .Err("rpc ${i} failed: ${st.code} ${st.message}"),
+        }
+        if resp.payload.len() != payloads[i].len() || resp.seq != i.to_u32() {
+            return .Err("rpc ${i} mismatch len=${resp.payload.len()} seq=${resp.seq}")
+        }
+        h = fnv1a_update(h, resp.payload.view_of())
+        total_out += resp.payload.len()
+    }
+    .Ok((total_out, h))
+}
+
+/// Executes warmup (>=60 ms, >=1 batch) + 7 timed samples (>=90 ms each) of 1,000 sequential
+/// 256-byte unary Echo RPCs over a single warm `h2c` channel against `host:port`.
+pub fn run_unary_1000_bench(host: str, port: u16) -> Result<GrpcUnaryBenchResult, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+{
+    let client = open_client(host, port) catch {
+        st => return .Err("open_client failed: ${st.code} ${st.message}"),
+    }
+    defer interop.v1.InteropServiceClient.close(move client)
+    let payloads = make_bench_payloads(1000u64, 256u64)
+
+    let w0: u64 = std.sys.Clock.now()
+    let wi: u64 = 0u64
+    let last_out: u64 = 0u64
+    let last_ck: u64 = 0u64
+    while std.sys.Clock.now() - w0 < 120_000_000u64 || wi < 2u64 {
+        let (ob, ck) = match run_one_unary_batch(mut client, payloads.view_of()) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        last_out = ob
+        last_ck = ck
+        wi += 1u64
+    }
+    let avg_ns: u64 = (std.sys.Clock.now() - w0) / wi
+    let avg_nz: u64 = if avg_ns > 0u64 { avg_ns } else { 1u64 }
+    let raw_iters: u64 = 180_000_000u64 / avg_nz
+    let iters: u64 = if raw_iters < 1u64 { 1u64 } else { raw_iters }
+
+    let sample_ns: Vec<u64> = Vec.with_capacity(9u64)
+    for _ in 0u64..9u64 {
+        let t0: u64 = std.sys.Clock.now()
+        for _ in 0u64..iters {
+            let (ob, ck) = match run_one_unary_batch(mut client, payloads.view_of()) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(e),
+            }
+            last_out = ob
+            last_ck = ck
+        }
+        sample_ns.push((std.sys.Clock.now() - t0) / iters)
+    }
+    .Ok(GrpcUnaryBenchResult {
+        input_bytes: 256_000u64,
+        output_bytes: last_out,
+        checksum: last_ck,
+        iters_per_sample: iters,
+        sample_ns: move sample_ns,
+    })
+}

@@ -1,0 +1,108 @@
+/// Independent-oracle unit tests for `bench_vs` (published FNV-1a 64-bit vectors,
+/// hand-computed DOM checksums, checksum-mismatch rejection, and CV noise flagging).
+namespace bench_vs
+
+test "fnv1a64 matches published Fowler-Noll-Vo 64-bit test vectors" {
+    assert fnv1a64(std.bytes.of_str("").view_of()) == 0xcbf29ce484222325u64
+    assert fnv1a64(std.bytes.of_str("a").view_of()) == 0xaf63dc4c8601ec8cu64
+    assert fnv1a64(std.bytes.of_str("foobar").view_of()) == 0x85944171f73967e8u64
+}
+
+test "json_value_checksum and toml_value_checksum match hand-computed formulas" {
+    let j_res = try std.json.Value.parse_bytes(std.bytes.of_str("{\"a\":1,\"b\":[true,false,null,\"hi\"]}").view_of())
+    let .Ok(j) = move j_res else {
+        assert false
+        return
+    }
+    // Object(2 keys): 2*23 = 46
+    // "a"(len 1)*37 + Int(1)+7 = 37 + 8 = 45
+    // "b"(len 1)*37 + List(4): 4*17=68 + true(3) + false(2) + null(1) + "hi"(2*31+13=75) = 37 + 149 = 186
+    // Total = 46 + 45 + 186 = 277
+    assert json_value_checksum(j) == 277u64
+
+    let t_res = try toml.parse_bytes_with(std.bytes.of_str("a = 1\nb = [true, false, \"hi\"]\nd = 2026-12-30T10:00:00Z\n").view_of(), .V1_1)
+    let .Ok(t) = move t_res else {
+        assert false
+        return
+    }
+    // Table(3): 3*23 = 69
+    // "a"*37 + 8 = 45
+    // "b"*37 + Array(3)*17=51 + 3 + 2 + 75 = 37 + 131 = 168
+    // "d"*37 + 19 = 56
+    // Total = 69 + 45 + 168 + 56 = 338
+    assert toml_value_checksum(t) == 338u64
+}
+
+test "shared fixtures parse cleanly under Blood JSON and TOML decoders" {
+    let p64 = build_payload_64k()
+    assert p64.len() > 60_000u64
+    let j_res = try std.json.Value.parse_bytes(std.bytes.of_str(build_payload_8k_json()).view_of())
+    let .Ok(j) = move j_res else {
+        assert false
+        return
+    }
+    assert json_value_checksum(j) > 0u64
+    let t_res = try toml.parse_bytes_with(std.bytes.of_str(build_payload_3k_toml()).view_of(), .V1_1)
+    let .Ok(t) = move t_res else {
+        assert false
+        return
+    }
+    assert toml_value_checksum(t) > 0u64
+}
+
+test "build_comparison_report verifies checksum parity, speedup math, and NOISY CV flag" {
+    let b_ok = BenchRow {
+        workload: "zstd-64k-roundtrip",
+        engine: "blood-std-zstd",
+        lang: "Blood (pure)",
+        input_bytes: 65_536u64,
+        output_bytes: 4_000u64,
+        checksum: 12345u64,
+        samples: 7u64,
+        iters_per_sample: 500u64,
+        median_ns: 100_000u64,
+        p95_ns: 102_000u64,
+        cv_pct_x10: 12u64,
+        rss_kib: 8_192u64,
+        note: "standard",
+    }
+    let e_ok = BenchRow {
+        workload: "zstd-64k-roundtrip",
+        engine: "c-libzstd-L3",
+        lang: "C (libzstd)",
+        input_bytes: 65_536u64,
+        output_bytes: 3_900u64,
+        checksum: 12345u64,
+        samples: 7u64,
+        iters_per_sample: 500u64,
+        median_ns: 200_000u64,
+        p95_ns: 210_000u64,
+        cv_pct_x10: 65u64,
+        rss_kib: 10_240u64,
+        note: "level=3",
+    }
+    let (md1, json1, ok1) = build_comparison_report([b_ok.clone(), e_ok], "test-host", "0.0.27")
+    assert ok1
+    assert md1.contains("**2.00x Blood**")
+    assert md1.contains("NOISY")
+    assert json1.contains("\"all_checksums_match\":true")
+
+    let e_bad = BenchRow {
+        workload: "zstd-64k-roundtrip",
+        engine: "c-libzstd-L3",
+        lang: "C (libzstd)",
+        input_bytes: 65_536u64,
+        output_bytes: 3_900u64,
+        checksum: 99999u64,
+        samples: 7u64,
+        iters_per_sample: 500u64,
+        median_ns: 200_000u64,
+        p95_ns: 210_000u64,
+        cv_pct_x10: 10u64,
+        rss_kib: 10_240u64,
+        note: "level=3",
+    }
+    let (md2, _, ok2) = build_comparison_report([b_ok, e_bad], "test-host", "0.0.27")
+    assert !ok2
+    assert md2.contains("CHECKSUM MISMATCH")
+}

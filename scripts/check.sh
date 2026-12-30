@@ -22,6 +22,7 @@ echo "==> Hygiene: shell syntax, zero Python, 800-line cap on hand-written .bloo
 sh -n scripts/check.sh
 sh -n scripts/run-all.sh
 sh -n scripts/prove-empirical.sh
+sh -n scripts/bench-vs.sh
 
 py_files=$(find . -path './.git' -prune -o -path './target' -prune -o \( -name '*.py' -o -name '*.pyw' -o -name '*.pyi' \) -print)
 if [ -n "$py_files" ]; then
@@ -53,9 +54,11 @@ lint_out=$(blood lint \
     pkg/url_interop/ \
     pkg/compress_interop/ \
     pkg/parquet_interop/ \
+    pkg/bench_vs/ \
     apps/blood-interop/ \
     pkg/grpc_interop/scenarios.blood \
     pkg/grpc_interop/server.blood \
+    pkg/grpc_interop/bench.blood \
     pkg/grpc_interop/grpc_interop_tests.blood)
 printf '%s\n' "$lint_out"
 if [ "$lint_out" != "ok: 0 lint findings" ]; then

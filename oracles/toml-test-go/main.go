@@ -234,10 +234,19 @@ func runSpecVersion(parser tomltest.Parser, version string, parallel int) ([]cas
 }
 
 func main() {
+	benchPath := flag.String("bench", "", "optional path to TOML fixture for BurntSushi/toml benchmark")
 	workerBin := flag.String("worker-bin", "", "path to blood-interop binary implementing `toml-worker`")
 	versionsFlag := flag.String("versions", "1.0.0,1.1.0", "comma-separated TOML spec versions to test")
 	parallel := flag.Int("parallel", 4, "number of persistent worker processes")
 	flag.Parse()
+
+	if *benchPath != "" {
+		if err := runBurntSushiBench(*benchPath); err != nil {
+			fmt.Fprintf(os.Stderr, "bench error: %v\n", err)
+			os.Exit(2)
+		}
+		return
+	}
 
 	if *workerBin == "" {
 		fmt.Fprintln(os.Stderr, "error: --worker-bin is required")

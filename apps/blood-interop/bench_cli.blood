@@ -1,0 +1,133 @@
+/// CLI subcommands for fair Blood vs External head-to-head benchmarks
+/// (`bench-fixtures`, `bench-blood`, `bench-grpc-blood`, `bench-report`).
+namespace blood_interop
+
+priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
+    let parts = addr.split(":")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let port_u64 = std.num.parse_u64(parts[1u64]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+    .Some((parts[0u64].clone(), port_u64.to_u16()))
+}
+
+pub fn run_bench_fixtures(args: Args) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    bench_vs.write_fixtures(args.bench_dir)?
+    std.sys.Stdio.write_out("ok: wrote shared bench fixtures to ${args.bench_dir}\n")?
+    0u8
+}
+
+pub fn run_bench_blood(args: Args) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let p64 = std.sys.Fs.read("${args.bench_dir}/payload-64k.bin")?
+    let p8j = std.sys.Fs.read("${args.bench_dir}/payload-8k.json")?
+    let p3t = std.sys.Fs.read("${args.bench_dir}/payload-3k.toml")?
+
+    let rows: Vec<bench_vs.BenchRow> = []
+    rows.push(bench_vs.bench_zstd_64k(p64.view_of()))
+    rows.push(bench_vs.bench_lz4_64k(p64.view_of()))
+    rows.push(bench_vs.bench_gzip_64k(p64.view_of()))
+    rows.push(bench_vs.bench_xz_64k(p64.view_of()))
+    rows.push(bench_vs.bench_json_8k(p8j.view_of()))
+    rows.push(bench_vs.bench_toml_3k(p3t.view_of()))
+    match bench_vs.bench_commonmark_652(args.cm_spec_json) {
+        .Ok(r) => rows.push(move r),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: commonmark bench failed: ${e}")
+            return 2u8
+        }
+    }
+    rows.push(bench_vs.bench_parquet_4096())
+    rows.push(bench_vs.bench_arrow_4096())
+
+    std.sys.Stdio.write_out(std.json.encode(rows))?
+    std.sys.Stdio.write_out("\n")?
+    0u8
+}
+
+pub fn run_bench_grpc_blood(args: Args) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let .Some((host, port)) = parse_host_port(args.grpc_target) else {
+        std.sys.Stdio.eprintln("error: --grpc-target must be host:port (got '${args.grpc_target}')")
+        return 2u8
+    }
+    let res = provide { http.LiteralLookup, tls.Disabled } {
+        grpc_interop.run_unary_1000_bench(host, port)
+    }
+    let stats = match move res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: grpc blood bench failed: ${e}")
+            return 2u8
+        }
+    }
+    let sum = bench_vs.summarize_samples(stats.sample_ns.view_of())
+    let row = bench_vs.BenchRow {
+        workload: args.bench_workload.clone(),
+        engine: "blood-pkg-grpc",
+        lang: "Blood (pure)",
+        input_bytes: stats.input_bytes,
+        output_bytes: stats.output_bytes,
+        checksum: stats.checksum,
+        samples: stats.sample_ns.len(),
+        iters_per_sample: stats.iters_per_sample,
+        median_ns: sum.median_ns,
+        p95_ns: sum.p95_ns,
+        cv_pct_x10: sum.cv_pct_x10,
+        rss_kib: bench_vs.read_vm_hwm_kib(),
+        note: "1000 seq 256B unary Echo RPCs over warm h2c",
+    }
+    let rows: Vec<bench_vs.BenchRow> = [move row]
+    std.sys.Stdio.write_out(std.json.encode(rows))?
+    std.sys.Stdio.write_out("\n")?
+    0u8
+}
+
+pub fn run_bench_report(args: Args) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let all_rows: Vec<bench_vs.BenchRow> = []
+    for raw_path in args.bench_inputs.split(",") {
+        let p = raw_path.trim()
+        if p.len() == 0u64 {
+            continue
+        }
+        let content = std.sys.Fs.read(p)?.into_str_lossy()
+        let decoded = std.json.decode<Vec<bench_vs.BenchRow>>(content) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: failed to decode ${p}: ${err}")
+                return 2u8
+            }
+        }
+        for r in decoded {
+            all_rows.push(r.clone())
+        }
+    }
+    let (md, json_out, all_ok) = bench_vs.build_comparison_report(
+        all_rows.view_of(),
+        args.host_info,
+        args.blood_version,
+    )
+    if args.bench_md.len() > 0u64 {
+        std.sys.write_text(args.bench_md, md)?
+    }
+    if args.bench_json.len() > 0u64 {
+        std.sys.write_text(args.bench_json, json_out)?
+    }
+    std.sys.Stdio.write_out(md)?
+    if all_ok { 0u8 } else { 1u8 }
+}

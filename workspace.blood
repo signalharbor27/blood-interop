@@ -13,6 +13,7 @@ Workspace {
         "pkg/url_interop",
         "pkg/compress_interop",
         "pkg/parquet_interop",
+        "pkg/bench_vs",
         "apps/blood-interop",
     ]
     grants: [

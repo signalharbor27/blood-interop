@@ -1,4 +1,5 @@
 mod arrow_ops;
+mod bench;
 mod parquet_ops;
 mod protocol;
 
@@ -85,6 +86,13 @@ fn handle_request(req: Request) -> Response {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--bench") {
+        if let Err(e) = bench::run_all_benches() {
+            eprintln!("bench error: {e}");
+            std::process::exit(2);
+        }
+        return;
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();

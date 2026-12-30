@@ -192,10 +192,19 @@ func truncate(s string, max int) string {
 }
 
 func main() {
+	benchPath := flag.String("bench", "", "optional path to JSON fixture for Go encoding/json benchmark")
 	decoder := flag.String("decoder", "", "path to Blood CLI binary")
 	decoderArg := flag.String("decoder-arg", "json-worker", "subcommand passed to Blood CLI")
 	workers := flag.Int("workers", 4, "number of persistent worker processes")
 	flag.Parse()
+
+	if *benchPath != "" {
+		if err := runGoJSONBench(*benchPath); err != nil {
+			fmt.Fprintf(os.Stderr, "bench error: %v\n", err)
+			os.Exit(2)
+		}
+		return
+	}
 
 	if *decoder == "" {
 		fmt.Fprintln(os.Stderr, "error: --decoder is required")
