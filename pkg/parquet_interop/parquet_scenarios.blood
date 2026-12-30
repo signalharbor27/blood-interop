@@ -713,6 +713,8 @@ pub fn run_parquet_suite(
     cases.push(case_nulls_empty_multirg(mut worker))
     cases.push(case_statistics_parity(mut worker))
     cases.push(case_reader_vs_parquet_rs(mut worker))
+    cases.push(case_reader_pruning_matrix(mut worker))
+    cases.push(case_parquet_negative_bounds())
     cases.push(case_parquet_diff_fuzz(mut worker, bin_path, seed, trials))
     interop.SuiteReport.from_cases(meta, move cases)
 }

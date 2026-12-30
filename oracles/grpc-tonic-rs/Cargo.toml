@@ -1,0 +1,22 @@
+[package]
+name = "grpc-tonic-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pinned Rust tonic/hyper/h2 cleartext h2c gRPC interop oracle for blood-interop"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+futures-core = "0.3"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "=0.14.11", features = ["transport", "gzip", "deflate", "zstd"] }
+tonic-prost = "=0.14.11"
+tower = "0.5"
+zstd = "0.14"

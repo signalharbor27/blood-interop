@@ -1,0 +1,77 @@
+/// Unit tests for `MultiSuiteScoreboard` scoped redaction, JSON encoding, and Markdown escaping.
+namespace interop
+
+test "scoreboard_redacts_all_suites_and_picks_worst_exit_code" {
+    let m1 = SuiteMeta { suite: "s1", blood_version: "0.0.27", oracle_name: "o1", oracle_version: "1.0" }
+    let r1 = SuiteReport.from_cases(m1, [
+        CaseResult.pass("ok-1", "clean", "o1@1.0"),
+        CaseResult.spec_ambiguous("amb-1", "SECRET_AMB", "o1@1.0"),
+    ])
+    let m2 = SuiteMeta { suite: "s2", blood_version: "0.0.27", oracle_name: "o2", oracle_version: "2.0" }
+    let r2 = SuiteReport.from_cases(m2, [
+        CaseResult.divergence("div-1", "SECRET_DIV", "o2@2.0"),
+    ])
+    let raw = MultiSuiteScoreboard.new("0.0.27", [move r1, move r2])
+    assert(raw.exit_code() == 1u8)
+
+    let empty_clear: Vec<str> = []
+    let pub_board = raw.redact_for_public(empty_clear.view_of())
+    let md = pub_board.to_markdown()
+    let js = pub_board.to_json()
+    assert(!md.contains("SECRET_AMB"))
+    assert(!md.contains("SECRET_DIV"))
+    assert(!js.contains("SECRET_AMB"))
+    assert(!js.contains("SECRET_DIV"))
+    assert(md.contains("**1/3**"))
+}
+
+test "scoreboard_scopes_clearance_to_suite_and_oracle_for_duplicate_case_ids" {
+    let m_go = SuiteMeta { suite: "grpc-h2c-client", blood_version: "0.0.27", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
+    let r_go = SuiteReport.from_cases(m_go, [
+        CaseResult.divergence("dup-case", "GO_SECRET_DETAIL", "GO_REF"),
+    ])
+    let m_rs = SuiteMeta { suite: "grpc-h2c-client", blood_version: "0.0.27", oracle_name: "tonic-rs", oracle_version: "0.14.11" }
+    let r_rs = SuiteReport.from_cases(m_rs, [
+        CaseResult.divergence("dup-case", "TONIC_SECRET_DETAIL", "TONIC_REF"),
+    ])
+    let raw = MultiSuiteScoreboard.new("0.0.27", [move r_go, move r_rs])
+
+    // Bare case id must clear NEITHER oracle in multi-suite mode.
+    let bare: Vec<str> = ["dup-case"]
+    let pub_bare = raw.redact_for_public(bare.view_of())
+    let js_bare = pub_bare.to_json()
+    assert(!js_bare.contains("GO_SECRET_DETAIL"))
+    assert(!js_bare.contains("TONIC_SECRET_DETAIL"))
+    assert(pub_bare.suites[0].counts.withheld == 1u64)
+    assert(pub_bare.suites[1].counts.withheld == 1u64)
+
+    // Qualified suite:oracle:case_id clears ONLY grpc-go, leaving tonic-rs withheld.
+    let scoped: Vec<str> = ["grpc-h2c-client:grpc-go:dup-case"]
+    let pub_scoped = raw.redact_for_public(scoped.view_of())
+    let js_scoped = pub_scoped.to_json()
+    assert(js_scoped.contains("GO_SECRET_DETAIL"))
+    assert(!js_scoped.contains("TONIC_SECRET_DETAIL"))
+    assert(!js_scoped.contains("TONIC_REF"))
+    assert(pub_scoped.suites[0].counts.diverged == 1u64)
+    assert(pub_scoped.suites[1].counts.withheld == 1u64)
+}
+
+test "scoreboard_encodes_json_quotes_and_escapes_markdown_cells" {
+    let m = SuiteMeta {
+        suite: "s|pipe\nline",
+        blood_version: "0.0.27\"quoted",
+        oracle_name: "orc|1",
+        oracle_version: "v1\n2",
+    }
+    let r = SuiteReport.from_cases(m, [CaseResult.pass("ok", "ok", "ref")])
+    let board = MultiSuiteScoreboard.new("0.0.27\"quoted", [move r])
+
+    let js = board.to_json()
+    // Valid JSON must escape embedded quotes and newlines so decode succeeds.
+    assert(js.contains("0.0.27\\\"quoted"))
+    let _parsed = std.json.decode<std.json.Value>(js)?
+
+    let md = board.to_markdown()
+    assert(md.contains("s\\|pipe line"))
+    assert(md.contains("orc\\|1@v1 2"))
+}

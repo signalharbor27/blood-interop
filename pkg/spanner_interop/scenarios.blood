@@ -1,0 +1,361 @@
+/// Pure-Blood gRPC cleartext `h2c` interop suite against Google's C++ `grpc++`
+/// Cloud Spanner Emulator (`v1.5.50`).
+namespace spanner_interop
+
+priv fn spanner_opts(resource_prefix: str, timeout_ms: u64, use_gzip: bool) -> Result<grpc.CallOptions, grpc.Status> {
+    let md = grpc.Metadata.new()
+    try {
+        md.append("google-cloud-resource-prefix", resource_prefix)?
+        md.append("x-goog-api-client", "blood-interop/0.0.27")?
+        let comp = if use_gzip { grpc.Compression.Gzip } else { grpc.Compression.Identity }
+        .Ok(grpc.CallOptions.default()
+            .with_timeout_ms(timeout_ms)
+            .with_compression(comp)
+            .with_metadata(move md))
+    } catch {
+        st => .Err(st),
+    }
+}
+
+priv fn call_opts_or_fail(resource_prefix: str, timeout_ms: u64, use_gzip: bool) -> grpc.CallOptions {
+    match spanner_opts(resource_prefix, timeout_ms, use_gzip) {
+        .Ok(o) => o,
+        .Err(_) => grpc.CallOptions.default().with_timeout_ms(timeout_ms),
+    }
+}
+
+priv fn case_admin_create(
+    mut ch: grpc.Channel,
+    oracle_ref: str,
+) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "spanner-create-instance-db"
+    let inst_req = encode_create_instance("interop-proj", "interop-inst")
+    let inst_res: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail("projects/interop-proj", 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.admin.instance.v1.InstanceAdmin/CreateInstance", inst_req.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    match move inst_res {
+        .Ok(_) => (),
+        .Err(st) => {
+            if st.code != grpc.Code.AlreadyExists {
+                return interop.CaseResult.divergence(id, "CreateInstance failed (${st.code}): ${st.message}", oracle_ref)
+            }
+        }
+    }
+
+    // Re-creating the same instance must return C++ grpc++ AlreadyExists.
+    let dup_res: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail("projects/interop-proj", 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.admin.instance.v1.InstanceAdmin/CreateInstance", inst_req.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    match move dup_res {
+        .Ok(_) => return interop.CaseResult.divergence(id, "duplicate CreateInstance unexpectedly succeeded", oracle_ref),
+        .Err(st) => {
+            if st.code != grpc.Code.AlreadyExists {
+                return interop.CaseResult.divergence(id, "expected AlreadyExists on duplicate CreateInstance, got ${st.code}: ${st.message}", oracle_ref)
+            }
+        }
+    }
+
+    let ddl: Vec<str> = [
+        "CREATE TABLE items (id INT64 NOT NULL, label STRING(MAX) NOT NULL) PRIMARY KEY (id)",
+    ]
+    let db_req = encode_create_database("interop-proj", "interop-inst", "interop-db", ddl.view_of())
+    let db_res: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail("projects/interop-proj/instances/interop-inst", 30_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.admin.database.v1.DatabaseAdmin/CreateDatabase", db_req.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    match move db_res {
+        .Ok(_) => interop.CaseResult.pass(id, "CreateInstance + AlreadyExists + CreateDatabase DDL succeeded over C++ grpc++", oracle_ref),
+        .Err(st) => {
+            if st.code == grpc.Code.AlreadyExists {
+                interop.CaseResult.pass(id, "CreateInstance + CreateDatabase idempotent over C++ grpc++", oracle_ref)
+            } else {
+                interop.CaseResult.divergence(id, "CreateDatabase failed (${st.code}): ${st.message}", oracle_ref)
+            }
+        }
+    }
+}
+
+priv fn case_session_select1(
+    mut ch: grpc.Channel,
+    db_resource: str,
+    oracle_ref: str,
+) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "spanner-session-select1"
+    let sreq = encode_create_session(db_resource)
+    let sres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/CreateSession", sreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let session = match move sres {
+        .Ok(rep) => match extract_str_field(rep.payload.view_of(), 1u64) {
+            .Some(s) => s,
+            .None => return interop.CaseResult.divergence(id, "CreateSession returned empty/invalid session name", oracle_ref),
+        },
+        .Err(st) => return interop.CaseResult.divergence(id, "CreateSession failed (${st.code}): ${st.message}", oracle_ref),
+    }
+    if session.len() == 0u64 {
+        return interop.CaseResult.divergence(id, "CreateSession returned empty session name", oracle_ref)
+    }
+
+    let empty_tx: Vec<u8> = []
+    let qreq = encode_execute_sql(session, "SELECT 'blood-spanner-ok', CAST(42 AS STRING)", empty_tx.view_of(), 0u64)
+    let qres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/ExecuteSql", qreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let vals = match move qres {
+        .Ok(rep) => decode_result_strings(rep.payload.view_of()),
+        .Err(st) => return interop.CaseResult.divergence(id, "ExecuteSql failed (${st.code}): ${st.message}", oracle_ref),
+    }
+
+    let dreq = encode_delete_session(session)
+    let dres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/DeleteSession", dreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    match move dres {
+        .Ok(_) => (),
+        .Err(st) => return interop.CaseResult.divergence(id, "DeleteSession failed (${st.code}): ${st.message}", oracle_ref),
+    }
+
+    if vals.len() == 2u64 && vals[0] == "blood-spanner-ok" && vals[1] == "42" {
+        interop.CaseResult.pass(id, "CreateSession + ExecuteSql(['blood-spanner-ok', '42']) + DeleteSession matched", oracle_ref)
+    } else {
+        interop.CaseResult.divergence(id, "unexpected SELECT result count=${vals.len()}", oracle_ref)
+    }
+}
+
+priv fn case_tx_commit_streaming_read(
+    mut ch: grpc.Channel,
+    db_resource: str,
+    oracle_ref: str,
+) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "spanner-tx-dml-streaming-read"
+    let sreq = encode_create_session(db_resource)
+    let sres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/CreateSession", sreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let session = match move sres {
+        .Ok(rep) => match extract_str_field(rep.payload.view_of(), 1u64) {
+            .Some(s) => s,
+            .None => return interop.CaseResult.divergence(id, "CreateSession returned empty/invalid session name", oracle_ref),
+        },
+        .Err(st) => return interop.CaseResult.divergence(id, "CreateSession failed (${st.code}): ${st.message}", oracle_ref),
+    }
+
+    let breq = encode_begin_rw_tx(session)
+    let bres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/BeginTransaction", breq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let txn_id = match move bres {
+        .Ok(rep) => extract_bytes_field(rep.payload.view_of(), 1u64),
+        .Err(st) => return interop.CaseResult.divergence(id, "BeginTransaction failed (${st.code}): ${st.message}", oracle_ref),
+    }
+    if txn_id.len() == 0u64 {
+        return interop.CaseResult.divergence(id, "BeginTransaction returned empty id", oracle_ref)
+    }
+
+    let ins_req = encode_execute_sql(
+        session,
+        "INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')",
+        txn_id.view_of(),
+        1u64,
+    )
+    let ins_res: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, true)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/ExecuteSql", ins_req.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    match move ins_res {
+        .Ok(_) => (),
+        .Err(st) => return interop.CaseResult.divergence(id, "DML INSERT failed (${st.code}): ${st.message}", oracle_ref),
+    }
+
+    let creq = encode_commit_tx(session, txn_id.view_of())
+    let cres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/Commit", creq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    match move cres {
+        .Ok(_) => (),
+        .Err(st) => return interop.CaseResult.divergence(id, "Commit failed (${st.code}): ${st.message}", oracle_ref),
+    }
+
+    // Stream committed rows back using ExecuteStreamingSql + gzip compression.
+    let empty_tx: Vec<u8> = []
+    let rreq = encode_execute_sql(session, "SELECT label FROM items ORDER BY id", empty_tx.view_of(), 0u64)
+    let recv_res: Result<grpc.CallReceiver, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, true)
+        .Ok(grpc.Channel.server_stream(mut ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", rreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let recv = match move recv_res {
+        .Ok(r) => r,
+        .Err(st) => return interop.CaseResult.divergence(id, "ExecuteStreamingSql open failed (${st.code}): ${st.message}", oracle_ref),
+    }
+
+    let labels: Vec<str> = []
+    loop {
+        let next_res: Result<Option<Vec<u8>>, grpc.Status> = try {
+            .Ok(grpc.Channel.recv(mut ch, recv)?)
+        } catch {
+            st => .Err(st),
+        }
+        match move next_res {
+            .Ok(.Some(chunk)) => {
+                for s in decode_result_strings(chunk.view_of()) {
+                    labels.push(s.clone())
+                }
+            }
+            .Ok(.None) => break (),
+            .Err(st) => {
+                grpc.Channel.release(mut ch, recv)
+                return interop.CaseResult.divergence(id, "ExecuteStreamingSql recv failed (${st.code}): ${st.message}", oracle_ref)
+            }
+        }
+    }
+    grpc.Channel.release(mut ch, recv)
+
+    let dreq = encode_delete_session(session)
+    let _del: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 10_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/DeleteSession", dreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+
+    if labels.len() == 3u64 && labels[0] == "alpha" && labels[1] == "beta" && labels[2] == "gamma" {
+        interop.CaseResult.pass(id, "BeginTransaction + gzip DML INSERT + Commit + gzip ExecuteStreamingSql(['alpha','beta','gamma']) matched", oracle_ref)
+    } else {
+        interop.CaseResult.divergence(id, "expected ['alpha','beta','gamma'], got count=${labels.len()}", oracle_ref)
+    }
+}
+
+priv fn case_cpp_grpc_error_status(
+    mut ch: grpc.Channel,
+    db_resource: str,
+    oracle_ref: str,
+) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "spanner-cpp-grpc-error-status"
+    let empty_tx: Vec<u8> = []
+    let bad_session = "${db_resource}/sessions/does-not-exist"
+    let bad_req = encode_execute_sql(bad_session, "SELECT 1", empty_tx.view_of(), 0u64)
+    let bad_res: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 10_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/ExecuteSql", bad_req.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let got_not_found = match move bad_res {
+        .Ok(_) => return interop.CaseResult.divergence(id, "ExecuteSql on nonexistent session unexpectedly succeeded", oracle_ref),
+        .Err(st) => st.code == grpc.Code.NotFound && st.message.len() > 0u64,
+    }
+    if !got_not_found {
+        return interop.CaseResult.divergence(id, "expected NotFound with C++ error message on nonexistent session", oracle_ref)
+    }
+
+    // Verify same HTTP/2 channel remains healthy after C++ grpc++ Trailers-Only NotFound error.
+    let sreq = encode_create_session(db_resource)
+    let sres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 10_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/CreateSession", sreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    match move sres {
+        .Ok(rep) => {
+            let .Some(sname) = extract_str_field(rep.payload.view_of(), 1u64) else {
+                return interop.CaseResult.divergence(id, "follow-up CreateSession returned empty/invalid name", oracle_ref)
+            }
+            let dreq = encode_delete_session(sname)
+            let _del: Result<grpc.UnaryReply, grpc.Status> = try {
+                let opts = call_opts_or_fail(db_resource, 10_000u64, false)
+                .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/DeleteSession", dreq.view_of(), move opts)?)
+            } catch {
+                st => .Err(st),
+            }
+            interop.CaseResult.pass(id, "C++ grpc++ NotFound status decoded cleanly and H2 channel stayed reusable", oracle_ref)
+        }
+        .Err(st) => interop.CaseResult.divergence(id, "channel unusable after NotFound (${st.code}): ${st.message}", oracle_ref),
+    }
+}
+
+/// Runs the Cloud Spanner C++ `grpc++` conformance suite against `host:port`.
+pub fn run_spanner_suite(host: str, port: u16, meta: interop.SuiteMeta) -> interop.SuiteReport
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, tls.Tls }
+{
+    let oracle_ref = "${meta.oracle_name}@${meta.oracle_version}"
+    let cfg_res: Result<grpc.ChannelConfig, grpc.Status> = try {
+        .Ok(grpc.ChannelConfig.cleartext(host, port)?
+            .with_private_ips()
+            .with_connect_timeout_ms(5_000u64)
+            .with_default_timeout_ms(30_000u64))
+    } catch {
+        st => .Err(st),
+    }
+    let cfg = match move cfg_res {
+        .Ok(c) => c,
+        .Err(st) => {
+            let cases: Vec<interop.CaseResult> = [
+                interop.CaseResult.oracle_bug("spanner-connect", "ChannelConfig failed: ${st.message}", oracle_ref),
+            ]
+            return interop.SuiteReport.from_cases(meta, move cases)
+        }
+    }
+    let ch_res: Result<grpc.Channel, grpc.Status> = try {
+        .Ok(grpc.Channel.open(move cfg)?)
+    } catch {
+        st => .Err(st),
+    }
+    let ch = match move ch_res {
+        .Ok(c) => c,
+        .Err(st) => {
+            let cases: Vec<interop.CaseResult> = [
+                interop.CaseResult.oracle_bug("spanner-connect", "Channel.open failed: ${st.message}", oracle_ref),
+            ]
+            return interop.SuiteReport.from_cases(meta, move cases)
+        }
+    }
+    defer grpc.Channel.close(move ch)
+
+    let db_resource = "projects/interop-proj/instances/interop-inst/databases/interop-db"
+    let cases: Vec<interop.CaseResult> = [
+        case_admin_create(mut ch, oracle_ref),
+        case_session_select1(mut ch, db_resource, oracle_ref),
+        case_tx_commit_streaming_read(mut ch, db_resource, oracle_ref),
+        case_cpp_grpc_error_status(mut ch, db_resource, oracle_ref),
+    ]
+    interop.SuiteReport.from_cases(meta, move cases)
+}

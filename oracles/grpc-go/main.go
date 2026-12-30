@@ -84,17 +84,21 @@ const (
 )
 
 type serverImpl struct {
-	wireCancelResets *atomic.Uint64
+	wireCancelResets  *atomic.Uint64
+	lastRespWireFlag  *atomic.Uint64
+	lastRespWireBytes *atomic.Uint64
 }
 
-// h2CancelInspectConn passively parses inbound client HTTP/2 frames on a TCP connection and
-// increments `cancelResets` only when an actual RFC 9113 RST_STREAM frame (type 0x03, len 4)
-// carries error code CANCEL (0x08).
+// h2CancelInspectConn passively parses inbound client HTTP/2 frames for RST_STREAM(CANCEL)
+// and outbound server HTTP/2 DATA frames for the 5-byte gRPC envelope compression flag/length.
 type h2CancelInspectConn struct {
 	net.Conn
-	cancelResets *atomic.Uint64
-	buf          []byte
-	prefaceDone  bool
+	cancelResets      *atomic.Uint64
+	lastRespWireFlag  *atomic.Uint64
+	lastRespWireBytes *atomic.Uint64
+	buf               []byte
+	prefaceDone       bool
+	outBuf            []byte
 }
 
 var h2ClientPreface = []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -134,9 +138,36 @@ func (c *h2CancelInspectConn) scanFrames() {
 	}
 }
 
+func (c *h2CancelInspectConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.outBuf = append(c.outBuf, p[:n]...)
+		c.scanOutFrames()
+	}
+	return n, err
+}
+
+func (c *h2CancelInspectConn) scanOutFrames() {
+	for len(c.outBuf) >= 9 {
+		frameLen := int(c.outBuf[0])<<16 | int(c.outBuf[1])<<8 | int(c.outBuf[2])
+		if len(c.outBuf) < 9+frameLen {
+			return
+		}
+		frameType := c.outBuf[3]
+		if frameType == 0x00 && frameLen >= 5 {
+			c.lastRespWireFlag.Store(uint64(c.outBuf[9]))
+			msgLen := binary.BigEndian.Uint32(c.outBuf[10:14])
+			c.lastRespWireBytes.Store(uint64(msgLen))
+		}
+		c.outBuf = c.outBuf[9+frameLen:]
+	}
+}
+
 type h2CancelInspectListener struct {
 	net.Listener
-	cancelResets *atomic.Uint64
+	cancelResets      *atomic.Uint64
+	lastRespWireFlag  *atomic.Uint64
+	lastRespWireBytes *atomic.Uint64
 }
 
 func (l *h2CancelInspectListener) Accept() (net.Conn, error) {
@@ -144,7 +175,12 @@ func (l *h2CancelInspectListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &h2CancelInspectConn{Conn: c, cancelResets: l.cancelResets}, nil
+	return &h2CancelInspectConn{
+		Conn:              c,
+		cancelResets:      l.cancelResets,
+		lastRespWireFlag:  l.lastRespWireFlag,
+		lastRespWireBytes: l.lastRespWireBytes,
+	}, nil
 }
 
 func fnv1aUpdate(h uint64, data []byte) uint64 {
@@ -231,7 +267,11 @@ func (s *serverImpl) Unary(ctx context.Context, req *dynamicpb.Message) (*dynami
 		}
 	}
 
-	hdr := metadata.Pairs("x-echo-init", "ok")
+	hdr := metadata.Pairs(
+		"x-echo-init", "ok",
+		"x-prev-resp-wire-flag", fmt.Sprintf("%d", s.lastRespWireFlag.Load()),
+		"x-prev-resp-wire-bytes", fmt.Sprintf("%d", s.lastRespWireBytes.Load()),
+	)
 	if ascii != "" {
 		hdr.Append("x-interop-ascii", ascii)
 	}
@@ -461,9 +501,13 @@ var serviceDesc = grpc.ServiceDesc{
 	Metadata: "interop/v1/interop.proto",
 }
 
-func newOracleServer(wireCancelResets *atomic.Uint64) *grpc.Server {
+func newOracleServer(wireCancelResets, lastRespWireFlag, lastRespWireBytes *atomic.Uint64) *grpc.Server {
 	srv := grpc.NewServer(grpc.StatsHandler(compressionStatsHandler{}))
-	srv.RegisterService(&serviceDesc, &serverImpl{wireCancelResets: wireCancelResets})
+	srv.RegisterService(&serviceDesc, &serverImpl{
+		wireCancelResets:  wireCancelResets,
+		lastRespWireFlag:  lastRespWireFlag,
+		lastRespWireBytes: lastRespWireBytes,
+	})
 	return srv
 }
 
@@ -485,7 +529,12 @@ func main() {
 	watchStdin := flag.Bool("watch-stdin", false, "exit immediately when stdin closes (parent death / SIGINT reaper)")
 	clientMode := flag.Bool("client", false, "run grpc-go client suite against --target instead of serving")
 	target := flag.String("target", "", "host:port target for --client mode")
+	superviseSpannerBin := flag.String("supervise-spanner", "", "supervise Cloud Spanner Emulator binary with port 0 readiness and SIGINT/stdin-EOF reaping")
 	flag.Parse()
+
+	if *superviseSpannerBin != "" {
+		os.Exit(superviseSpanner(*superviseSpannerBin, *watchStdin))
+	}
 
 	if *clientMode {
 		if *target == "" {
@@ -502,8 +551,15 @@ func main() {
 	}
 	tcpAddr := lis.Addr().(*net.TCPAddr)
 	var wireCancelResets atomic.Uint64
-	inspectLis := &h2CancelInspectListener{Listener: lis, cancelResets: &wireCancelResets}
-	srv := newOracleServer(&wireCancelResets)
+	var lastRespWireFlag atomic.Uint64
+	var lastRespWireBytes atomic.Uint64
+	inspectLis := &h2CancelInspectListener{
+		Listener:          lis,
+		cancelResets:      &wireCancelResets,
+		lastRespWireFlag:  &lastRespWireFlag,
+		lastRespWireBytes: &lastRespWireBytes,
+	}
+	srv := newOracleServer(&wireCancelResets, &lastRespWireFlag, &lastRespWireBytes)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

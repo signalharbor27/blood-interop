@@ -3,4 +3,7 @@ Package {
     name: "interop"
     src: "."
     caps: []
+    deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
 }

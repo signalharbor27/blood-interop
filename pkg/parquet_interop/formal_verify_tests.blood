@@ -1,0 +1,538 @@
+/// Formal verification suite (`pkg/verify`) for `parquet_interop`'s two critical
+/// runtime protocols:
+/// 1. `OracleWorkerProtocolModel`: models synchronous framing faults observed during
+///    `OracleWorker.call_json` (timeout, EOF, trailing bytes buffered alongside a reply,
+///    and missing operation payload; assumes the oracle emits no unsolicited asynchronous
+///    frames after an OK reply). Proves `OracleWorker.broken` latches monotonically so
+///    observed faults never shift a subsequent RPC (`explore` + `liveness` + `breaks`).
+/// 2. `ShrinkColdConfirmModel`: proves `diff_fuzz`'s shrink + fresh-worker cold replay
+///    preserves exact `MismatchInfo.kind`, halts on `TransportErr`, and rejects
+///    `cold_confirmed` after `ColdPass`, `ColdDifferentKind`, or `ColdTransportErr`
+///    (`explore` + `liveness` + `breaks`).
+namespace parquet_interop
+
+// ===========================================================================
+// 1. Formal Model: OracleWorker Framing & Retirement Protocol (`worker.blood`)
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct WorkerState {
+    pub broken: bool,
+    pub stale_queued: bool,     // late reply or trailing bytes sitting in stdout pipe
+    pub stale_consumed: bool,   // fatal protocol desync: a follow-up call read stale bytes
+    pub rpc_count: u8,          // bounded to 3 RPCs for exhaustive exploration
+    pub closed: bool,
+}
+
+@derive(Copy, Eq)
+priv enum WorkerAct {
+    RpcOk,
+    RpcTimeout,
+    RpcTrailingBytes,
+    RpcMissingPayload,
+    RpcEof,
+    Close,
+    DoneStutter,
+}
+
+@derive(Copy, Eq)
+priv enum WorkerPred {
+    Terminated,
+}
+
+@derive(Copy, Eq)
+priv enum WorkerLaw {
+    Finish,
+}
+
+@derive(Copy)
+priv struct OracleWorkerProtocolModel {
+    pub bug_keep_healthy_on_trailing: bool = false,
+    pub bug_keep_healthy_on_timeout: bool = false,
+    pub bug_clear_broken_on_retry: bool = false,
+}
+
+impl verify.Model<WorkerState, WorkerAct> for OracleWorkerProtocolModel {
+    fn init(_m: Self, mut out: Vec<WorkerState>) {
+        out.push(WorkerState {
+            broken: false,
+            stale_queued: false,
+            stale_consumed: false,
+            rpc_count: 0u8,
+            closed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: WorkerState, mut out: Vec<WorkerAct>) {
+        if s.closed {
+            out.push(.DoneStutter)
+            return
+        }
+        if s.rpc_count < 3u8 {
+            out.push(.RpcOk)
+            out.push(.RpcTimeout)
+            out.push(.RpcTrailingBytes)
+            out.push(.RpcMissingPayload)
+            out.push(.RpcEof)
+        }
+        out.push(.Close)
+    }
+
+    fn step(m: Self, s: WorkerState, a: WorkerAct) -> Option<WorkerState> {
+        if s.closed {
+            return match a {
+                .DoneStutter => .Some(s),
+                _ => .None,
+            }
+        }
+        match a {
+            .DoneStutter => .None,
+            .Close => .Some(WorkerState {
+                broken: s.broken,
+                stale_queued: s.stale_queued,
+                stale_consumed: s.stale_consumed,
+                rpc_count: s.rpc_count,
+                closed: true,
+            }),
+            .RpcOk => {
+                if s.rpc_count >= 3u8 { return .None }
+                if s.broken && !m.bug_clear_broken_on_retry {
+                    // Healthy guard in call_json rejects immediately without touching pipe.
+                    return .Some(WorkerState {
+                        broken: true,
+                        stale_queued: s.stale_queued,
+                        stale_consumed: s.stale_consumed,
+                        rpc_count: s.rpc_count + 1u8,
+                        closed: false,
+                    })
+                }
+                .Some(WorkerState {
+                    broken: false,
+                    stale_queued: false,
+                    stale_consumed: s.stale_consumed || s.stale_queued,
+                    rpc_count: s.rpc_count + 1u8,
+                    closed: false,
+                })
+            }
+            .RpcTimeout => {
+                if s.rpc_count >= 3u8 { return .None }
+                if s.broken {
+                    return .Some(WorkerState {
+                        broken: true,
+                        stale_queued: s.stale_queued,
+                        stale_consumed: s.stale_consumed,
+                        rpc_count: s.rpc_count + 1u8,
+                        closed: false,
+                    })
+                }
+                .Some(WorkerState {
+                    broken: !m.bug_keep_healthy_on_timeout,
+                    stale_queued: true,
+                    stale_consumed: s.stale_consumed || s.stale_queued,
+                    rpc_count: s.rpc_count + 1u8,
+                    closed: false,
+                })
+            }
+            .RpcTrailingBytes => {
+                if s.rpc_count >= 3u8 { return .None }
+                if s.broken {
+                    return .Some(WorkerState {
+                        broken: true,
+                        stale_queued: s.stale_queued,
+                        stale_consumed: s.stale_consumed,
+                        rpc_count: s.rpc_count + 1u8,
+                        closed: false,
+                    })
+                }
+                .Some(WorkerState {
+                    broken: !m.bug_keep_healthy_on_trailing,
+                    stale_queued: true,
+                    stale_consumed: s.stale_consumed || s.stale_queued,
+                    rpc_count: s.rpc_count + 1u8,
+                    closed: false,
+                })
+            }
+            .RpcMissingPayload | .RpcEof => {
+                if s.rpc_count >= 3u8 { return .None }
+                .Some(WorkerState {
+                    broken: true,
+                    stale_queued: s.stale_queued,
+                    stale_consumed: s.stale_consumed || (!s.broken && s.stale_queued),
+                    rpc_count: s.rpc_count + 1u8,
+                    closed: false,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: WorkerState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_consumed {
+            broken.push(verify.FailureId.invariant("no_stale_frame_consumption", .Custom("desync_read")))
+        }
+        if s.stale_queued && !s.broken && !s.closed {
+            broken.push(verify.FailureId.invariant("stale_pipe_must_retire_worker", .Custom("unretired_stale")))
+        }
+    }
+}
+
+impl verify.Named<WorkerAct> for OracleWorkerProtocolModel {
+    fn action_name(_m: Self, a: WorkerAct) -> str {
+        match a {
+            .RpcOk => "rpc_ok",
+            .RpcTimeout => "rpc_timeout",
+            .RpcTrailingBytes => "rpc_trailing_bytes",
+            .RpcMissingPayload => "rpc_missing_payload",
+            .RpcEof => "rpc_eof",
+            .Close => "close",
+            .DoneStutter => "done",
+        }
+    }
+}
+
+impl verify.Temporal<WorkerState, WorkerAct, WorkerPred, WorkerLaw> for OracleWorkerProtocolModel {
+    fn holds(_m: Self, p: WorkerPred, s: WorkerState) -> bool {
+        match p {
+            .Terminated => s.closed,
+        }
+    }
+
+    fn law(_m: Self, a: WorkerAct) -> Option<WorkerLaw> {
+        match a {
+            .Close => .Some(.Finish),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, l: WorkerLaw) -> u8 {
+        match l {
+            .Finish => 0u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<WorkerPred>>, mut fair: Vec<verify.Fairness<WorkerLaw>>) {
+        props.push(verify.Property.Eventually { pred: .Terminated })
+        fair.push(verify.Fairness.Weak { law: .Finish })
+    }
+}
+
+// ===========================================================================
+// 2. Formal Model: ShrinkCursor + Fresh-Worker Cold Replay (`diff_fuzz.blood`)
+// ===========================================================================
+
+// Phase: 0 = Fuzzing, 1 = Shrinking, 2 = ColdReplay, 3 = Reported
+// Kind: 0 = None, 1 = Schema, 2 = Rows
+// ColdOutcome: 0 = None, 1 = SameKind, 2 = DifferentKind, 3 = Pass, 4 = TransportErr
+@derive(Copy, Eq, Hash)
+priv struct ShrinkState {
+    pub phase: u8,
+    pub orig_kind: u8,
+    pub cur_kind: u8,
+    pub shrink_steps: u8,
+    pub cold_outcome: u8,
+    pub transport_err: bool,
+    pub cold_confirmed: bool,
+}
+
+@derive(Copy, Eq)
+priv enum ShrinkAct {
+    FindMismatch(u8),
+    ShrinkSameKind,
+    ShrinkDifferentKind,
+    ShrinkPass,
+    ShrinkTransportErr,
+    FinishShrink,
+    ColdSameKind,
+    ColdDifferentKind,
+    ColdPass,
+    ColdTransportErr,
+    DoneStutter,
+}
+
+@derive(Copy, Eq)
+priv enum ShrinkPred {
+    Reported,
+}
+
+@derive(Copy, Eq)
+priv enum ShrinkLaw {
+    Advance,
+}
+
+@derive(Copy)
+priv struct ShrinkColdConfirmModel {
+    pub bug_accept_different_kind: bool = false,
+    pub bug_confirm_on_transport_err: bool = false,
+    pub bug_confirm_on_cold_pass: bool = false,
+    pub bug_confirm_on_cold_diff: bool = false,
+}
+
+impl verify.Model<ShrinkState, ShrinkAct> for ShrinkColdConfirmModel {
+    fn init(_m: Self, mut out: Vec<ShrinkState>) {
+        out.push(ShrinkState {
+            phase: 0u8,
+            orig_kind: 0u8,
+            cur_kind: 0u8,
+            shrink_steps: 0u8,
+            cold_outcome: 0u8,
+            transport_err: false,
+            cold_confirmed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ShrinkState, mut out: Vec<ShrinkAct>) {
+        if s.phase == 0u8 {
+            out.push(.FindMismatch(1u8))
+            out.push(.FindMismatch(2u8))
+        } else if s.phase == 1u8 {
+            if s.shrink_steps < 2u8 {
+                out.push(.ShrinkSameKind)
+                out.push(.ShrinkDifferentKind)
+                out.push(.ShrinkPass)
+                out.push(.ShrinkTransportErr)
+            }
+            out.push(.FinishShrink)
+        } else if s.phase == 2u8 {
+            out.push(.ColdSameKind)
+            out.push(.ColdDifferentKind)
+            out.push(.ColdPass)
+            out.push(.ColdTransportErr)
+        } else {
+            out.push(.DoneStutter)
+        }
+    }
+
+    fn step(m: Self, s: ShrinkState, a: ShrinkAct) -> Option<ShrinkState> {
+        match a {
+            .FindMismatch(k) => {
+                if s.phase != 0u8 || (k != 1u8 && k != 2u8) { return .None }
+                .Some(ShrinkState {
+                    phase: 1u8,
+                    orig_kind: k,
+                    cur_kind: k,
+                    shrink_steps: 0u8,
+                    cold_outcome: 0u8,
+                    transport_err: false,
+                    cold_confirmed: false,
+                })
+            }
+            .ShrinkSameKind => {
+                if s.phase != 1u8 || s.shrink_steps >= 2u8 { return .None }
+                .Some(ShrinkState {
+                    phase: 1u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.orig_kind,
+                    shrink_steps: s.shrink_steps + 1u8,
+                    cold_outcome: 0u8,
+                    transport_err: false,
+                    cold_confirmed: false,
+                })
+            }
+            .ShrinkDifferentKind => {
+                if s.phase != 1u8 || s.shrink_steps >= 2u8 { return .None }
+                let other_k: u8 = if s.orig_kind == 1u8 { 2u8 } else { 1u8 }
+                let next_k = if m.bug_accept_different_kind { other_k } else { s.cur_kind }
+                .Some(ShrinkState {
+                    phase: 1u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: next_k,
+                    shrink_steps: s.shrink_steps + 1u8,
+                    cold_outcome: 0u8,
+                    transport_err: false,
+                    cold_confirmed: false,
+                })
+            }
+            .ShrinkPass => {
+                if s.phase != 1u8 || s.shrink_steps >= 2u8 { return .None }
+                .Some(ShrinkState {
+                    phase: 1u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.cur_kind,
+                    shrink_steps: s.shrink_steps + 1u8,
+                    cold_outcome: 0u8,
+                    transport_err: false,
+                    cold_confirmed: false,
+                })
+            }
+            .ShrinkTransportErr => {
+                if s.phase != 1u8 || s.shrink_steps >= 2u8 { return .None }
+                // Transport error aborts shrink immediately and moves to fresh-worker cold replay.
+                .Some(ShrinkState {
+                    phase: 2u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.cur_kind,
+                    shrink_steps: s.shrink_steps + 1u8,
+                    cold_outcome: 0u8,
+                    transport_err: false,
+                    cold_confirmed: false,
+                })
+            }
+            .FinishShrink => {
+                if s.phase != 1u8 { return .None }
+                .Some(ShrinkState {
+                    phase: 2u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.cur_kind,
+                    shrink_steps: s.shrink_steps,
+                    cold_outcome: 0u8,
+                    transport_err: false,
+                    cold_confirmed: false,
+                })
+            }
+            .ColdSameKind => {
+                if s.phase != 2u8 { return .None }
+                .Some(ShrinkState {
+                    phase: 3u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.cur_kind,
+                    shrink_steps: s.shrink_steps,
+                    cold_outcome: 1u8,
+                    transport_err: false,
+                    cold_confirmed: true,
+                })
+            }
+            .ColdDifferentKind => {
+                if s.phase != 2u8 { return .None }
+                .Some(ShrinkState {
+                    phase: 3u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.cur_kind,
+                    shrink_steps: s.shrink_steps,
+                    cold_outcome: 2u8,
+                    transport_err: false,
+                    cold_confirmed: m.bug_confirm_on_cold_diff,
+                })
+            }
+            .ColdPass => {
+                if s.phase != 2u8 { return .None }
+                .Some(ShrinkState {
+                    phase: 3u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.cur_kind,
+                    shrink_steps: s.shrink_steps,
+                    cold_outcome: 3u8,
+                    transport_err: false,
+                    cold_confirmed: m.bug_confirm_on_cold_pass,
+                })
+            }
+            .ColdTransportErr => {
+                if s.phase != 2u8 { return .None }
+                .Some(ShrinkState {
+                    phase: 3u8,
+                    orig_kind: s.orig_kind,
+                    cur_kind: s.cur_kind,
+                    shrink_steps: s.shrink_steps,
+                    cold_outcome: 4u8,
+                    transport_err: true,
+                    cold_confirmed: m.bug_confirm_on_transport_err,
+                })
+            }
+            .DoneStutter => if s.phase == 3u8 { .Some(s) } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: ShrinkState, mut broken: Vec<verify.FailureId>) {
+        if s.phase >= 1u8 && s.cur_kind != s.orig_kind {
+            broken.push(verify.FailureId.invariant("shrink_preserves_mismatch_kind", .Custom("kind_drift")))
+        }
+        if s.cold_confirmed && (s.cold_outcome != 1u8 || s.transport_err) {
+            broken.push(verify.FailureId.invariant("no_false_cold_confirm", .Custom("invalid_cold_confirm")))
+        }
+    }
+}
+
+impl verify.Named<ShrinkAct> for ShrinkColdConfirmModel {
+    fn action_name(_m: Self, a: ShrinkAct) -> str {
+        match a {
+            .FindMismatch(_) => "find_mismatch",
+            .ShrinkSameKind => "shrink_same_kind",
+            .ShrinkDifferentKind => "shrink_diff_kind",
+            .ShrinkPass => "shrink_pass",
+            .ShrinkTransportErr => "shrink_transport_err",
+            .FinishShrink => "finish_shrink",
+            .ColdSameKind => "cold_same_kind",
+            .ColdDifferentKind => "cold_diff_kind",
+            .ColdPass => "cold_pass",
+            .ColdTransportErr => "cold_transport_err",
+            .DoneStutter => "done",
+        }
+    }
+}
+
+impl verify.Temporal<ShrinkState, ShrinkAct, ShrinkPred, ShrinkLaw> for ShrinkColdConfirmModel {
+    fn holds(_m: Self, p: ShrinkPred, s: ShrinkState) -> bool {
+        match p {
+            .Reported => s.phase == 3u8,
+        }
+    }
+
+    fn law(_m: Self, a: ShrinkAct) -> Option<ShrinkLaw> {
+        match a {
+            .FindMismatch(_) | .FinishShrink | .ColdSameKind | .ColdDifferentKind | .ColdPass | .ColdTransportErr => .Some(.Advance),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, l: ShrinkLaw) -> u8 {
+        match l {
+            .Advance => 0u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<ShrinkPred>>, mut fair: Vec<verify.Fairness<ShrinkLaw>>) {
+        props.push(verify.Property.Eventually { pred: .Reported })
+        fair.push(verify.Fairness.Weak { law: .Advance })
+    }
+}
+
+test "formal/verify: OracleWorkerProtocolModel explore + liveness + mutation kills" {
+    let sp = verify.spec<OracleWorkerProtocolModel, WorkerState, WorkerAct>(OracleWorkerProtocolModel {})
+    let space = sp.explore(.{ name: "oracle_worker_protocol", deadlock: true })
+    sp.liveness(space, .{ name: "oracle_worker_protocol" })
+
+    let m_trail = verify.spec<OracleWorkerProtocolModel, WorkerState, WorkerAct>(
+        OracleWorkerProtocolModel { bug_keep_healthy_on_trailing: true }
+    ).try_explore(.{ name: "mutant_trailing", deadlock: true }).verdict
+
+    let m_timeout = verify.spec<OracleWorkerProtocolModel, WorkerState, WorkerAct>(
+        OracleWorkerProtocolModel { bug_keep_healthy_on_timeout: true }
+    ).try_explore(.{ name: "mutant_timeout", deadlock: true }).verdict
+
+    let m_clear = verify.spec<OracleWorkerProtocolModel, WorkerState, WorkerAct>(
+        OracleWorkerProtocolModel { bug_clear_broken_on_retry: true }
+    ).try_explore(.{ name: "mutant_clear_broken", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("trailing_bytes_retires_worker", m_trail, .{ op: .Some("stale_pipe_must_retire_worker") }),
+        verify.breaks("timeout_retires_worker", m_timeout, .{ op: .Some("stale_pipe_must_retire_worker") }),
+        verify.breaks("broken_is_monotonic", m_clear, .{ op: .Some("no_stale_frame_consumption") }),
+    ])
+}
+
+test "formal/verify: ShrinkColdConfirmModel explore + liveness + mutation kills" {
+    let sp = verify.spec<ShrinkColdConfirmModel, ShrinkState, ShrinkAct>(ShrinkColdConfirmModel {})
+    let space = sp.explore(.{ name: "shrink_cold_confirm", deadlock: true })
+    sp.liveness(space, .{ name: "shrink_cold_confirm" })
+
+    let m_kind = verify.spec<ShrinkColdConfirmModel, ShrinkState, ShrinkAct>(
+        ShrinkColdConfirmModel { bug_accept_different_kind: true }
+    ).try_explore(.{ name: "mutant_kind_drift", deadlock: true }).verdict
+
+    let m_transport = verify.spec<ShrinkColdConfirmModel, ShrinkState, ShrinkAct>(
+        ShrinkColdConfirmModel { bug_confirm_on_transport_err: true }
+    ).try_explore(.{ name: "mutant_transport_confirm", deadlock: true }).verdict
+
+    let m_cold_pass = verify.spec<ShrinkColdConfirmModel, ShrinkState, ShrinkAct>(
+        ShrinkColdConfirmModel { bug_confirm_on_cold_pass: true }
+    ).try_explore(.{ name: "mutant_cold_pass_confirm", deadlock: true }).verdict
+
+    let m_cold_diff = verify.spec<ShrinkColdConfirmModel, ShrinkState, ShrinkAct>(
+        ShrinkColdConfirmModel { bug_confirm_on_cold_diff: true }
+    ).try_explore(.{ name: "mutant_cold_diff_confirm", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("shrink_kind_preserved", m_kind, .{ op: .Some("shrink_preserves_mismatch_kind") }),
+        verify.breaks("transport_err_not_confirmed", m_transport, .{ op: .Some("no_false_cold_confirm") }),
+        verify.breaks("cold_pass_not_confirmed", m_cold_pass, .{ op: .Some("no_false_cold_confirm") }),
+        verify.breaks("cold_diff_not_confirmed", m_cold_diff, .{ op: .Some("no_false_cold_confirm") }),
+    ])
+}

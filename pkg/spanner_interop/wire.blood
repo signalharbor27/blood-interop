@@ -1,0 +1,234 @@
+/// Minimal bounded Protobuf3 wire encoders/decoders for Google Cloud Spanner v1 RPCs.
+namespace spanner_interop
+
+priv fn pb_varint(mut b: std.bytes.Bytes, v0: u64) {
+    let v = v0
+    while v >= 0x80u64 {
+        b.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn pb_tag(mut b: std.bytes.Bytes, field: u32, wt: u32) {
+    pb_varint(mut b, (field.to_u64() << 3u64) | wt.to_u64())
+}
+
+pub fn pb_str(mut b: std.bytes.Bytes, field: u32, s: str) {
+    if s.len() == 0u64 { return }
+    let bytes = std.bytes.of_str(s)
+    pb_tag(mut b, field, 2u32)
+    pb_varint(mut b, bytes.len())
+    b.push_bytes(bytes.view_of())
+}
+
+pub fn pb_bytes(mut b: std.bytes.Bytes, field: u32, data: [u8]) {
+    pb_tag(mut b, field, 2u32)
+    pb_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+pub fn pb_u64(mut b: std.bytes.Bytes, field: u32, v: u64) {
+    pb_tag(mut b, field, 0u32)
+    pb_varint(mut b, v)
+}
+
+priv fn read_varint(d: [u8], mut p: u64) -> Option<u64> {
+    let n = d.len()
+    let res: u64 = 0u64
+    let sh: u64 = 0u64
+    while p < n && sh < 64u64 {
+        let bv = d[p].to_u64()
+        p += 1u64
+        res = res | ((bv & 0x7fu64) << sh)
+        if (bv & 0x80u64) == 0u64 {
+            return .Some(res)
+        }
+        sh += 7u64
+    }
+    .None
+}
+
+priv fn skip_field(d: [u8], mut p: u64, wt: u64) -> bool {
+    let n = d.len()
+    if wt == 0u64 {
+        return read_varint(d, mut p) is .Some { .. }
+    }
+    if wt == 1u64 {
+        if p + 8u64 > n { return false }
+        p += 8u64
+        return true
+    }
+    if wt == 2u64 {
+        let .Some(ln) = read_varint(d, mut p) else { return false }
+        if ln > n - p { return false }
+        p += ln
+        return true
+    }
+    if wt == 5u64 {
+        if p + 4u64 > n { return false }
+        p += 4u64
+        return true
+    }
+    false
+}
+
+/// Extracts UTF-8 bytes of the first top-level length-delimited field matching `target_field`.
+pub fn extract_bytes_field(d: [u8], target_field: u64) -> Vec<u8> {
+    let p: u64 = 0u64
+    let n = d.len()
+    while p < n {
+        let .Some(tag) = read_varint(d, mut p) else { break }
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == target_field && wt == 2u64 {
+            let .Some(ln) = read_varint(d, mut p) else { break }
+            if ln <= n - p {
+                let b = std.bytes.Bytes.with_capacity(ln)
+                b.push_bytes(d[p..(p + ln)])
+                return std.bytes.Bytes.into_vec(move b)
+            }
+            break
+        }
+        if !skip_field(d, mut p, wt) {
+            break
+        }
+    }
+    []
+}
+
+pub fn extract_str_field(d: [u8], target_field: u64) -> Option<str> {
+    let raw = extract_bytes_field(d, target_field)
+    if raw.len() == 0u64 { return .None }
+    match try std.text.from_utf8(raw) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Extracts all `google.protobuf.Value.string_value` (field 3) entries from a Spanner
+/// `ResultSet` (`rows` = field 2 of `ListValue { values = 1 }`) or `PartialResultSet`
+/// (`values` = field 2 of `Value { string_value = 3 }`).
+pub fn decode_result_strings(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let p: u64 = 0u64
+    let n = d.len()
+    while p < n {
+        let .Some(tag) = read_varint(d, mut p) else { break }
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 2u64 && wt == 2u64 {
+            let .Some(ln) = read_varint(d, mut p) else { break }
+            if ln > n - p { break }
+            let sub = d[p..(p + ln)]
+            p += ln
+            // PartialResultSet.values[i] is Value { string_value = 3 }
+            // ResultSet.rows[i] is ListValue { values = 1 (Value { string_value = 3 }) }
+            let sp: u64 = 0u64
+            while sp < sub.len() {
+                let .Some(stag) = read_varint(sub, mut sp) else { break }
+                let sf = stag >> 3u64
+                let swt = stag & 7u64
+                if sf == 3u64 && swt == 2u64 {
+                    let .Some(vl) = read_varint(sub, mut sp) else { break }
+                    if vl <= sub.len() - sp {
+                        let b = std.bytes.Bytes.with_capacity(vl)
+                        b.push_bytes(sub[sp..(sp + vl)])
+                        if (try std.text.from_utf8(std.bytes.Bytes.into_vec(move b))) is .Ok(s) {
+                            if s.len() > 0u64 { out.push(s) }
+                        }
+                    }
+                    sp += vl
+                } else if sf == 1u64 && swt == 2u64 {
+                    let .Some(vl) = read_varint(sub, mut sp) else { break }
+                    if vl <= sub.len() - sp {
+                        if extract_str_field(sub[sp..(sp + vl)], 3u64) is .Some(s) {
+                            if s.len() > 0u64 { out.push(s) }
+                        }
+                    }
+                    sp += vl
+                } else if !skip_field(sub, mut sp, swt) {
+                    break
+                }
+            }
+        } else if !skip_field(d, mut p, wt) {
+            break
+        }
+    }
+    out
+}
+
+pub fn encode_create_instance(project_id: str, instance_id: str) -> Vec<u8> {
+    let parent = "projects/${project_id}"
+    let inst_name = "${parent}/instances/${instance_id}"
+    let cfg_name = "${parent}/instanceConfigs/emulator-config"
+    let inst_msg = std.bytes.Bytes.with_capacity(128u64)
+    pb_str(mut inst_msg, 1u32, inst_name)
+    pb_str(mut inst_msg, 2u32, cfg_name)
+    pb_str(mut inst_msg, 3u32, instance_id)
+    pb_u64(mut inst_msg, 5u32, 1u64)
+
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    pb_str(mut req, 1u32, parent)
+    pb_str(mut req, 2u32, instance_id)
+    pb_bytes(mut req, 3u32, inst_msg.view_of())
+    std.bytes.Bytes.into_vec(move req)
+}
+
+pub fn encode_create_database(project_id: str, instance_id: str, database_id: str, ddl: [str]) -> Vec<u8> {
+    let parent = "projects/${project_id}/instances/${instance_id}"
+    let req = std.bytes.Bytes.with_capacity(512u64)
+    pb_str(mut req, 1u32, parent)
+    pb_str(mut req, 2u32, "CREATE DATABASE `${database_id}`")
+    for stmt in ddl {
+        if stmt.len() > 0u64 {
+            pb_str(mut req, 3u32, stmt)
+        }
+    }
+    std.bytes.Bytes.into_vec(move req)
+}
+
+pub fn encode_create_session(db_resource: str) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(db_resource.len() + 16u64)
+    pb_str(mut req, 1u32, db_resource)
+    std.bytes.Bytes.into_vec(move req)
+}
+
+pub fn encode_delete_session(session_name: str) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + 16u64)
+    pb_str(mut req, 1u32, session_name)
+    std.bytes.Bytes.into_vec(move req)
+}
+
+pub fn encode_begin_rw_tx(session_name: str) -> Vec<u8> {
+    let rw_opt = std.bytes.Bytes.new()
+    let empty: Vec<u8> = []
+    pb_bytes(mut rw_opt, 1u32, empty.view_of())
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + 32u64)
+    pb_str(mut req, 1u32, session_name)
+    pb_bytes(mut req, 2u32, rw_opt.view_of())
+    std.bytes.Bytes.into_vec(move req)
+}
+
+pub fn encode_commit_tx(session_name: str, txn_id: [u8]) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + txn_id.len() + 32u64)
+    pb_str(mut req, 1u32, session_name)
+    pb_bytes(mut req, 2u32, txn_id)
+    std.bytes.Bytes.into_vec(move req)
+}
+
+pub fn encode_execute_sql(session_name: str, sql: str, txn_id: [u8], seqno: u64) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + sql.len() + txn_id.len() + 48u64)
+    pb_str(mut req, 1u32, session_name)
+    if txn_id.len() > 0u64 {
+        // TransactionSelector { id = 2 (bytes) }
+        let sel = std.bytes.Bytes.with_capacity(txn_id.len() + 8u64)
+        pb_bytes(mut sel, 2u32, txn_id)
+        pb_bytes(mut req, 2u32, sel.view_of())
+    }
+    pb_str(mut req, 3u32, sql)
+    if seqno > 0u64 {
+        pb_u64(mut req, 11u32, seqno)
+    }
+    std.bytes.Bytes.into_vec(move req)
+}

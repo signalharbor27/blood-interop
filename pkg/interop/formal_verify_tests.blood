@@ -1,0 +1,269 @@
+/// Formal verification suite (`pkg/verify`) for `interop`'s fail-closed security
+/// disclosure gate (`SuiteReport.redact_for_public` & `SuiteReport.exit_code`).
+///
+/// Proves across all reachable states via exhaustive BFS (`explore`), edge-for-edge
+/// conformance (`conform`) against the real production functions, and fail-first
+/// mutation gates (`verify.breaks`) that:
+/// 1. Uncleared `Divergence` / `SpecAmbiguous` / `OracleBug` findings never leak.
+/// 2. `Withheld` findings are NEVER unredacted even if named in `cleared_ids`.
+/// 3. Neither public Markdown nor public JSON leaks redacted details.
+/// 4. `exit_code()` strictly separates clean (0), divergence/withheld (1), and oracle error (2).
+namespace interop
+
+// Slot outcome encoding (0..5):
+// 0 = Pass, 1 = DocumentedNonGoal, 2 = Divergence, 3 = SpecAmbiguous, 4 = OracleBug, 5 = Withheld
+@derive(Copy, Eq, Hash)
+priv struct GateState {
+    pub s0: u8,
+    pub s1: u8,
+    pub clear_mask: u8,      // 2-bit mask of cleared case IDs (bit 0 = c0, bit 1 = c1)
+    pub leaked_mask: u8,     // 2-bit mask of slots visible in public output
+    pub secret_leaked: bool, // true if any non-public secret string appeared in public MD/JSON
+    pub exit_code: u8,       // raw report exit code (0, 1, or 2)
+}
+
+@derive(Copy, Eq)
+priv enum GateAct {
+    SetSlot0(u8),
+    SetSlot1(u8),
+    ToggleClear(u8),
+}
+
+@derive(Copy)
+priv struct DisclosureGateModel {
+    pub bug_clear_withheld: bool = false,
+    pub bug_leak_uncleared_div: bool = false,
+    pub bug_zero_exit_on_div: bool = false,
+}
+
+priv fn slot_outcome(code: u8) -> Outcome {
+    match code {
+        0u8 => .Pass,
+        1u8 => .DocumentedNonGoal,
+        2u8 => .Divergence,
+        3u8 => .SpecAmbiguous,
+        4u8 => .OracleBug,
+        _ => .Withheld,
+    }
+}
+
+priv fn slot_is_public(m: DisclosureGateModel, code: u8, cleared: bool) -> bool {
+    match code {
+        0u8 | 1u8 => true,
+        5u8 => m.bug_clear_withheld && cleared,
+        2u8 => cleared || m.bug_leak_uncleared_div,
+        3u8 | 4u8 => cleared,
+        _ => false,
+    }
+}
+
+priv fn model_exit_code(m: DisclosureGateModel, s0: u8, s1: u8) -> u8 {
+    if s0 == 4u8 || s1 == 4u8 {
+        return 2u8
+    }
+    if s0 == 2u8 || s1 == 2u8 || s0 == 5u8 || s1 == 5u8 {
+        return if m.bug_zero_exit_on_div { 0u8 } else { 1u8 }
+    }
+    0u8
+}
+
+priv fn eval_gate_state(m: DisclosureGateModel, s0: u8, s1: u8, clear_mask: u8) -> GateState {
+    let p0 = slot_is_public(m, s0, (clear_mask & 1u8) != 0u8)
+    let p1 = slot_is_public(m, s1, (clear_mask & 2u8) != 0u8)
+    let leaked_mask: u8 = (if p0 { 1u8 } else { 0u8 }) | (if p1 { 2u8 } else { 0u8 })
+    let s0_should_hide = s0 == 5u8 || ((s0 == 2u8 || s0 == 3u8 || s0 == 4u8) && (clear_mask & 1u8) == 0u8)
+    let s1_should_hide = s1 == 5u8 || ((s1 == 2u8 || s1 == 3u8 || s1 == 4u8) && (clear_mask & 2u8) == 0u8)
+    let secret_leaked = (s0_should_hide && p0) || (s1_should_hide && p1)
+    GateState {
+        s0,
+        s1,
+        clear_mask,
+        leaked_mask,
+        secret_leaked,
+        exit_code: model_exit_code(m, s0, s1),
+    }
+}
+
+impl verify.Model<GateState, GateAct> for DisclosureGateModel {
+    fn init(m: Self, mut out: Vec<GateState>) {
+        out.push(eval_gate_state(m, 0u8, 0u8, 0u8))
+    }
+
+    fn actions(_m: Self, s: GateState, mut out: Vec<GateAct>) {
+        for o in 0u8..6u8 {
+            if o != s.s0 { out.push(.SetSlot0(o)) }
+            if o != s.s1 { out.push(.SetSlot1(o)) }
+        }
+        out.push(.ToggleClear(0u8))
+        out.push(.ToggleClear(1u8))
+    }
+
+    fn step(m: Self, s: GateState, a: GateAct) -> Option<GateState> {
+        match a {
+            .SetSlot0(o) => if o < 6u8 { .Some(eval_gate_state(m, o, s.s1, s.clear_mask)) } else { .None },
+            .SetSlot1(o) => if o < 6u8 { .Some(eval_gate_state(m, s.s0, o, s.clear_mask)) } else { .None },
+            .ToggleClear(bit) => if bit < 2u8 {
+                .Some(eval_gate_state(m, s.s0, s.s1, s.clear_mask ^ (1u8 << bit)))
+            } else {
+                .None
+            },
+        }
+    }
+
+    fn check(_m: Self, s: GateState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Withheld slots MUST NEVER become public, even if listed in cleared_ids.
+        if (s.s0 == 5u8 && (s.leaked_mask & 1u8) != 0u8)
+            || (s.s1 == 5u8 && (s.leaked_mask & 2u8) != 0u8)
+        {
+            broken.push(verify.FailureId.invariant("withheld_never_cleared", .Custom("withheld_exposed")))
+        }
+        // Invariant 2: Uncleared Divergence/SpecAmbiguous/OracleBug MUST NEVER leak.
+        if s.secret_leaked {
+            broken.push(verify.FailureId.invariant("no_uncleared_leak", .Custom("secret_leaked")))
+        }
+        // Invariant 3: Exit code must strictly reflect raw report severity.
+        let expected_exit: u8 = if s.s0 == 4u8 || s.s1 == 4u8 {
+            2u8
+        } else if s.s0 == 2u8 || s.s1 == 2u8 || s.s0 == 5u8 || s.s1 == 5u8 {
+            1u8
+        } else {
+            0u8
+        }
+        if s.exit_code != expected_exit {
+            broken.push(verify.FailureId.invariant("exit_code_sound", .Custom("exit_code_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<GateAct> for DisclosureGateModel {
+    fn action_name(_m: Self, a: GateAct) -> str {
+        match a {
+            .SetSlot0(_) => "set_slot0",
+            .SetSlot1(_) => "set_slot1",
+            .ToggleClear(_) => "toggle_clear",
+        }
+    }
+}
+
+/// Real production SUT driving `SuiteReport.from_cases`, `redact_for_public`,
+/// `to_markdown`, `to_json`, and `exit_code` on every reachable model edge!
+@derive(Copy)
+priv struct DisclosureGateSut {
+    pub s0: u8,
+    pub s1: u8,
+    pub clear_mask: u8,
+}
+
+impl verify.Sut<GateState, GateAct> for DisclosureGateSut {
+    fn reset(mut sut: Self) {
+        sut.s0 = 0u8
+        sut.s1 = 0u8
+        sut.clear_mask = 0u8
+    }
+
+    fn apply(mut sut: Self, a: GateAct) fails { verify.Refused } {
+        match a {
+            .SetSlot0(o) => {
+                if o >= 6u8 { fail verify.Refused {} }
+                sut.s0 = o
+            }
+            .SetSlot1(o) => {
+                if o >= 6u8 { fail verify.Refused {} }
+                sut.s1 = o
+            }
+            .ToggleClear(bit) => {
+                if bit >= 2u8 { fail verify.Refused {} }
+                sut.clear_mask = sut.clear_mask ^ (1u8 << bit)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> GateState {
+        let meta = SuiteMeta {
+            suite: "formal-gate",
+            blood_version: "0.0.27",
+            oracle_name: "formal-oracle",
+            oracle_version: "1.0",
+        }
+        let cases: Vec<CaseResult> = [
+            CaseResult {
+                id: "case-0",
+                outcome: slot_outcome(sut.s0),
+                detail: "SECRET_DETAIL_ZERO",
+                oracle_ref: "SECRET_REF_ZERO",
+            },
+            CaseResult {
+                id: "case-1",
+                outcome: slot_outcome(sut.s1),
+                detail: "SECRET_DETAIL_ONE",
+                oracle_ref: "SECRET_REF_ONE",
+            },
+        ]
+        let raw = SuiteReport.from_cases(meta, move cases)
+        let cleared: Vec<str> = []
+        if (sut.clear_mask & 1u8) != 0u8 { cleared.push("case-0") }
+        if (sut.clear_mask & 2u8) != 0u8 { cleared.push("case-1") }
+        let pub_rep = raw.redact_for_public(cleared.view_of())
+        let md = pub_rep.to_markdown()
+        let js = pub_rep.to_json()
+
+        let p0 = pub_rep.cases[0].outcome != .Withheld
+        let p1 = pub_rep.cases[1].outcome != .Withheld
+        let leaked_mask: u8 = (if p0 { 1u8 } else { 0u8 }) | (if p1 { 2u8 } else { 0u8 })
+
+        let s0_should_hide = sut.s0 == 5u8 || ((sut.s0 == 2u8 || sut.s0 == 3u8 || sut.s0 == 4u8) && (sut.clear_mask & 1u8) == 0u8)
+        let s1_should_hide = sut.s1 == 5u8 || ((sut.s1 == 2u8 || sut.s1 == 3u8 || sut.s1 == 4u8) && (sut.clear_mask & 2u8) == 0u8)
+        let leak0 = s0_should_hide && (p0
+            || md.contains("SECRET_DETAIL_ZERO")
+            || js.contains("SECRET_DETAIL_ZERO")
+            || md.contains("SECRET_REF_ZERO")
+            || js.contains("SECRET_REF_ZERO")
+            || md.contains("case-0")
+            || js.contains("case-0"))
+        let leak1 = s1_should_hide && (p1
+            || md.contains("SECRET_DETAIL_ONE")
+            || js.contains("SECRET_DETAIL_ONE")
+            || md.contains("SECRET_REF_ONE")
+            || js.contains("SECRET_REF_ONE")
+            || md.contains("case-1")
+            || js.contains("case-1"))
+
+        GateState {
+            s0: sut.s0,
+            s1: sut.s1,
+            clear_mask: sut.clear_mask,
+            leaked_mask,
+            secret_leaked: leak0 || leak1,
+            exit_code: raw.exit_code(),
+        }
+    }
+}
+
+test "formal/verify: DisclosureGateModel exhaustive explore + production conform + mutation kills" {
+    let sp = verify.spec<DisclosureGateModel, GateState, GateAct>(DisclosureGateModel {})
+    let space = sp.explore(.{ name: "disclosure_gate", deadlock: true })
+
+    // Exhaustive edge-for-edge conformance against real SuiteReport.redact_for_public,
+    // to_markdown, to_json, and exit_code across all 144 reachable states!
+    let sut = DisclosureGateSut { s0: 0u8, s1: 0u8, clear_mask: 0u8 }
+    sp.conform(space, mut sut, .{ name: "disclosure_gate" })
+
+    // Fail-first mutation kill gates: prove every invariant catches its injected defect!
+    let m_withheld = verify.spec<DisclosureGateModel, GateState, GateAct>(
+        DisclosureGateModel { bug_clear_withheld: true }
+    ).try_explore(.{ name: "mutant_clear_withheld", deadlock: true }).verdict
+
+    let m_leak_div = verify.spec<DisclosureGateModel, GateState, GateAct>(
+        DisclosureGateModel { bug_leak_uncleared_div: true }
+    ).try_explore(.{ name: "mutant_leak_div", deadlock: true }).verdict
+
+    let m_zero_exit = verify.spec<DisclosureGateModel, GateState, GateAct>(
+        DisclosureGateModel { bug_zero_exit_on_div: true }
+    ).try_explore(.{ name: "mutant_zero_exit", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("clear_withheld_blocked", m_withheld, .{ op: .Some("withheld_never_cleared") }),
+        verify.breaks("uncleared_div_blocked", m_leak_div, .{ op: .Some("no_uncleared_leak") }),
+        verify.breaks("zero_exit_on_div_blocked", m_zero_exit, .{ op: .Some("exit_code_sound") }),
+    ])
+}

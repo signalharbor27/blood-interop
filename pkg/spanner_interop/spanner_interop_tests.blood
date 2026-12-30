@@ -1,0 +1,29 @@
+/// Pure unit tests for Spanner protobuf wire encoders and decoders.
+namespace spanner_interop
+
+test "spanner_wire_encode_decode_roundtrip" {
+    let db = "projects/p/instances/i/databases/d"
+    let req = encode_create_session(db)
+    assert(extract_str_field(req.view_of(), 1u64) == .Some(db))
+
+    let sql_req = encode_execute_sql("sessions/s1", "SELECT 1", std.bytes.of_str("tx42").view_of(), 7u64)
+    assert(extract_str_field(sql_req.view_of(), 1u64) == .Some("sessions/s1"))
+    assert(extract_str_field(sql_req.view_of(), 3u64) == .Some("SELECT 1"))
+}
+
+test "spanner_decode_result_strings_handles_result_and_partial_rows" {
+    // ResultSet { rows (2) = ListValue { values (1) = Value { string_value (3) = "hello" } } }
+    let val = std.bytes.Bytes.new()
+    pb_str(mut val, 3u32, "hello")
+    let list_val = std.bytes.Bytes.new()
+    pb_bytes(mut list_val, 1u32, val.view_of())
+    let rs = std.bytes.Bytes.new()
+    pb_bytes(mut rs, 2u32, list_val.view_of())
+    let got = decode_result_strings(rs.view_of())
+    assert(got.len() == 1u64)
+    assert(got[0] == "hello")
+
+    // Truncated input must return cleanly without trapping.
+    let trunc: Vec<u8> = [0x12u8, 0x7fu8, 0x0au8]
+    assert(decode_result_strings(trunc.view_of()).len() == 0u64)
+}

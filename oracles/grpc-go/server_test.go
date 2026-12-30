@@ -24,8 +24,15 @@ func startTestServer(t *testing.T) (string, func()) {
 		t.Fatalf("listen: %v", err)
 	}
 	var wireCancelResets atomic.Uint64
-	inspectLis := &h2CancelInspectListener{Listener: lis, cancelResets: &wireCancelResets}
-	srv := newOracleServer(&wireCancelResets)
+	var lastRespWireFlag atomic.Uint64
+	var lastRespWireBytes atomic.Uint64
+	inspectLis := &h2CancelInspectListener{
+		Listener:          lis,
+		cancelResets:      &wireCancelResets,
+		lastRespWireFlag:  &lastRespWireFlag,
+		lastRespWireBytes: &lastRespWireBytes,
+	}
+	srv := newOracleServer(&wireCancelResets, &lastRespWireFlag, &lastRespWireBytes)
 	go func() { _ = srv.Serve(inspectLis) }()
 	return lis.Addr().String(), func() {
 		srv.Stop()

@@ -1,0 +1,48 @@
+/// Unit tests for narrow RFC 7540 vs RFC 9113 classification in `h2_interop`.
+namespace h2_interop
+
+test "h2spec_5_3_1_rfc9113_positive_evidence_is_spec_ambiguous" {
+    let r1 = classify_h2spec_case(RawH2SpecCase {
+        id: "http2/5.3.1/1",
+        outcome: "divergence",
+        detail: "Sends HEADERS frame that depend on itself -> GOAWAY Frame (Error Code: PROTOCOL_ERROR) | RST_STREAM Frame (Error Code: PROTOCOL_ERROR) | Connection closed | DATA Frame (length:15, flags:0x01, stream_id:1)",
+        oracle_ref: "RFC 7540 / h2spec v2.2.1 (http2/5.3.1)",
+    })
+    assert(r1.outcome == .SpecAmbiguous)
+
+    let r2 = classify_h2spec_case(RawH2SpecCase {
+        id: "http2/5.3.1/2",
+        outcome: "divergence",
+        detail: "Sends PRIORITY frame that depend on itself -> GOAWAY Frame (Error Code: PROTOCOL_ERROR) | RST_STREAM Frame (Error Code: PROTOCOL_ERROR) | Connection closed | Timeout [rfc9113-probe: priority-ignored-ping-ack-and-200-ok]",
+        oracle_ref: "RFC 7540 / h2spec v2.2.1 (http2/5.3.1)",
+    })
+    assert(r2.outcome == .SpecAmbiguous)
+}
+
+test "h2spec_5_3_1_unprobed_timeout_or_wrong_stream_stays_divergence" {
+    // Plain Timeout without positive same-connection follow-up MUST remain Divergence.
+    let r2_raw_timeout = classify_h2spec_case(RawH2SpecCase {
+        id: "http2/5.3.1/2",
+        outcome: "divergence",
+        detail: "Sends PRIORITY frame that depend on itself -> GOAWAY Frame (Error Code: PROTOCOL_ERROR) | RST_STREAM Frame (Error Code: PROTOCOL_ERROR) | Connection closed | Timeout",
+        oracle_ref: "RFC 7540 / h2spec v2.2.1 (http2/5.3.1)",
+    })
+    assert(r2_raw_timeout.outcome == .Divergence)
+
+    // Wrong stream ID on 5.3.1/1 MUST remain Divergence.
+    let r1_wrong_stream = classify_h2spec_case(RawH2SpecCase {
+        id: "http2/5.3.1/1",
+        outcome: "divergence",
+        detail: "Sends HEADERS frame that depend on itself -> DATA Frame (length:15, flags:0x01, stream_id:3)",
+        oracle_ref: "RFC 7540 / h2spec v2.2.1 (http2/5.3.1)",
+    })
+    assert(r1_wrong_stream.outcome == .Divergence)
+
+    let r_other = classify_h2spec_case(RawH2SpecCase {
+        id: "http2/6.9.2/3",
+        outcome: "divergence",
+        detail: "Sends a SETTINGS_INITIAL_WINDOW_SIZE settings with an exceeded maximum window size value -> Timeout",
+        oracle_ref: "RFC 7540 / h2spec v2.2.1 (http2/6.9.2)",
+    })
+    assert(r_other.outcome == .Divergence)
+}

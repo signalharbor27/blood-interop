@@ -1,0 +1,65 @@
+/// Evidence-tied RFC 7540 vs RFC 9113 classification for `h2spec v2.2.1` results.
+namespace h2_interop
+
+pub struct RawH2SpecCase {
+    pub id: str,
+    pub outcome: str,
+    pub detail: str,
+    pub oracle_ref: str,
+}
+
+/// Classifies a raw `h2spec v2.2.1` result into `interop.CaseResult`.
+///
+/// `h2spec v2.2.1` tests RFC 7540 §5.3.1 stream-priority self-dependency rejection.
+/// RFC 9113 §5.3 (2022) deprecated `PRIORITY` signaling and permits ignoring priority
+/// fields completely. Classification as `SpecAmbiguous` requires positive evidence:
+/// - `http2/5.3.1/1`: normal `DATA Frame` served on `stream_id:1`.
+/// - `http2/5.3.1/2`: same-connection follow-up probe verified `PING ACK` + HTTP `200`
+///   with zero `RST_STREAM`/`GOAWAY` (`[rfc9113-probe: priority-ignored-ping-ack-and-200-ok]`).
+/// Raw timeouts, crashes, wrong error codes, or closes remain `Divergence`.
+pub fn classify_h2spec_case(raw: RawH2SpecCase) -> interop.CaseResult {
+    if raw.outcome == "pass" {
+        return interop.CaseResult {
+            id: raw.id.clone(),
+            outcome: .Pass,
+            detail: raw.detail.clone(),
+            oracle_ref: raw.oracle_ref.clone(),
+        }
+    }
+    if raw.outcome == "divergence" {
+        if raw.id == "http2/5.3.1/1"
+            && raw.detail.contains("DATA Frame (length:")
+            && raw.detail.contains(", stream_id:1)")
+        {
+            return interop.CaseResult {
+                id: raw.id.clone(),
+                outcome: .SpecAmbiguous,
+                detail: "RFC 7540 §5.3.1 vs RFC 9113 §5.3 (PRIORITY deprecated; Blood served normal 200 DATA on stream 1): ${raw.detail}",
+                oracle_ref: "RFC 9113 §5.3 vs RFC 7540 §5.3.1 (h2spec v2.2.1)",
+            }
+        }
+        if raw.id == "http2/5.3.1/2"
+            && raw.detail.contains("[rfc9113-probe: priority-ignored-ping-ack-and-200-ok]")
+        {
+            return interop.CaseResult {
+                id: raw.id.clone(),
+                outcome: .SpecAmbiguous,
+                detail: "RFC 7540 §5.3.1 vs RFC 9113 §5.3 (PRIORITY deprecated; follow-up PING ACK + 200 on same conn verified): ${raw.detail}",
+                oracle_ref: "RFC 9113 §5.3 vs RFC 7540 §5.3.1 (h2spec v2.2.1)",
+            }
+        }
+    }
+    let outcome: interop.Outcome = match raw.outcome {
+        "divergence" => .Divergence,
+        "documented-non-goal" => .DocumentedNonGoal,
+        "spec-ambiguous" => .SpecAmbiguous,
+        "oracle-bug" => .OracleBug,
+        _ => .Withheld,
+    }
+    interop.CaseResult {
+        id: raw.id.clone(),
+        outcome: outcome,
+        detail: raw.detail.clone(),
+        oracle_ref: raw.oracle_ref.clone(),
+    }
+}

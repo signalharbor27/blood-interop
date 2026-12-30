@@ -8,5 +8,6 @@ Package {
         Dep { name: "interop" }
         Dep { name: "parquet", source: .Blood }
         Dep { name: "arrow", source: .Blood }
+        Dep { name: "verify", source: .Blood, caps: [] }
     ]
 }

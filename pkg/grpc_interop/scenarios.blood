@@ -136,7 +136,7 @@ priv fn case_server_observed_deadline(mut client: interop.v1.InteropServiceClien
             if resp.has_deadline && resp.deadline_remaining_ms >= 500i64 && resp.deadline_remaining_ms <= 4_000i64 {
                 interop.CaseResult.pass(
                     "server-observed-deadline",
-                    "grpc-go parsed grpc-timeout with ${resp.deadline_remaining_ms} ms remaining",
+                    "oracle parsed grpc-timeout with ${resp.deadline_remaining_ms} ms remaining",
                     oracle_ref,
                 )
             } else {
@@ -166,33 +166,79 @@ priv fn case_compression(
             payload.push(b)
         }
     }
-    let opts = grpc.CallOptions.default().with_timeout_ms(5_000).with_compression(comp)
-    let req = interop.v1.EchoRequest {
+    // Step 1 (asymmetric request-only): compressed request, identity response.
+    let req_opts = grpc.CallOptions.default().with_timeout_ms(5_000).with_compression(comp)
+    let req_only = interop.v1.EchoRequest {
         payload: payload.clone(),
-        response_encoding: wire_name.clone(),
+        response_encoding: "identity",
         seq: 11,
     }
-    let res = try client.unary_with(req, move opts)
-    match move res {
+    let res1 = try client.unary_with(req_only, move req_opts)
+    let (req_wire, req_raw) = match move res1 {
         .Ok(resp) => {
-            let compressed_on_wire = resp.observed_request_wire_bytes > 0
+            let compressed_req = resp.observed_request_wire_bytes > 0
                 && resp.observed_request_raw_bytes > 0
                 && resp.observed_request_wire_bytes < resp.observed_request_raw_bytes
-            if resp.payload == payload && resp.observed_request_encoding == wire_name && compressed_on_wire {
+            if resp.payload != payload || resp.observed_request_encoding != wire_name || !compressed_req {
+                return interop.CaseResult.divergence(
+                    id,
+                    "step 1 request compression failed: encoding=${resp.observed_request_encoding} wire=${resp.observed_request_wire_bytes} raw=${resp.observed_request_raw_bytes} payload_len=${resp.payload.len()}",
+                    oracle_ref,
+                )
+            }
+            (resp.observed_request_wire_bytes, resp.observed_request_raw_bytes)
+        }
+        .Err(st) => return interop.CaseResult.divergence(id, "step 1 rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+
+    // Step 2 (asymmetric response-only): identity request, server compresses response with `wire_name`.
+    let resp_opts = grpc.CallOptions.default().with_timeout_ms(5_000)
+    let resp_only = interop.v1.EchoRequest {
+        payload: payload.clone(),
+        response_encoding: wire_name.clone(),
+        seq: 12,
+    }
+    let res2 = try client.unary_with(resp_only, move resp_opts)
+    match move res2 {
+        .Ok(resp) => {
+            if resp.payload != payload || resp.observed_request_encoding != "identity" {
+                return interop.CaseResult.divergence(
+                    id,
+                    "step 2 asymmetric response failed: req_enc=${resp.observed_request_encoding} payload_len=${resp.payload.len()}",
+                    oracle_ref,
+                )
+            }
+        }
+        .Err(st) => return interop.CaseResult.divergence(id, "step 2 rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+
+    // Step 3: read passive outbound HTTP/2 DATA envelope evidence recorded for Step 2's response.
+    let probe_opts = grpc.CallOptions.default().with_timeout_ms(5_000)
+    let probe_req = interop.v1.EchoRequest { payload: [], response_encoding: "", seq: 13 }
+    let res3 = try client.unary_reply_with(probe_req, move probe_opts)
+    match move res3 {
+        .Ok(reply) => {
+            let flag_str = reply.headers.get("x-prev-resp-wire-flag") ?? ""
+            let bytes_str = reply.headers.get("x-prev-resp-wire-bytes") ?? ""
+            let resp_wire = std.num.parse_u64(bytes_str) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if flag_str == "1" && resp_wire > 0u64 && resp_wire < payload.len() {
                 interop.CaseResult.pass(
                     id,
-                    "bidirectional ${wire_name} matched (request ${resp.observed_request_raw_bytes}B -> ${resp.observed_request_wire_bytes}B on wire)",
+                    "asymmetric ${wire_name} wire-verified (req ${req_raw}B->${req_wire}B, resp flag=1 ${payload.len()}B->${resp_wire}B)",
                     oracle_ref,
                 )
             } else {
                 interop.CaseResult.divergence(
                     id,
-                    "expected encoding=${wire_name} wire<raw, got encoding=${resp.observed_request_encoding} wire=${resp.observed_request_wire_bytes} raw=${resp.observed_request_raw_bytes} payload_len=${resp.payload.len()}",
+                    "response wire envelope not compressed: flag='${flag_str}' wire_bytes='${bytes_str}' raw=${payload.len()}",
                     oracle_ref,
                 )
             }
         }
-        .Err(st) => interop.CaseResult.divergence(id, "rpc failed: ${st.code} ${st.message}", oracle_ref),
+        .Err(st) => interop.CaseResult.divergence(id, "step 3 probe rpc failed: ${st.code} ${st.message}", oracle_ref),
     }
 }
 

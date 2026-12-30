@@ -606,6 +606,41 @@ priv fn case_rs_to_blood_nested_dict(mut worker: OracleWorker) -> interop.CaseRe
     }
 }
 
+priv fn case_arrow_negative_bounds() -> interop.CaseResult {
+    let id = "arrow-reader-negative-bounds"
+    let bad_stream: Vec<Vec<u8>> = [
+        [],
+        [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8],
+        [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8],
+    ]
+    for i in 0u64..bad_stream.len() {
+        let r = try arrow.read_stream(bad_stream[i].view_of())
+        if r is .Ok(_) {
+            return interop.CaseResult {
+                id,
+                outcome: .Divergence,
+                detail: "corrupt arrow stream fixture #${i} unexpectedly decoded",
+                oracle_ref: ARROW_ORACLE_REF,
+            }
+        }
+        let rf = try arrow.read_file(bad_stream[i].view_of())
+        if rf is .Ok(_) {
+            return interop.CaseResult {
+                id,
+                outcome: .Divergence,
+                detail: "corrupt arrow file fixture #${i} unexpectedly decoded",
+                oracle_ref: ARROW_ORACLE_REF,
+            }
+        }
+    }
+    interop.CaseResult {
+        id,
+        outcome: .Pass,
+        detail: "corrupt/truncated Arrow IPC stream & file payloads rejected cleanly with typed errors",
+        oracle_ref: ARROW_ORACLE_REF,
+    }
+}
+
 /// Run the full Arrow IPC external-oracle suite (bidirectional matrix + seeded `std.Tape` fuzzer).
 pub fn run_arrow_suite(
     mut worker: OracleWorker,
@@ -623,6 +658,7 @@ pub fn run_arrow_suite(
     cases.push(case_rs_to_blood_stream_flat(mut worker))
     cases.push(case_rs_to_blood_file_compressed(mut worker))
     cases.push(case_rs_to_blood_nested_dict(mut worker))
+    cases.push(case_arrow_negative_bounds())
     cases.push(case_arrow_diff_fuzz(mut worker, bin_path, seed, trials))
     interop.SuiteReport.from_cases(meta, move cases)
 }

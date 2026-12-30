@@ -174,6 +174,16 @@ priv fn run_parquet_tape_trial(mut worker: OracleWorker, mut t: std.Tape) -> Fuz
     }
 }
 
+priv fn validate_strict_replay(t: std.Tape, expected_draws: u64) -> Option<str> {
+    if t.bad is .Some { .. } {
+        return .Some("strict replay drifted from recorded draws (at=${t.at} of ${expected_draws})")
+    }
+    if t.at != expected_draws {
+        return .Some("strict replay draw count mismatch (consumed=${t.at}, recorded=${expected_draws})")
+    }
+    .None
+}
+
 priv fn confirm_parquet_cold(bin_path: str, draws: [u64], expected_kind: str) -> Result<str, str>
     needs { std.sys.Process }
 {
@@ -184,7 +194,11 @@ priv fn confirm_parquet_cold(bin_path: str, draws: [u64], expected_kind: str) ->
     }
     defer OracleWorker.abort(move fresh)
     let cold_tape = std.Tape.replaying_strict(draws.to_vec())
-    match run_parquet_tape_trial(mut fresh, mut cold_tape) {
+    let res = run_parquet_tape_trial(mut fresh, mut cold_tape)
+    if validate_strict_replay(cold_tape, draws.len()) is .Some(drift_err) {
+        return .Err("cold ${drift_err}")
+    }
+    match res {
         .Mismatch { kind, detail } => {
             if kind == expected_kind { .Ok(detail) } else { .Err("cold kind drifted: expected=${expected_kind} actual=${kind}") }
         }
@@ -423,7 +437,11 @@ priv fn confirm_arrow_cold(bin_path: str, draws: [u64], expected_kind: str) -> R
     }
     defer OracleWorker.abort(move fresh)
     let cold_tape = std.Tape.replaying_strict(draws.to_vec())
-    match run_arrow_tape_trial(mut fresh, mut cold_tape) {
+    let res = run_arrow_tape_trial(mut fresh, mut cold_tape)
+    if validate_strict_replay(cold_tape, draws.len()) is .Some(drift_err) {
+        return .Err("cold ${drift_err}")
+    }
+    match res {
         .Mismatch { kind, detail } => {
             if kind == expected_kind { .Ok(detail) } else { .Err("cold kind drifted: expected=${expected_kind} actual=${kind}") }
         }
@@ -502,4 +520,165 @@ priv fn case_arrow_diff_fuzz(
         detail: "${trials} biased std.Tape differential trials (seed=${seed}, unsliced-derived slice expectations) passed bit-exact against arrow-rs",
         oracle_ref: ARROW_ORACLE_REF,
     }
+}
+
+priv fn decode_replay_token_res(token: str) -> Result<std.tape.Replay, str> {
+    try {
+        .Ok(std.tape.decode_token(token)?)
+    } catch {
+        std.Malformed { at } => .Err("malformed replay token at byte ${at}"),
+        std.Overflow {} => .Err("replay token exceeds draw or integer bounds"),
+    }
+}
+
+/// Replays a single `bt1_` Parquet differential token deterministically and confirms any
+/// reproduced mismatch against a fresh cold oracle worker.
+pub fn replay_parquet_token(
+    mut worker: OracleWorker,
+    bin_path: str,
+    token: str,
+    meta: interop.SuiteMeta,
+) -> interop.SuiteReport
+    needs { std.sys.Process }
+{
+    let id = "parquet-replay-token"
+    let decoded_res = decode_replay_token_res(token)
+    let replay = match move decoded_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            let cases: Vec<interop.CaseResult> = [interop.CaseResult {
+                id,
+                outcome: .OracleBug,
+                detail: "invalid replay token: ${err}",
+                oracle_ref: PARQUET_ORACLE_REF,
+            }]
+            return interop.SuiteReport.from_cases(meta, move cases)
+        }
+    }
+    if replay.suite != "parquet-writer-diff-fuzz" {
+        let cases: Vec<interop.CaseResult> = [interop.CaseResult {
+            id,
+            outcome: .OracleBug,
+            detail: "replay token suite mismatch: expected 'parquet-writer-diff-fuzz', got '${replay.suite}'",
+            oracle_ref: PARQUET_ORACLE_REF,
+        }]
+        return interop.SuiteReport.from_cases(meta, move cases)
+    }
+    let recorded_len = replay.draws.len()
+    let tape = std.Tape.replaying_strict(replay.draws)
+    let trial_res = run_parquet_tape_trial(mut worker, mut tape)
+    let c = match validate_strict_replay(tape, recorded_len) {
+        .Some(drift_err) => interop.CaseResult {
+            id,
+            outcome: .OracleBug,
+            detail: "token suite=${replay.suite} seed=${replay.seed} failed exact replay: ${drift_err}",
+            oracle_ref: PARQUET_ORACLE_REF,
+        },
+        .None => match move trial_res {
+            .Pass => interop.CaseResult {
+                id,
+                outcome: .Pass,
+                detail: "replayed ${recorded_len} exact draws (suite=${replay.suite} seed=${replay.seed}) cleanly against parquet-rs",
+                oracle_ref: PARQUET_ORACLE_REF,
+            },
+            .TransportErr { detail } => interop.CaseResult {
+                id,
+                outcome: .OracleBug,
+                detail: "replay worker transport failure: ${detail}",
+                oracle_ref: PARQUET_ORACLE_REF,
+            },
+            .Mismatch { kind, detail } => match confirm_parquet_cold(bin_path, replay.draws.view_of(), kind) {
+                .Ok(cold_detail) => interop.CaseResult {
+                    id,
+                    outcome: .Divergence,
+                    detail: "replayed suite=${replay.suite} seed=${replay.seed} kind=${kind} cold_confirmed=true: ${cold_detail}",
+                    oracle_ref: PARQUET_ORACLE_REF,
+                },
+                .Err(cold_err) => interop.CaseResult {
+                    id,
+                    outcome: .OracleBug,
+                    detail: "replayed kind=${kind} cold_confirmed=false (${cold_err}) last=${detail}",
+                    oracle_ref: PARQUET_ORACLE_REF,
+                },
+            },
+        },
+    }
+    let cases: Vec<interop.CaseResult> = [move c]
+    interop.SuiteReport.from_cases(meta, move cases)
+}
+
+/// Replays a single `bt1_` Arrow IPC differential token deterministically and confirms any
+/// reproduced mismatch against a fresh cold oracle worker.
+pub fn replay_arrow_token(
+    mut worker: OracleWorker,
+    bin_path: str,
+    token: str,
+    meta: interop.SuiteMeta,
+) -> interop.SuiteReport
+    needs { std.sys.Process }
+{
+    let id = "arrow-replay-token"
+    let decoded_res = decode_replay_token_res(token)
+    let replay = match move decoded_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            let cases: Vec<interop.CaseResult> = [interop.CaseResult {
+                id,
+                outcome: .OracleBug,
+                detail: "invalid replay token: ${err}",
+                oracle_ref: ARROW_ORACLE_REF,
+            }]
+            return interop.SuiteReport.from_cases(meta, move cases)
+        }
+    }
+    if replay.suite != "arrow-ipc-diff-fuzz" {
+        let cases: Vec<interop.CaseResult> = [interop.CaseResult {
+            id,
+            outcome: .OracleBug,
+            detail: "replay token suite mismatch: expected 'arrow-ipc-diff-fuzz', got '${replay.suite}'",
+            oracle_ref: ARROW_ORACLE_REF,
+        }]
+        return interop.SuiteReport.from_cases(meta, move cases)
+    }
+    let recorded_len = replay.draws.len()
+    let tape = std.Tape.replaying_strict(replay.draws)
+    let trial_res = run_arrow_tape_trial(mut worker, mut tape)
+    let c = match validate_strict_replay(tape, recorded_len) {
+        .Some(drift_err) => interop.CaseResult {
+            id,
+            outcome: .OracleBug,
+            detail: "token suite=${replay.suite} seed=${replay.seed} failed exact replay: ${drift_err}",
+            oracle_ref: ARROW_ORACLE_REF,
+        },
+        .None => match move trial_res {
+            .Pass => interop.CaseResult {
+                id,
+                outcome: .Pass,
+                detail: "replayed ${recorded_len} exact draws (suite=${replay.suite} seed=${replay.seed}) cleanly against arrow-rs",
+                oracle_ref: ARROW_ORACLE_REF,
+            },
+            .TransportErr { detail } => interop.CaseResult {
+                id,
+                outcome: .OracleBug,
+                detail: "replay worker transport failure: ${detail}",
+                oracle_ref: ARROW_ORACLE_REF,
+            },
+            .Mismatch { kind, detail } => match confirm_arrow_cold(bin_path, replay.draws.view_of(), kind) {
+                .Ok(cold_detail) => interop.CaseResult {
+                    id,
+                    outcome: .Divergence,
+                    detail: "replayed suite=${replay.suite} seed=${replay.seed} kind=${kind} cold_confirmed=true: ${cold_detail}",
+                    oracle_ref: ARROW_ORACLE_REF,
+                },
+                .Err(cold_err) => interop.CaseResult {
+                    id,
+                    outcome: .OracleBug,
+                    detail: "replayed kind=${kind} cold_confirmed=false (${cold_err}) last=${detail}",
+                    oracle_ref: ARROW_ORACLE_REF,
+                },
+            },
+        },
+    }
+    let cases: Vec<interop.CaseResult> = [move c]
+    interop.SuiteReport.from_cases(meta, move cases)
 }

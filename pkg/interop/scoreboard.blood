@@ -1,0 +1,116 @@
+/// Multi-oracle scoreboard aggregation with scoped fail-closed security redaction.
+namespace interop
+
+pub struct MultiSuiteScoreboard {
+    pub schema_version: u64,
+    pub blood_version: str,
+    pub redacted: bool,
+    pub suites: Vec<SuiteReport>,
+}
+
+@derive(std.Json)
+priv struct JsonScoreboard {
+    pub schema_version: u64,
+    pub blood_version: str,
+    pub redacted: bool,
+    pub suites: Vec<JsonReport>,
+}
+
+pub fn MultiSuiteScoreboard.new(blood_version: str, move suites: Vec<SuiteReport>) -> MultiSuiteScoreboard {
+    MultiSuiteScoreboard {
+        schema_version: 1,
+        blood_version: blood_version.clone(),
+        redacted: false,
+        suites,
+    }
+}
+
+/// Extracts case IDs explicitly cleared for `(suite, oracle_name)` using the required
+/// qualified syntax `"<suite>:<oracle_name>:<case_id>"`. Bare case IDs never match in
+/// multi-suite mode so clearing one oracle's finding cannot disclose another oracle's failure.
+priv fn scoped_cleared_ids(suite: str, oracle_name: str, cleared_ids: [str]) -> Vec<str> {
+    let prefix = "${suite}:${oracle_name}:"
+    let out: Vec<str> = []
+    for entry in cleared_ids {
+        if entry.starts_with(prefix) && entry.len() > prefix.len() {
+            out.push(entry[prefix.len()..entry.len()].clone())
+        }
+    }
+    out
+}
+
+pub fn MultiSuiteScoreboard.redact_for_public(board: MultiSuiteScoreboard, cleared_ids: [str]) -> MultiSuiteScoreboard {
+    let cleaned: Vec<SuiteReport> = Vec.with_capacity(board.suites.len())
+    for s in board.suites {
+        let scoped = scoped_cleared_ids(s.suite, s.oracle_name, cleared_ids)
+        cleaned.push(s.redact_for_public(scoped.view_of()))
+    }
+    MultiSuiteScoreboard {
+        schema_version: board.schema_version,
+        blood_version: board.blood_version.clone(),
+        redacted: true,
+        suites: cleaned,
+    }
+}
+
+/// Overall exit code across all suites: `2` if empty or any suite hit an oracle error,
+/// `1` if any suite had a divergence or withheld defect, `0` otherwise.
+pub fn MultiSuiteScoreboard.exit_code(board: MultiSuiteScoreboard) -> u8 {
+    if board.suites.len() == 0u64 {
+        return 2u8
+    }
+    let worst: u8 = 0u8
+    for s in board.suites {
+        let code = s.exit_code()
+        if code > worst {
+            worst = code
+        }
+    }
+    worst
+}
+
+pub fn MultiSuiteScoreboard.to_json(board: MultiSuiteScoreboard) -> str {
+    let wire_suites: Vec<JsonReport> = Vec.with_capacity(board.suites.len())
+    for s in board.suites {
+        wire_suites.push(s.to_json_model())
+    }
+    std.json.encode(JsonScoreboard {
+        schema_version: board.schema_version,
+        blood_version: board.blood_version.clone(),
+        redacted: board.redacted,
+        suites: wire_suites,
+    })
+}
+
+pub fn MultiSuiteScoreboard.to_markdown(board: MultiSuiteScoreboard) -> str {
+    let out = std.bytes.Bytes.new()
+    let tot_cases: u64 = 0u64
+    let tot_pass: u64 = 0u64
+    let tot_div: u64 = 0u64
+    let tot_ng: u64 = 0u64
+    let tot_amb: u64 = 0u64
+    let tot_obug: u64 = 0u64
+    let tot_withheld: u64 = 0u64
+
+    let safe_ver = escape_md_cell(board.blood_version)
+    out.push_str("# Blood External-Oracle Conformance Scoreboard\n\n")
+    out.push_str("- **Blood:** `${safe_ver}`\n")
+    out.push_str("- **Suites:** ${board.suites.len()}\n\n")
+    out.push_str("| Suite | Oracle | Pass | Diverged | Non-Goal | Ambiguous | Oracle Err | Withheld |\n")
+    out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    for s in board.suites {
+        let c = s.counts
+        tot_cases += c.total
+        tot_pass += c.passed
+        tot_div += c.diverged
+        tot_ng += c.documented_non_goals
+        tot_amb += c.spec_ambiguous
+        tot_obug += c.oracle_bugs
+        tot_withheld += c.withheld
+        let safe_suite = escape_md_cell(s.suite)
+        let safe_oracle = escape_md_cell("${s.oracle_name}@${s.oracle_version}")
+        out.push_str("| `${safe_suite}` | `${safe_oracle}` | ${c.passed}/${c.total} | ${c.diverged} | ${c.documented_non_goals} | ${c.spec_ambiguous} | ${c.oracle_bugs} | ${c.withheld} |\n")
+    }
+    out.push_str("| **Total** | — | **${tot_pass}/${tot_cases}** | **${tot_div}** | **${tot_ng}** | **${tot_amb}** | **${tot_obug}** | **${tot_withheld}** |\n")
+    out.to_str() ?? ""
+}

@@ -1,0 +1,150 @@
+/// Cleartext HTTP/2 (`h2c`) server loop over Blood's `pkg/http` `H2Socket` for `h2spec`.
+namespace h2_interop
+
+priv fn build_ok_response(move body: Vec<u8>) -> http.H2Message {
+    let payload = if body.len() > 0u64 { body } else { std.bytes.of_str("hello blood h2c") }
+    let cl = "${payload.len()}"
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(std.bytes.of_str(":status").view_of(), std.bytes.of_str("200").view_of()),
+        http.H2Field.new(std.bytes.of_str("content-type").view_of(), std.bytes.of_str("text/plain").view_of()),
+        http.H2Field.new(std.bytes.of_str("content-length").view_of(), std.bytes.of_str(cl).view_of()),
+    ]
+    http.H2Message { headers: move headers, body: move payload, trailers: [] }
+}
+
+priv fn best_effort_flush(mut socket: http.H2Socket, timeout_ns: u64) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let .Ok(()) = try socket.flush(std.sys.Clock.now() + timeout_ns) else {
+        return false
+    }
+    true
+}
+
+priv fn serve_h2_connection(move peer: std.os.Fd, max_conn_ns: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config {}) else {
+        return
+    }
+    defer socket.close()
+
+    let started: u64 = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < max_conn_ns {
+        let step_dl: u64 = std.sys.Clock.now() + 200_000_000u64
+        let keep_going: bool = try {
+            match socket.next(step_dl)? {
+                .Some(ev) => match move ev {
+                    .Message { stream, message } => {
+                        let resp = build_ok_response(move message.body)
+                        let responded: bool = try {
+                            socket.respond(stream, move resp)?
+                            true
+                        } catch {
+                            http.H2Error { .. } => false,
+                        }
+                        if responded {
+                            best_effort_flush(mut socket, 500_000_000u64)
+                        } else {
+                            false
+                        }
+                    }
+                    // Keep connection open after peer GOAWAY so follow-up PING/control frames
+                    // (e.g. h2spec http2/7/1) still receive responses until peer closes.
+                    .GoAway { .. } => true,
+                    .Reset { .. } => true,
+                    .Informational { .. } => true,
+                },
+                .None => false,
+            }
+        } catch {
+            // Non-terminal read wait timeout keeps connection & flow-control state intact.
+            http.FetchError.Timeout {} => true,
+            http.H2Error { stream, .. } => {
+                let flushed = best_effort_flush(mut socket, 200_000_000u64)
+                flushed && stream != 0u32
+            }
+            http.FetchError.Network { .. } => false,
+            http.FetchError.Cancelled {} => false,
+            http.FetchError.Short {} => false,
+            http.FetchError.Tls { .. } => false,
+            http.FetchError.BadUrl { .. } => false,
+            http.FetchError.BadRedirect { .. } => false,
+            http.FetchError.NoAddress { .. } => false,
+            http.FetchError.BadAddress { .. } => false,
+            http.FetchError.UnsupportedAddress { .. } => false,
+            http.FetchError.PrivateAddress { .. } => false,
+            http.FetchError.Insecure { .. } => false,
+            http.FetchError.TooLarge { .. } => false,
+            http.FetchError.Reply { .. } => false,
+        }
+        if !keep_going {
+            break
+        }
+    }
+}
+
+priv fn worker_loop(ch: std.sync.Channel<std.os.Fd>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    while true {
+        let peer_opt: Option<std.os.Fd> = try {
+            .Some(ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        match move peer_opt {
+            .Some(peer) => serve_h2_connection(move peer, 3_000_000_000u64),
+            .None => break,
+        }
+    }
+}
+
+/// Accepts and serves concurrent cleartext HTTP/2 (`h2c`) connections on `listener`
+/// using a fixed worker pool until the enclosing task is cancelled or `max_conns`
+/// connections have been served.
+pub fn serve_h2spec_loop(listener: std.os.Fd, max_conns: u64) -> u64
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, tls.Tls }
+{
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(64u64)
+    defer ch.close_drain(|move fd: std.os.Fd| { std.sys.Net.close_quiet(move fd) })
+    let served: u64 = 0u64
+    scope {
+        let w0: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        let w1: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        let w2: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        let w3: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        let w4: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        let w5: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        let w6: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        let w7: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(ch) }
+        defer {
+            ch.close()
+            std.tasks.Task.cancel(move w0)
+            std.tasks.Task.cancel(move w1)
+            std.tasks.Task.cancel(move w2)
+            std.tasks.Task.cancel(move w3)
+            std.tasks.Task.cancel(move w4)
+            std.tasks.Task.cancel(move w5)
+            std.tasks.Task.cancel(move w6)
+            std.tasks.Task.cancel(move w7)
+        }
+        while served < max_conns {
+            let .Ok(peer) = try std.sys.Net.accept(listener) else {
+                break
+            }
+            served += 1u64
+            match ch.send(move peer) {
+                .Ok(()) => (),
+                .Err(err) => {
+                    match move err {
+                        .Full { item } => std.sys.Net.close_quiet(move item),
+                        .Closed { item } => std.sys.Net.close_quiet(move item),
+                    }
+                    break
+                }
+            }
+        }
+    }
+    served
+}

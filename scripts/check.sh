@@ -20,6 +20,7 @@ fi
 
 echo "==> Hygiene: shell syntax, zero Python, 800-line cap on hand-written .blood"
 sh -n scripts/check.sh
+sh -n scripts/run-all.sh
 
 py_files=$(find . -path './.git' -prune -o -path './target' -prune -o \( -name '*.py' -o -name '*.pyw' -o -name '*.pyi' \) -print)
 if [ -n "$py_files" ]; then
@@ -38,19 +39,39 @@ for f in $(find pkg apps -name '*.blood' ! -path '*/gen/*' | sort); do
 done
 [ "$over" -eq 0 ]
 
-echo "==> Blood check & lint (lexicon enabled, zero warnings)"
+echo "==> Blood check & lint (lexicon enabled, zero warnings, zero advice)"
 blood check
-blood lint pkg/interop/ pkg/parquet_interop/ apps/blood-interop/ pkg/grpc_interop/scenarios.blood pkg/grpc_interop/server.blood pkg/grpc_interop/grpc_interop_tests.blood
+lint_out=$(blood lint \
+    pkg/interop/ \
+    pkg/h2_interop/ \
+    pkg/spanner_interop/ \
+    pkg/parquet_interop/ \
+    apps/blood-interop/ \
+    pkg/grpc_interop/scenarios.blood \
+    pkg/grpc_interop/server.blood \
+    pkg/grpc_interop/grpc_interop_tests.blood)
+printf '%s\n' "$lint_out"
+if [ "$lint_out" != "ok: 0 lint findings" ]; then
+    echo "error: expected strictly 0 lint findings (no warnings, no advice)" >&2
+    exit 1
+fi
 
-echo "==> Blood unit tests (native + BLOOD_RT_SCRUB=1)"
-blood test --engine native
-BLOOD_RT_SCRUB=1 blood test --engine native
+echo "==> Blood unit & formal pkg/verify tests (uncached native + BLOOD_RT_SCRUB=1)"
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 blood test --engine native
 
-echo "==> Go grpc-go oracle self-verification & build"
-(cd oracles/grpc-go && go test ./... && go build -o ../../target/grpc-go-oracle .)
+mkdir -p target
+
+echo "==> Go grpc-go oracle self-verification (-race) & build"
+(cd oracles/grpc-go && go test -count=1 -race ./... && go build -o ../../target/grpc-go-oracle .)
+
+echo "==> Go h2spec oracle self-verification (-race) & build"
+(cd oracles/h2spec-go && go test -count=1 -race ./... && go build -o ../../target/h2spec-oracle .)
+
+echo "==> Rust grpc-tonic-rs oracle self-verification & build"
+(cd oracles/grpc-tonic-rs && cargo test --locked && cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)
 
 echo "==> Rust parquet-arrow-rs oracle self-verification & build"
-mkdir -p target
 (cd oracles/parquet-arrow-rs && cargo test --locked && cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
 
 echo "==> Build blood-interop CLI binary"

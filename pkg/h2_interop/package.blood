@@ -1,0 +1,12 @@
+/// `h2_interop`: pure-Blood cleartext HTTP/2 (`h2c`) server harness over `pkg/http` `H2Socket`
+/// for official RFC 7540 / RFC 9113 `h2spec` conformance testing.
+Package {
+    name: "h2_interop"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "interop", source: .Workspace, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

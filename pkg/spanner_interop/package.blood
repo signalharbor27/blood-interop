@@ -1,0 +1,13 @@
+/// `spanner_interop`: pure-Blood cleartext HTTP/2 (`h2c`) gRPC conformance harness
+/// against Google's official C++ `grpc++` Cloud Spanner Emulator (`emulator_main`).
+Package {
+    name: "spanner_interop"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "interop", source: .Workspace, caps: [] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

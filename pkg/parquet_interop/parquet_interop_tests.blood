@@ -92,3 +92,32 @@ test "format_arrow_cell_respects_fixed_size_list_offset" {
     assert format_arrow_cell(arr, 0u64) == "[30,40]"
     assert format_arrow_cell(arr, 1u64) == "[50,60]"
 }
+
+test "strict_replay_rejects_zero_draw_drift_and_short_consumption" {
+    let empty: Vec<u64> = []
+    let t = std.Tape.replaying_strict(empty)
+    let _ = t.pick(4u64)
+    assert validate_strict_replay(t, 0u64) is .Some { .. }
+
+    let exact: Vec<u64> = [2u64, 1u64]
+    let t2 = std.Tape.replaying_strict(exact)
+    assert t2.pick(4u64) == 2u64
+    // Only 1 of 2 draws consumed -> must be rejected.
+    assert validate_strict_replay(t2, 2u64) is .Some { .. }
+    assert t2.pick(4u64) == 1u64
+    // Exact 2 of 2 draws consumed without drift -> accepted.
+    assert validate_strict_replay(t2, 2u64) is .None
+}
+
+test "oracle_worker_retires_permanently_on_eof" {
+    provide { std.sys.SystemProcess } {
+        let w = OracleWorker.spawn("/bin/false")?
+        defer OracleWorker.abort(move w)
+        assert !w.is_broken()
+        assert w.version() is .Err { .. }
+        assert w.is_broken()
+        // Follow-up call on retired worker must fail immediately while staying broken.
+        assert w.version() is .Err { .. }
+        assert w.is_broken()
+    }
+}

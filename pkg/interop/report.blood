@@ -87,7 +87,7 @@ pub struct SuiteReport {
 }
 
 @derive(std.Json)
-priv struct JsonCase {
+pub struct JsonCase {
     pub id: str,
     pub outcome: str,
     pub detail: str,
@@ -95,7 +95,7 @@ priv struct JsonCase {
 }
 
 @derive(std.Json)
-priv struct JsonReport {
+pub struct JsonReport {
     pub schema_version: u64,
     pub suite: str,
     pub blood_version: str,
@@ -212,7 +212,7 @@ pub fn SuiteReport.exit_code(report: SuiteReport) -> u8 {
     0
 }
 
-pub fn SuiteReport.to_json(report: SuiteReport) -> str {
+pub fn SuiteReport.to_json_model(report: SuiteReport) -> JsonReport {
     let wire_cases: Vec<JsonCase> = Vec.with_capacity(report.cases.len())
     for c in report.cases {
         wire_cases.push(JsonCase {
@@ -222,7 +222,7 @@ pub fn SuiteReport.to_json(report: SuiteReport) -> str {
             oracle_ref: c.oracle_ref.clone(),
         })
     }
-    let payload = JsonReport {
+    JsonReport {
         schema_version: report.schema_version,
         suite: report.suite.clone(),
         blood_version: report.blood_version.clone(),
@@ -232,10 +232,13 @@ pub fn SuiteReport.to_json(report: SuiteReport) -> str {
         counts: report.counts,
         cases: wire_cases,
     }
-    std.json.encode(payload)
 }
 
-priv fn escape_md_cell(text: str) -> str {
+pub fn SuiteReport.to_json(report: SuiteReport) -> str {
+    std.json.encode(report.to_json_model())
+}
+
+pub fn escape_md_cell(text: str) -> str {
     text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 }
 
