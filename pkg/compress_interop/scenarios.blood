@@ -164,6 +164,37 @@ priv fn run_roundtrip_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<in
     .None
 }
 
+/// Pure classification boundary for adversarial mutant outcomes (`c_status`: 0=Ok, 1=CodecReject, 2=TransportErr).
+priv fn classify_mutant_outcome(
+    codec: str,
+    c_status: u8,
+    b_ok: bool,
+    bytes_equal: bool,
+    detail: str,
+) -> Option<interop.CaseResult> {
+    if c_status == 2u8 {
+        return .Some(interop.CaseResult.oracle_bug("compress-diff-fuzz-corrupt", detail, ORACLE_REF))
+    }
+    if c_status == 0u8 && b_ok {
+        if !bytes_equal {
+            return .Some(interop.CaseResult.divergence(
+                "compress-diff-fuzz-corrupt",
+                "${codec} mutant accepted by both C and Blood with different bytes: ${detail}",
+                ORACLE_REF,
+            ))
+        }
+        return .None
+    }
+    if c_status == 1u8 && b_ok {
+        return .Some(interop.CaseResult.divergence(
+            "compress-diff-fuzz-corrupt",
+            "${codec} Blood accepted mutated stream rejected by C: ${detail}",
+            ORACLE_REF,
+        ))
+    }
+    .None
+}
+
 priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<interop.CaseResult> {
     // Test framed codecs with integrity checksums (zstd, lz4-frame, xz, gzip).
     let codec = match t.pick(4u64) {
@@ -197,25 +228,23 @@ priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<inte
     let c_res = w.decompress(codec, mutant.view_of(), MAX_DEC_BYTES)
     let b_res = blood_decompress(codec, mutant.view_of(), MAX_DEC_BYTES)
     match (c_res, b_res) {
-        (.Err(.Transport(e)), _) => .Some(interop.CaseResult.oracle_bug("compress-diff-fuzz-corrupt", e, ORACLE_REF)),
-        (.Ok(c_out), .Ok(b_out)) => {
-            if !std.bytes.eq(c_out.view_of(), b_out.view_of()) {
-                return .Some(interop.CaseResult.divergence(
-                    "compress-diff-fuzz-corrupt",
-                    "${codec} mutant accepted by both C (${c_out.len()} B) and Blood (${b_out.len()} B) with different bytes",
-                    ORACLE_REF,
-                ))
-            }
-            .None
-        }
-        // Both rejected -> agreement. One accepted a corrupted checksum or trailing garbage ->
-        // flag only when Blood silently accepts a stream that the C reference rejected.
-        (.Err(.CodecReject(ce)), .Ok(b_out)) => .Some(interop.CaseResult.divergence(
-            "compress-diff-fuzz-corrupt",
-            "${codec} Blood accepted mutated stream (${b_out.len()} B) rejected by C (${ce})",
-            ORACLE_REF,
-        )),
-        _ => .None,
+        (.Err(.Transport(e)), _) => classify_mutant_outcome(codec, 2u8, false, false, e),
+        (.Ok(c_out), .Ok(b_out)) => classify_mutant_outcome(
+            codec,
+            0u8,
+            true,
+            std.bytes.eq(c_out.view_of(), b_out.view_of()),
+            "c=${c_out.len()}B b=${b_out.len()}B",
+        ),
+        (.Err(.CodecReject(ce)), .Ok(b_out)) => classify_mutant_outcome(
+            codec,
+            1u8,
+            true,
+            false,
+            "b=${b_out.len()}B (${ce})",
+        ),
+        (.Err(.CodecReject(_)), .Err(_)) => classify_mutant_outcome(codec, 1u8, false, false, ""),
+        (.Ok(_), .Err(_)) => classify_mutant_outcome(codec, 0u8, false, false, ""),
     }
 }
 

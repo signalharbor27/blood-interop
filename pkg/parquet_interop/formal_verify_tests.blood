@@ -484,10 +484,24 @@ impl verify.Temporal<ShrinkState, ShrinkAct, ShrinkPred, ShrinkLaw> for ShrinkCo
     }
 }
 
-test "formal/verify: OracleWorkerProtocolModel explore + liveness + mutation kills" {
+test "formal/verify: OracleWorkerProtocolModel explore + ReachTracker + liveness + mutation kills" {
     let sp = verify.spec<OracleWorkerProtocolModel, WorkerState, WorkerAct>(OracleWorkerProtocolModel {})
     let space = sp.explore(.{ name: "oracle_worker_protocol", deadlock: true })
+    assert space.is_exhausted()
     sp.liveness(space, .{ name: "oracle_worker_protocol" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "healthy_rpc_completed")
+    rt.expect(.Sometimes, "stale_pipe_retired_worker")
+    rt.expect(.Sometimes, "worker_closed_cleanly")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("healthy_rpc_completed", !st.broken && st.rpc_count > 0u8 && !st.stale_consumed)
+            let _ = rt.sometimes("stale_pipe_retired_worker", st.stale_queued && st.broken && !st.stale_consumed)
+            let _ = rt.sometimes("worker_closed_cleanly", st.closed)
+        }
+    }
+    assert rt.check_all().len() == 0u64
 
     let m_trail = verify.spec<OracleWorkerProtocolModel, WorkerState, WorkerAct>(
         OracleWorkerProtocolModel { bug_keep_healthy_on_trailing: true }
@@ -508,10 +522,26 @@ test "formal/verify: OracleWorkerProtocolModel explore + liveness + mutation kil
     ])
 }
 
-test "formal/verify: ShrinkColdConfirmModel explore + liveness + mutation kills" {
+test "formal/verify: ShrinkColdConfirmModel explore + ReachTracker + liveness + mutation kills" {
     let sp = verify.spec<ShrinkColdConfirmModel, ShrinkState, ShrinkAct>(ShrinkColdConfirmModel {})
     let space = sp.explore(.{ name: "shrink_cold_confirm", deadlock: true })
+    assert space.is_exhausted()
     sp.liveness(space, .{ name: "shrink_cold_confirm" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "cold_confirmed_reached")
+    rt.expect(.Sometimes, "cold_pass_rejected")
+    rt.expect(.Sometimes, "cold_diff_kind_rejected")
+    rt.expect(.Sometimes, "shrink_transport_halted")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("cold_confirmed_reached", st.phase == 3u8 && st.cold_confirmed)
+            let _ = rt.sometimes("cold_pass_rejected", st.phase == 3u8 && st.cold_outcome == 3u8 && !st.cold_confirmed)
+            let _ = rt.sometimes("cold_diff_kind_rejected", st.phase == 3u8 && st.cold_outcome == 2u8 && !st.cold_confirmed)
+            let _ = rt.sometimes("shrink_transport_halted", st.phase == 3u8 && st.transport_err && !st.cold_confirmed)
+        }
+    }
+    assert rt.check_all().len() == 0u64
 
     let m_kind = verify.spec<ShrinkColdConfirmModel, ShrinkState, ShrinkAct>(
         ShrinkColdConfirmModel { bug_accept_different_kind: true }
@@ -534,5 +564,182 @@ test "formal/verify: ShrinkColdConfirmModel explore + liveness + mutation kills"
         verify.breaks("transport_err_not_confirmed", m_transport, .{ op: .Some("no_false_cold_confirm") }),
         verify.breaks("cold_pass_not_confirmed", m_cold_pass, .{ op: .Some("no_false_cold_confirm") }),
         verify.breaks("cold_diff_not_confirmed", m_cold_diff, .{ op: .Some("no_false_cold_confirm") }),
+    ])
+}
+
+// ===========================================================================
+// 3. Formal Model: Parallel Shard Confluence (`shards.blood` merge_min_trial_index)
+//    Proves EVERY completion interleaving of 3 parallel fuzz workers yields the
+//    exact minimum failing trial_index (order-independent determinism!).
+// ===========================================================================
+
+// done_mask: 3-bit mask of workers that have finished (worker i has trial_index i+1 when hit)
+// hit_mask:  3-bit mask of which completed workers reported a failure
+// best_idx:  0 = None, else 1..3
+@derive(Copy, Eq, Hash)
+priv struct ConfluenceState {
+    pub done_mask: u8,
+    pub hit_mask: u8,
+    pub best_idx: u8,
+}
+
+@derive(Copy, Eq)
+priv enum ConfluenceAct {
+    FinishPass(u8),
+    FinishHit(u8),
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct ParallelShardConfluenceModel {
+    pub bug_last_writer_wins: bool = false,
+}
+
+priv fn min_hit_in_mask(hit_mask: u8) -> u8 {
+    if (hit_mask & 1u8) != 0u8 { return 1u8 }
+    if (hit_mask & 2u8) != 0u8 { return 2u8 }
+    if (hit_mask & 4u8) != 0u8 { return 3u8 }
+    0u8
+}
+
+impl verify.Model<ConfluenceState, ConfluenceAct> for ParallelShardConfluenceModel {
+    fn init(_m: Self, mut out: Vec<ConfluenceState>) {
+        out.push(ConfluenceState { done_mask: 0u8, hit_mask: 0u8, best_idx: 0u8 })
+    }
+
+    fn actions(_m: Self, s: ConfluenceState, mut out: Vec<ConfluenceAct>) {
+        if s.done_mask == 7u8 {
+            out.push(.DoneStutter)
+            return
+        }
+        for w in 0u8..3u8 {
+            let bit: u8 = 1u8 << w
+            if (s.done_mask & bit) == 0u8 {
+                out.push(.FinishPass(w))
+                out.push(.FinishHit(w))
+            }
+        }
+    }
+
+    fn step(m: Self, s: ConfluenceState, a: ConfluenceAct) -> Option<ConfluenceState> {
+        if s.done_mask == 7u8 {
+            return match a { .DoneStutter => .Some(s), _ => .None }
+        }
+        match a {
+            .DoneStutter => .None,
+            .FinishPass(w) => {
+                if w >= 3u8 { return .None }
+                let bit: u8 = 1u8 << w
+                if (s.done_mask & bit) != 0u8 { return .None }
+                .Some(ConfluenceState { done_mask: s.done_mask | bit, hit_mask: s.hit_mask, best_idx: s.best_idx })
+            }
+            .FinishHit(w) => {
+                if w >= 3u8 { return .None }
+                let bit: u8 = 1u8 << w
+                if (s.done_mask & bit) != 0u8 { return .None }
+                let ti: u8 = w + 1u8
+                let next_best: u8 = if m.bug_last_writer_wins {
+                    ti
+                } else if s.best_idx == 0u8 || ti < s.best_idx {
+                    ti
+                } else {
+                    s.best_idx
+                }
+                .Some(ConfluenceState { done_mask: s.done_mask | bit, hit_mask: s.hit_mask | bit, best_idx: next_best })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ConfluenceState, mut broken: Vec<verify.FailureId>) {
+        if s.best_idx != min_hit_in_mask(s.hit_mask) {
+            broken.push(verify.FailureId.invariant("parallel_merge_is_order_independent", .Custom("order_dependent_winner")))
+        }
+    }
+}
+
+impl verify.Named<ConfluenceAct> for ParallelShardConfluenceModel {
+    fn action_name(_m: Self, a: ConfluenceAct) -> str {
+        match a {
+            .FinishPass(_) => "finish_pass",
+            .FinishHit(_) => "finish_hit",
+            .DoneStutter => "done",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ConfluenceSut {
+    pub done_mask: u8,
+    pub hit_mask: u8,
+    pub best: Option<u64>,
+}
+
+impl verify.Sut<ConfluenceState, ConfluenceAct> for ConfluenceSut {
+    fn reset(mut sut: Self) {
+        sut.done_mask = 0u8
+        sut.hit_mask = 0u8
+        sut.best = .None
+    }
+
+    fn apply(mut sut: Self, a: ConfluenceAct) fails { verify.Refused } {
+        if sut.done_mask == 7u8 {
+            match a { .DoneStutter => return, _ => fail verify.Refused {} }
+        }
+        match a {
+            .DoneStutter => fail verify.Refused {},
+            .FinishPass(w) => {
+                if w >= 3u8 { fail verify.Refused {} }
+                let bit: u8 = 1u8 << w
+                if (sut.done_mask & bit) != 0u8 { fail verify.Refused {} }
+                sut.done_mask = sut.done_mask | bit
+                sut.best = merge_min_trial_index(sut.best, .None)
+            }
+            .FinishHit(w) => {
+                if w >= 3u8 { fail verify.Refused {} }
+                let bit: u8 = 1u8 << w
+                if (sut.done_mask & bit) != 0u8 { fail verify.Refused {} }
+                sut.done_mask = sut.done_mask | bit
+                sut.hit_mask = sut.hit_mask | bit
+                sut.best = merge_min_trial_index(sut.best, .Some((w + 1u8).to_u64()))
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ConfluenceState {
+        let best_idx: u8 = match sut.best {
+            .Some(v) => v.to_u8(),
+            .None => 0u8,
+        }
+        ConfluenceState { done_mask: sut.done_mask, hit_mask: sut.hit_mask, best_idx }
+    }
+}
+
+test "formal/verify: ParallelShardConfluenceModel explore + ReachTracker + conform + mutation kill" {
+    let sp = verify.spec<ParallelShardConfluenceModel, ConfluenceState, ConfluenceAct>(ParallelShardConfluenceModel {})
+    let space = sp.explore(.{ name: "parallel_shard_confluence", deadlock: true })
+    assert space.is_exhausted()
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "all_pass_none_winner")
+    rt.expect(.Sometimes, "all_three_hit_picks_worker_1")
+    rt.expect(.Sometimes, "workers_2_and_3_hit_picks_worker_2")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("all_pass_none_winner", st.done_mask == 7u8 && st.hit_mask == 0u8 && st.best_idx == 0u8)
+            let _ = rt.sometimes("all_three_hit_picks_worker_1", st.done_mask == 7u8 && st.hit_mask == 7u8 && st.best_idx == 1u8)
+            let _ = rt.sometimes("workers_2_and_3_hit_picks_worker_2", st.done_mask == 7u8 && st.hit_mask == 6u8 && st.best_idx == 2u8)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = ConfluenceSut { done_mask: 0u8, hit_mask: 0u8, best: .None }
+    sp.conform(space, mut sut, .{ name: "parallel_shard_confluence" })
+
+    let m_last = verify.spec<ParallelShardConfluenceModel, ConfluenceState, ConfluenceAct>(
+        ParallelShardConfluenceModel { bug_last_writer_wins: true }
+    ).try_explore(.{ name: "mutant_last_writer_wins", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("last_writer_wins_rejected", m_last, .{ op: .Some("parallel_merge_is_order_independent") }),
     ])
 }

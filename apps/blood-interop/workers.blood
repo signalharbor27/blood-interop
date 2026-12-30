@@ -7,8 +7,10 @@ priv fn serve_ndjson_stdio(on_line: |str| -> str, on_bad_utf8: |str| -> str) -> 
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let pending = std.bytes.Bytes.with_capacity(8192u64)
-    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let pending = std.bytes.Bytes.with_capacity(16384u64)
+    let chunk = std.bytes.Bytes.with_capacity(16384u64)
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let out_buf = std.bytes.Bytes.with_capacity(16384u64)
     let read_off: u64 = 0u64
     loop {
         chunk.clear()
@@ -17,13 +19,14 @@ priv fn serve_ndjson_stdio(on_line: |str| -> str, on_bad_utf8: |str| -> str) -> 
             break ()
         }
         pending.push_bytes(chunk.view_of())
+        out_buf.clear()
         loop {
             let plen = pending.len()
             let nl = std.bytes.find_byte(pending.view_of(), read_off, plen, '\n')
             if nl >= plen {
                 break ()
             }
-            let line_buf = std.bytes.Bytes.with_capacity(nl - read_off)
+            line_buf.clear()
             if nl > read_off {
                 line_buf.push_bytes(pending.view_of()[read_off..nl])
             }
@@ -38,13 +41,16 @@ priv fn serve_ndjson_stdio(on_line: |str| -> str, on_bad_utf8: |str| -> str) -> 
                 }
                 .Err(err) => on_bad_utf8("${err}"),
             }
-            resp.push("\n")
-            std.sys.Stdio.write_out(resp)?
+            out_buf.push_str(resp)
+            out_buf.push_byte('\n')
+        }
+        if out_buf.len() > 0u64 {
+            std.sys.Stdio.write_out(out_buf.to_str() ?? "")?
         }
         if read_off >= pending.len() {
             pending.clear()
             read_off = 0u64
-        } else if read_off >= 4096u64 {
+        } else if read_off >= 8192u64 {
             let rem = pending.len() - read_off
             let rest = std.bytes.Bytes.with_capacity(rem)
             rest.push_bytes(pending.view_of()[read_off..pending.len()])

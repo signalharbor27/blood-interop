@@ -285,12 +285,13 @@ priv fn run_parquet_shard(
 }
 
 priv fn pick_earliest_hit(move hits: Vec<Option<ShardHit>>) -> Option<interop.CaseResult> {
-    let best_idx: u64 = std.u64.MAX
+    let best_idx: Option<u64> = .None
     let best: Option<interop.CaseResult> = .None
     for item in move hits {
         if item is .Some(hit) {
-            if hit.trial_index < best_idx {
-                best_idx = hit.trial_index
+            let next_best = merge_min_trial_index(best_idx, .Some(hit.trial_index))
+            if best_idx != next_best {
+                best_idx = next_best
                 best = .Some(move hit.result)
             }
         }

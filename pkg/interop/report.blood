@@ -87,27 +87,6 @@ pub struct SuiteReport {
     pub cases: Vec<CaseResult>,
 }
 
-@derive(std.Json)
-pub struct JsonCase {
-    pub id: str,
-    pub outcome: str,
-    pub detail: str,
-    pub oracle_ref: str,
-}
-
-@derive(std.Json)
-pub struct JsonReport {
-    pub schema_version: u64,
-    pub suite: str,
-    pub blood_version: str,
-    pub oracle_name: str,
-    pub oracle_version: str,
-    pub redacted: bool,
-    pub duration_ms: u64 = 0u64,
-    pub counts: SummaryCounts,
-    pub cases: Vec<JsonCase>,
-}
-
 priv fn count_cases(cases: [CaseResult]) -> SummaryCounts {
     let passed: u64 = 0
     let diverged: u64 = 0
@@ -253,31 +232,81 @@ pub fn SuiteReport.exit_code(report: SuiteReport) -> u8 {
     0
 }
 
-pub fn SuiteReport.to_json_model(report: SuiteReport) -> JsonReport {
-    let wire_cases: Vec<JsonCase> = Vec.with_capacity(report.cases.len())
-    for c in report.cases {
-        wire_cases.push(JsonCase {
-            id: c.id.clone(),
-            outcome: c.outcome.label(),
-            detail: c.detail.clone(),
-            oracle_ref: c.oracle_ref.clone(),
-        })
+/// Single-pass zero-intermediate-allocation RFC 8259 JSON string escaper (`"..."`).
+/// Appends directly into `out` (zero heap allocations when `out` has capacity).
+pub fn push_json_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let raw: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > start {
+                out.push_bytes(raw[start..i])
+            }
+            match b {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                0x08u8 => out.push_str("\\b"),
+                0x0cu8 => out.push_str("\\f"),
+                other => {
+                    let hex: [u8; 16] = [
+                        '0', '1', '2', '3', '4', '5', '6', '7',
+                        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+                    ]
+                    out.push_str("\\u00")
+                    out.push_byte(hex[(other >> 4u8).to_u64()])
+                    out.push_byte(hex[(other & 0x0fu8).to_u64()])
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
     }
-    JsonReport {
-        schema_version: report.schema_version,
-        suite: report.suite.clone(),
-        blood_version: report.blood_version.clone(),
-        oracle_name: report.oracle_name.clone(),
-        oracle_version: report.oracle_version.clone(),
-        redacted: report.redacted,
-        duration_ms: report.duration_ms,
-        counts: report.counts,
-        cases: wire_cases,
+    if start < raw.len {
+        out.push_bytes(raw[start..raw.len])
     }
+    out.push_byte('"')
+}
+
+/// Streams `report` directly as JSON into `out` with zero intermediate `JsonReport`/`JsonCase` clones.
+pub fn SuiteReport.write_json_into(report: SuiteReport, mut out: std.bytes.Bytes) {
+    out.push_str("{\"schema_version\":${report.schema_version},\"suite\":")
+    push_json_str(mut out, report.suite)
+    out.push_str(",\"blood_version\":")
+    push_json_str(mut out, report.blood_version)
+    out.push_str(",\"oracle_name\":")
+    push_json_str(mut out, report.oracle_name)
+    out.push_str(",\"oracle_version\":")
+    push_json_str(mut out, report.oracle_version)
+    out.push_str(if report.redacted { ",\"redacted\":true,\"duration_ms\":" } else { ",\"redacted\":false,\"duration_ms\":" })
+    out.push_str("${report.duration_ms},\"counts\":{\"total\":${report.counts.total},\"passed\":${report.counts.passed},\"diverged\":${report.counts.diverged},\"documented_non_goals\":${report.counts.documented_non_goals},\"spec_ambiguous\":${report.counts.spec_ambiguous},\"oracle_bugs\":${report.counts.oracle_bugs},\"withheld\":${report.counts.withheld}},\"cases\":[")
+    for idx in 0u64..report.cases.len() {
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let c = report.cases[idx]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, c.id)
+        out.push_str(",\"outcome\":\"")
+        out.push_str(c.outcome.label())
+        out.push_str("\",\"detail\":")
+        push_json_str(mut out, c.detail)
+        out.push_str(",\"oracle_ref\":")
+        push_json_str(mut out, c.oracle_ref)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
 }
 
 pub fn SuiteReport.to_json(report: SuiteReport) -> str {
-    std.json.encode(report.to_json_model())
+    let out = std.bytes.Bytes.with_capacity(256u64 + report.cases.len() * 128u64)
+    report.write_json_into(mut out)
+    out.to_str() ?? ""
 }
 
 /// Single-pass zero-intermediate-allocation Markdown table-cell escaper.

@@ -31,7 +31,7 @@ priv fn serve_h2_connection(move peer: std.os.Fd, max_conn_ns: u64)
 
     let started: u64 = std.sys.Clock.now()
     while std.sys.Clock.now() - started < max_conn_ns {
-        let step_dl: u64 = std.sys.Clock.now() + 200_000_000u64
+        let step_dl: u64 = std.sys.Clock.now() + 50_000_000u64
         let keep_going: bool = try {
             match socket.next(step_dl)? {
                 .Some(ev) => match move ev {

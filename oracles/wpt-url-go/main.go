@@ -106,6 +106,7 @@ func loadWPT() ([]wptEntry, error) {
 type worker struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
+	writer *bufio.Writer
 	reader *bufio.Reader
 }
 
@@ -128,6 +129,7 @@ func spawnWorker(bin string, args []string) (*worker, error) {
 	return &worker{
 		cmd:    cmd,
 		stdin:  stdin,
+		writer: bufio.NewWriterSize(stdin, 64*1024),
 		reader: bufio.NewReaderSize(stdout, 64*1024),
 	}, nil
 }
@@ -153,8 +155,13 @@ func (w *worker) eval(e wptEntry) (workerResp, error) {
 	if err != nil {
 		return workerResp{}, err
 	}
-	reqBytes = append(reqBytes, '\n')
-	if _, err := w.stdin.Write(reqBytes); err != nil {
+	if _, err := w.writer.Write(reqBytes); err != nil {
+		return workerResp{}, err
+	}
+	if err := w.writer.WriteByte('\n'); err != nil {
+		return workerResp{}, err
+	}
+	if err := w.writer.Flush(); err != nil {
 		return workerResp{}, err
 	}
 	line, err := w.reader.ReadBytes('\n')
@@ -166,6 +173,42 @@ func (w *worker) eval(e wptEntry) (workerResp, error) {
 		return workerResp{}, err
 	}
 	return resp, nil
+}
+
+func (w *worker) evalBatch(batch []wptEntry) ([]workerResp, error) {
+	for _, e := range batch {
+		req := workerReq{
+			InputB64: base64.StdEncoding.EncodeToString([]byte(e.Input)),
+			HasBase:  e.Base != nil,
+		}
+		if e.Base != nil {
+			req.BaseB64 = base64.StdEncoding.EncodeToString([]byte(*e.Base))
+		}
+		reqBytes, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.writer.Write(reqBytes); err != nil {
+			return nil, err
+		}
+		if err := w.writer.WriteByte('\n'); err != nil {
+			return nil, err
+		}
+	}
+	if err := w.writer.Flush(); err != nil {
+		return nil, err
+	}
+	out := make([]workerResp, len(batch))
+	for i := range batch {
+		line, err := w.reader.ReadBytes('\n')
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(line, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func scoreEntry(e wptEntry, r workerResp) caseOut {
@@ -310,17 +353,64 @@ func main() {
 		}
 	}()
 
-	results := runSuite(entries, nWorkers, func(wIdx int, e wptEntry) (workerResp, error) {
-		resp, err := pool[wIdx].eval(e)
-		if err != nil {
-			pool[wIdx].close()
-			if nw, rerr := spawnWorker(*decoder, args); rerr == nil {
-				pool[wIdx] = nw
-			}
-			return workerResp{}, err
+	results := make([]caseOut, len(entries))
+	var wg sync.WaitGroup
+	chunkSize := (len(entries) + nWorkers - 1) / nWorkers
+	for wi := 0; wi < nWorkers; wi++ {
+		start := wi * chunkSize
+		if start >= len(entries) {
+			break
 		}
-		return resp, nil
-	})
+		end := start + chunkSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		wg.Add(1)
+		go func(workerIdx, lo, hi int) {
+			defer wg.Done()
+			const batchSz = 32
+			for cur := lo; cur < hi; cur += batchSz {
+				stop := cur + batchSz
+				if stop > hi {
+					stop = hi
+				}
+				outs, berr := pool[workerIdx].evalBatch(entries[cur:stop])
+				if berr == nil {
+					for i := cur; i < stop; i++ {
+						results[i] = scoreEntry(entries[i], outs[i-cur])
+					}
+					continue
+				}
+				// Isolate any mid-batch worker crash one entry at a time on a fresh worker.
+				for i := cur; i < stop; i++ {
+					pool[workerIdx].close()
+					nw, rerr := spawnWorker(*decoder, args)
+					if rerr != nil {
+						results[i] = caseOut{
+							ID:        fmt.Sprintf("wpt-url-%04d", entries[i].Index),
+							Outcome:   "divergence",
+							Detail:    fmt.Sprintf("worker respawn failed: %v", rerr),
+							OracleRef: fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", entries[i].Index),
+						}
+						continue
+					}
+					pool[workerIdx] = nw
+					resp, err := pool[workerIdx].eval(entries[i])
+					if err != nil {
+						results[i] = caseOut{
+							ID:        fmt.Sprintf("wpt-url-%04d", entries[i].Index),
+							Outcome:   "divergence",
+							Detail:    fmt.Sprintf("worker crashed/EOF: %v", err),
+							OracleRef: fmt.Sprintf("WHATWG URL / WPT urltestdata.json #%d", entries[i].Index),
+						}
+						continue
+					}
+					results[i] = scoreEntry(entries[i], resp)
+				}
+			}
+		}(wi, start, end)
+	}
+	wg.Wait()
 
 	enc := json.NewEncoder(os.Stdout)
 	if err := enc.Encode(payloadOut{

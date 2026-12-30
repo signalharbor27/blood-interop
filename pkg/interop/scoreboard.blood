@@ -9,15 +9,6 @@ pub struct MultiSuiteScoreboard {
     pub suites: Vec<SuiteReport>,
 }
 
-@derive(std.Json)
-priv struct JsonScoreboard {
-    pub schema_version: u64,
-    pub blood_version: str,
-    pub redacted: bool,
-    pub wall_ms: u64 = 0u64,
-    pub suites: Vec<JsonReport>,
-}
-
 pub fn MultiSuiteScoreboard.new(blood_version: str, move suites: Vec<SuiteReport>) -> MultiSuiteScoreboard {
     MultiSuiteScoreboard {
         schema_version: 1,
@@ -86,18 +77,25 @@ pub fn MultiSuiteScoreboard.exit_code(board: MultiSuiteScoreboard) -> u8 {
     worst
 }
 
+/// Streams the full multi-suite scoreboard directly as JSON with zero intermediate clones.
 pub fn MultiSuiteScoreboard.to_json(board: MultiSuiteScoreboard) -> str {
-    let wire_suites: Vec<JsonReport> = Vec.with_capacity(board.suites.len())
+    let est_cases: u64 = 0u64
     for s in board.suites {
-        wire_suites.push(s.to_json_model())
+        est_cases += s.cases.len()
     }
-    std.json.encode(JsonScoreboard {
-        schema_version: board.schema_version,
-        blood_version: board.blood_version.clone(),
-        redacted: board.redacted,
-        wall_ms: board.wall_ms,
-        suites: wire_suites,
-    })
+    let out = std.bytes.Bytes.with_capacity(256u64 + board.suites.len() * 192u64 + est_cases * 128u64)
+    out.push_str("{\"schema_version\":${board.schema_version},\"blood_version\":")
+    push_json_str(mut out, board.blood_version)
+    out.push_str(if board.redacted { ",\"redacted\":true,\"wall_ms\":" } else { ",\"redacted\":false,\"wall_ms\":" })
+    out.push_str("${board.wall_ms},\"suites\":[")
+    for idx in 0u64..board.suites.len() {
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        board.suites[idx].write_json_into(mut out)
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
 }
 
 pub fn MultiSuiteScoreboard.to_markdown(board: MultiSuiteScoreboard) -> str {

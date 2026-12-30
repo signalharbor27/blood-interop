@@ -109,3 +109,36 @@ test "budget(0): push_escaped_md_cell performs zero heap allocations on pre-size
     assert escape_md_cell("plain-no-escapes") == "plain-no-escapes"
     assert escape_md_cell("x|y\nz") == "x\\|y z"
 }
+
+@budget(max_heap_allocs: 0)
+priv fn json_escape_zero_alloc_hot(mut out: std.bytes.Bytes, text: str) {
+    push_json_str(mut out, text)
+}
+
+test "budget(0) + formal/verify: push_json_str is zero-alloc and matches std.json.encode byte-for-byte" {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    json_escape_zero_alloc_hot(mut out, "quote:\" slash:\\ nl:\n tab:\t ctrl:\u{0001} café")
+    let got = out.to_str() ?? ""
+    assert got == std.json.encode("quote:\" slash:\\ nl:\n tab:\t ctrl:\u{0001} café")
+
+    let alphabet: [str; 12] = [
+        "a", "Z", "\"", "\\", "\n", "\r", "\t", "\u{0008}", "\u{000c}", "\u{0000}", "\u{001f}", "é",
+    ]
+    verify.compare(
+        .{ seed: 8259, trials: 300 },
+        |mut t: std.Tape| -> str {
+            let n = t.uint_span(0u64, 16u64)
+            let s: str = ""
+            for _ in 0u64..n {
+                s.push(alphabet[t.pick(12u64)])
+            }
+            s
+        },
+        |s: str| -> str {
+            let buf = std.bytes.Bytes.with_capacity(128u64)
+            push_json_str(mut buf, s)
+            buf.to_str() ?? ""
+        },
+        |s: str| -> str { std.json.encode(s) },
+    )
+}

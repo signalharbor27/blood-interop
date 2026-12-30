@@ -69,6 +69,7 @@ func loadSuite() ([]yamlCase, error) {
 type worker struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
+	writer *bufio.Writer
 	reader *bufio.Reader
 }
 
@@ -91,6 +92,7 @@ func spawnWorker(bin string, args []string) (*worker, error) {
 	return &worker{
 		cmd:    cmd,
 		stdin:  stdin,
+		writer: bufio.NewWriterSize(stdin, 64*1024),
 		reader: bufio.NewReaderSize(stdout, 64*1024),
 	}, nil
 }
@@ -100,31 +102,49 @@ func (w *worker) close() {
 	_ = w.cmd.Wait()
 }
 
-func (w *worker) eval(yamlB64 string) (bool, string, string, error) {
-	reqBytes, err := json.Marshal(workerReq{YamlB64: yamlB64})
-	if err != nil {
-		return false, "", "", err
+type evalResult struct {
+	ok     bool
+	events string
+	errMsg string
+}
+
+func (w *worker) evalBatch(b64s []string) ([]evalResult, error) {
+	for _, b64 := range b64s {
+		reqBytes, err := json.Marshal(workerReq{YamlB64: b64})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.writer.Write(reqBytes); err != nil {
+			return nil, err
+		}
+		if err := w.writer.WriteByte('\n'); err != nil {
+			return nil, err
+		}
 	}
-	reqBytes = append(reqBytes, '\n')
-	if _, err := w.stdin.Write(reqBytes); err != nil {
-		return false, "", "", err
+	if err := w.writer.Flush(); err != nil {
+		return nil, err
 	}
-	line, err := w.reader.ReadBytes('\n')
-	if err != nil {
-		return false, "", "", err
+	out := make([]evalResult, len(b64s))
+	for i := range b64s {
+		line, err := w.reader.ReadBytes('\n')
+		if err != nil {
+			return nil, err
+		}
+		var resp workerResp
+		if err := json.Unmarshal(line, &resp); err != nil {
+			return nil, err
+		}
+		if !resp.OK {
+			out[i] = evalResult{ok: false, errMsg: resp.Error}
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(resp.EventsB64)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = evalResult{ok: true, events: string(raw)}
 	}
-	var resp workerResp
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return false, "", "", err
-	}
-	if !resp.OK {
-		return false, "", resp.Error, nil
-	}
-	raw, err := base64.StdEncoding.DecodeString(resp.EventsB64)
-	if err != nil {
-		return false, "", "", err
-	}
-	return true, string(raw), "", nil
+	return out, nil
 }
 
 func normalizeEvents(s string) string {
@@ -260,9 +280,50 @@ func main() {
 		}
 	}()
 
-	results := runSuite(cases, nWorkers, func(wIdx int, tc yamlCase) (bool, string, string, error) {
-		return pool[wIdx].eval(tc.YamlB64)
-	})
+	results := make([]caseOut, len(cases))
+	var wg sync.WaitGroup
+	chunkSize := (len(cases) + nWorkers - 1) / nWorkers
+	for wi := 0; wi < nWorkers; wi++ {
+		start := wi * chunkSize
+		if start >= len(cases) {
+			break
+		}
+		end := start + chunkSize
+		if end > len(cases) {
+			end = len(cases)
+		}
+		wg.Add(1)
+		go func(workerIdx, lo, hi int) {
+			defer wg.Done()
+			const batch = 32
+			for cur := lo; cur < hi; cur += batch {
+				stop := cur + batch
+				if stop > hi {
+					stop = hi
+				}
+				b64s := make([]string, stop-cur)
+				for i := cur; i < stop; i++ {
+					b64s[i-cur] = cases[i].YamlB64
+				}
+				outs, berr := pool[workerIdx].evalBatch(b64s)
+				for i := cur; i < stop; i++ {
+					tc := cases[i]
+					if berr != nil {
+						results[i] = caseOut{
+							ID:        fmt.Sprintf("yaml-%s", strings.ReplaceAll(tc.ID, "/", "-")),
+							Outcome:   "oracle-bug",
+							Detail:    berr.Error(),
+							OracleRef: fmt.Sprintf("yaml-test-suite %s", tc.ID),
+						}
+						continue
+					}
+					r := outs[i-cur]
+					results[i] = scoreCase(tc, r.ok, r.events, r.errMsg)
+				}
+			}
+		}(wi, start, end)
+	}
+	wg.Wait()
 
 	enc := json.NewEncoder(os.Stdout)
 	if err := enc.Encode(payloadOut{

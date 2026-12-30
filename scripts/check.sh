@@ -21,6 +21,7 @@ fi
 echo "==> Hygiene: shell syntax, zero Python, 800-line cap on hand-written .blood"
 sh -n scripts/check.sh
 sh -n scripts/run-all.sh
+sh -n scripts/prove-empirical.sh
 
 py_files=$(find . -path './.git' -prune -o -path './target' -prune -o \( -name '*.py' -o -name '*.pyw' -o -name '*.pyi' \) -print)
 if [ -n "$py_files" ]; then

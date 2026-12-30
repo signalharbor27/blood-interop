@@ -7,6 +7,16 @@ pub struct FuzzShard {
     pub count: u64,
 }
 
+/// Pure order-independent merge of parallel shard failure indices: returns the
+/// strictly minimum failing `trial_index` across any worker completion ordering.
+pub fn merge_min_trial_index(current: Option<u64>, incoming: Option<u64>) -> Option<u64> {
+    match (current, incoming) {
+        (.None, b) => b,
+        (a, .None) => a,
+        (.Some(a), .Some(b)) => if b < a { .Some(b) } else { .Some(a) },
+    }
+}
+
 /// Partitions `0..trials` across `min(trials, clamp(jobs, 1, 16))` contiguous non-empty
 /// shards so parallel workers explore disjoint seed ranges with zero overlap or gap.
 pub fn plan_fuzz_shards(trials: u64, jobs: u64) -> Vec<FuzzShard> {

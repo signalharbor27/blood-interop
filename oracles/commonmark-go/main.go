@@ -68,6 +68,7 @@ func loadSpec() ([]specExample, error) {
 type worker struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
+	writer *bufio.Writer
 	reader *bufio.Reader
 }
 
@@ -90,6 +91,7 @@ func spawnWorker(bin string, args []string) (*worker, error) {
 	return &worker{
 		cmd:    cmd,
 		stdin:  stdin,
+		writer: bufio.NewWriterSize(stdin, 64*1024),
 		reader: bufio.NewReaderSize(stdout, 64*1024),
 	}, nil
 }
@@ -99,33 +101,46 @@ func (w *worker) close() {
 	_ = w.cmd.Wait()
 }
 
-func (w *worker) render(markdown string) (string, error) {
-	reqBytes, err := json.Marshal(workerReq{
-		MdB64: base64.StdEncoding.EncodeToString([]byte(markdown)),
-	})
-	if err != nil {
-		return "", err
+// renderBatch pipelines a slice of Markdown inputs in one flushed pipe write,
+// eliminating per-case synchronous round-trip syscalls.
+func (w *worker) renderBatch(inputs []string) ([]string, error) {
+	for _, md := range inputs {
+		reqBytes, err := json.Marshal(workerReq{
+			MdB64: base64.StdEncoding.EncodeToString([]byte(md)),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.writer.Write(reqBytes); err != nil {
+			return nil, err
+		}
+		if err := w.writer.WriteByte('\n'); err != nil {
+			return nil, err
+		}
 	}
-	reqBytes = append(reqBytes, '\n')
-	if _, err := w.stdin.Write(reqBytes); err != nil {
-		return "", err
+	if err := w.writer.Flush(); err != nil {
+		return nil, err
 	}
-	line, err := w.reader.ReadBytes('\n')
-	if err != nil {
-		return "", err
+	out := make([]string, len(inputs))
+	for i := range inputs {
+		line, err := w.reader.ReadBytes('\n')
+		if err != nil {
+			return nil, err
+		}
+		var resp workerResp
+		if err := json.Unmarshal(line, &resp); err != nil {
+			return nil, err
+		}
+		if !resp.OK {
+			return nil, fmt.Errorf("worker error: %s", resp.Error)
+		}
+		raw, err := base64.StdEncoding.DecodeString(resp.HTMLB64)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = string(raw)
 	}
-	var resp workerResp
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return "", err
-	}
-	if !resp.OK {
-		return "", fmt.Errorf("worker error: %s", resp.Error)
-	}
-	raw, err := base64.StdEncoding.DecodeString(resp.HTMLB64)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
+	return out, nil
 }
 
 func runExamples(examples []specExample, workers int, renderFn func(wIdx int, md string) (string, error)) []caseOut {
@@ -250,9 +265,51 @@ func main() {
 		}
 	}()
 
-	cases := runExamples(examples, nWorkers, func(wIdx int, md string) (string, error) {
-		return pool[wIdx].render(md)
-	})
+	cases := make([]caseOut, len(examples))
+	var wg sync.WaitGroup
+	chunkSize := (len(examples) + nWorkers - 1) / nWorkers
+	for wi := 0; wi < nWorkers; wi++ {
+		start := wi * chunkSize
+		if start >= len(examples) {
+			break
+		}
+		end := start + chunkSize
+		if end > len(examples) {
+			end = len(examples)
+		}
+		wg.Add(1)
+		go func(workerIdx, lo, hi int) {
+			defer wg.Done()
+			const batch = 32
+			for cur := lo; cur < hi; cur += batch {
+				stop := cur + batch
+				if stop > hi {
+					stop = hi
+				}
+				mds := make([]string, stop-cur)
+				for i := cur; i < stop; i++ {
+					mds[i-cur] = examples[i].Markdown
+				}
+				outs, berr := pool[workerIdx].renderBatch(mds)
+				for i := cur; i < stop; i++ {
+					ex := examples[i]
+					id := fmt.Sprintf("cm-%03d-%s", ex.Example, slug(ex.Section))
+					ref := fmt.Sprintf("CommonMark 0.31.2 Example %d (%s)", ex.Example, ex.Section)
+					if berr != nil {
+						cases[i] = caseOut{ID: id, Outcome: "oracle-bug", Detail: berr.Error(), OracleRef: ref}
+						continue
+					}
+					got := outs[i-cur]
+					if got == ex.HTML {
+						cases[i] = caseOut{ID: id, Outcome: "pass", Detail: "exact HTML match", OracleRef: ref}
+					} else {
+						cases[i] = caseOut{ID: id, Outcome: "divergence", Detail: fmt.Sprintf("got %q, want %q", truncate(got, 180), truncate(ex.HTML, 180)), OracleRef: ref}
+					}
+				}
+			}
+		}(wi, start, end)
+	}
+	wg.Wait()
 
 	enc := json.NewEncoder(os.Stdout)
 	if err := enc.Encode(payloadOut{

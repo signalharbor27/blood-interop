@@ -510,14 +510,14 @@ priv fn case_timeout_and_reuse(mut client: interop.v1.InteropServiceClient, orac
         .Err(st) => return interop.CaseResult.divergence("timeout-and-channel-reuse", "baseline unary failed: ${st.code} ${st.message}", oracle_ref),
     }
 
-    let opts = grpc.CallOptions.default().with_timeout_ms(120)
+    let opts = grpc.CallOptions.default().with_timeout_ms(35)
     let slow_res = try client.sleep_with(interop.v1.SleepRequest { sleep_ms: 2_000 }, move opts)
     let timed_out = match move slow_res {
         .Ok(_) => false,
         .Err(st) => st.code is .DeadlineExceeded,
     }
     if !timed_out {
-        return interop.CaseResult.divergence("timeout-and-channel-reuse", "expected DeadlineExceeded on 2000ms sleep with 120ms timeout", oracle_ref)
+        return interop.CaseResult.divergence("timeout-and-channel-reuse", "expected DeadlineExceeded on 2000ms sleep with 35ms timeout", oracle_ref)
     }
     // Reuse the exact same H2 connection and verify the wire RST_STREAM(CANCEL) frame arrived (or server observed deadline).
     let wire_reset = for attempt in 0u64..10u64 {

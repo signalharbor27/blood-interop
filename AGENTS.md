@@ -36,5 +36,6 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 ```sh
 BLOOD_CC="${BLOOD_CC:-clang-18}" sh scripts/check.sh
 BLOOD_CC="${BLOOD_CC:-clang-18}" blood bench
+sh scripts/prove-empirical.sh
 sh scripts/run-all.sh
 ```

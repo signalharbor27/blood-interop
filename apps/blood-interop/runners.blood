@@ -187,7 +187,7 @@ priv fn exec_h2spec_shard(h2spec_bin: str, port: u16, sections: str) -> Result<O
     cmd.args.push("--port")
     cmd.args.push("${port}")
     cmd.args.push("--timeout")
-    cmd.args.push("300ms")
+    cmd.args.push("75ms")
     cmd.args.push("--sections")
     cmd.args.push(sections.clone())
     cmd.timeout_ns = 90_000_000_000
@@ -224,7 +224,7 @@ priv fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
             }
             // Partition all 145 RFC 7540/9113 sections across 4 concurrent OS processes
             // (eliminating upstream h2spec's global-indent data race while overlapping
-            // independent 300ms timeout probes against Blood's 8-worker H2Socket pool).
+            // independent 75ms timeout probes against Blood's 8-worker H2Socket pool).
             let t0: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
                 exec_h2spec_shard(h2bin, port, "generic,http2/3.5,http2/4.1,http2/4.2,http2/4.3,http2/5.1,http2/5.4.1,http2/5.5")
             }

@@ -1,4 +1,5 @@
-/// Statistical `blood bench` microbenchmarks for pure-Blood `zstd`, `lz4-frame`, `xz`, `gzip`.
+/// Statistical `blood bench` microbenchmarks for pure-Blood `zstd`, `lz4-frame`, `gzip`
+/// using zero-allocation reusable scratch workspaces and pre-sized output buffers.
 namespace compress_interop
 
 priv fn bench_payload_4k() -> Vec<u8> {
@@ -14,11 +15,17 @@ priv fn bench_payload_4k() -> Vec<u8> {
 
 pub fn bench_zstd_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
     let src = bench_payload_4k()
+    let csc = std.compress.zstd.CompressScratch.new()
+    let dsc = std.compress.zstd.DecompressScratch.new()
+    let comp: Vec<u8> = Vec.with_capacity(8192u64)
+    let dec: Vec<u8> = Vec.with_capacity(8192u64)
     let acc: u64 = 0u64
     while b.step() {
-        let comp = std.compress.zstd.compress(src.view_of())
-        if (try std.compress.zstd.decompress(comp.view_of(), 8192u64)) is .Ok(dec) {
-            acc = acc.wrapping_add(dec.len())
+        comp.clear()
+        dec.clear()
+        let _ = std.compress.zstd.compress_with_scratch_into(src.view_of(), mut csc, mut comp)
+        if (try std.compress.zstd.decompress_with_scratch_into(comp.view_of(), 8192u64, mut dsc, mut dec)) is .Ok(n) {
+            acc = acc.wrapping_add(n)
         }
     }
     acc
@@ -26,11 +33,18 @@ pub fn bench_zstd_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_lz4_frame_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
     let src = bench_payload_4k()
+    let csc = lz4.CompressScratch.new()
+    let dsc = lz4.DecompressScratch.new()
+    let comp: Vec<u8> = Vec.with_capacity(8192u64)
+    let dec: Vec<u8> = Vec.with_capacity(8192u64)
+    let opts = lz4.FrameOptions.default()
     let acc: u64 = 0u64
     while b.step() {
-        let comp = lz4.compress_frame(src.view_of())
-        if (try lz4.decompress_frame(comp.view_of(), 8192u64)) is .Ok(dec) {
-            acc = acc.wrapping_add(dec.len())
+        comp.clear()
+        dec.clear()
+        let _ = lz4.compress_frame_with_scratch_into(src.view_of(), opts, mut csc, mut comp)
+        if (try lz4.decompress_frame_with_scratch_into(comp.view_of(), 8192u64, mut dsc, mut dec)) is .Ok(n) {
+            acc = acc.wrapping_add(n)
         }
     }
     acc
@@ -38,11 +52,16 @@ pub fn bench_lz4_frame_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_gzip_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
     let src = bench_payload_4k()
+    let csc = std.compress.deflate.CompressScratch.new()
+    let comp: Vec<u8> = Vec.with_capacity(8192u64)
+    let dec: Vec<u8> = Vec.with_capacity(8192u64)
     let acc: u64 = 0u64
     while b.step() {
-        let comp = std.compress.gzip.compress(src.view_of())
-        if (try std.compress.gzip.decompress(comp.view_of(), 8192u64)) is .Ok(dec) {
-            acc = acc.wrapping_add(dec.len())
+        comp.clear()
+        dec.clear()
+        let _ = std.compress.gzip.compress_with_scratch_into(src.view_of(), mut csc, mut comp)
+        if (try std.compress.gzip.decompress_into(comp.view_of(), 8192u64, mut dec)) is .Ok(n) {
+            acc = acc.wrapping_add(n)
         }
     }
     acc

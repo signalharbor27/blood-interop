@@ -1,0 +1,172 @@
+/// Formal verification suite (`pkg/verify`) for `compress_interop.classify_mutant_outcome`.
+///
+/// Proves via exhaustive BFS (`explore`), `ReachTracker` non-vacuity assertions,
+/// real production `verify.Sut` `conform`, and `verify.breaks` mutation kills that:
+/// 1. Transport failures ALWAYS map to `OracleBug` (never `Pass` or `Divergence`).
+/// 2. Any Blood-accepted stream rejected by C reference ALWAYS maps to `Divergence`.
+/// 3. Any dual-accepted stream with differing decoded bytes ALWAYS maps to `Divergence`.
+/// 4. Dual-accepted identical bytes and dual-rejected streams cleanly map to `Pass` (`.None`).
+namespace compress_interop
+
+// c_status: 0 = Ok, 1 = CodecReject, 2 = TransportErr
+// verdict:  0 = None (Pass), 1 = Divergence, 2 = OracleBug
+@derive(Copy, Eq, Hash)
+priv struct MutantState {
+    pub c_status: u8,
+    pub b_ok: bool,
+    pub bytes_eq: bool,
+    pub verdict: u8,
+}
+
+@derive(Copy, Eq)
+priv enum MutantAct {
+    SetCStatus(u8),
+    ToggleBOk,
+    ToggleBytesEq,
+}
+
+@derive(Copy)
+priv struct CompressMutantVerdictModel {
+    pub bug_ignore_c_reject: bool = false,
+    pub bug_ignore_byte_diff: bool = false,
+    pub bug_hide_transport: bool = false,
+}
+
+priv fn model_verdict(m: CompressMutantVerdictModel, c_status: u8, b_ok: bool, bytes_eq: bool) -> u8 {
+    if c_status == 2u8 {
+        return if m.bug_hide_transport { 0u8 } else { 2u8 }
+    }
+    if c_status == 0u8 && b_ok {
+        return if !bytes_eq && !m.bug_ignore_byte_diff { 1u8 } else { 0u8 }
+    }
+    if c_status == 1u8 && b_ok {
+        return if m.bug_ignore_c_reject { 0u8 } else { 1u8 }
+    }
+    0u8
+}
+
+impl verify.Model<MutantState, MutantAct> for CompressMutantVerdictModel {
+    fn init(m: Self, mut out: Vec<MutantState>) {
+        out.push(MutantState { c_status: 0u8, b_ok: false, bytes_eq: false, verdict: model_verdict(m, 0u8, false, false) })
+    }
+
+    fn actions(_m: Self, s: MutantState, mut out: Vec<MutantAct>) {
+        for cs in 0u8..3u8 {
+            if cs != s.c_status { out.push(.SetCStatus(cs)) }
+        }
+        out.push(.ToggleBOk)
+        out.push(.ToggleBytesEq)
+    }
+
+    fn step(m: Self, s: MutantState, a: MutantAct) -> Option<MutantState> {
+        match a {
+            .SetCStatus(cs) => if cs < 3u8 {
+                .Some(MutantState { c_status: cs, b_ok: s.b_ok, bytes_eq: s.bytes_eq, verdict: model_verdict(m, cs, s.b_ok, s.bytes_eq) })
+            } else { .None },
+            .ToggleBOk => .Some(MutantState { c_status: s.c_status, b_ok: !s.b_ok, bytes_eq: s.bytes_eq, verdict: model_verdict(m, s.c_status, !s.b_ok, s.bytes_eq) }),
+            .ToggleBytesEq => .Some(MutantState { c_status: s.c_status, b_ok: s.b_ok, bytes_eq: !s.bytes_eq, verdict: model_verdict(m, s.c_status, s.b_ok, !s.bytes_eq) }),
+        }
+    }
+
+    fn check(_m: Self, s: MutantState, mut broken: Vec<verify.FailureId>) {
+        if s.c_status == 2u8 && s.verdict != 2u8 {
+            broken.push(verify.FailureId.invariant("transport_always_oracle_bug", .Custom("hidden_transport")))
+        }
+        if s.c_status == 1u8 && s.b_ok && s.verdict != 1u8 {
+            broken.push(verify.FailureId.invariant("c_reject_b_accept_is_divergence", .Custom("silent_corrupt_accept")))
+        }
+        if s.c_status == 0u8 && s.b_ok && !s.bytes_eq && s.verdict != 1u8 {
+            broken.push(verify.FailureId.invariant("dual_accept_diff_bytes_is_divergence", .Custom("silent_byte_diff")))
+        }
+    }
+}
+
+impl verify.Named<MutantAct> for CompressMutantVerdictModel {
+    fn action_name(_m: Self, a: MutantAct) -> str {
+        match a {
+            .SetCStatus(_) => "set_c_status",
+            .ToggleBOk => "toggle_b_ok",
+            .ToggleBytesEq => "toggle_bytes_eq",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CompressMutantSut {
+    pub c_status: u8,
+    pub b_ok: bool,
+    pub bytes_eq: bool,
+}
+
+impl verify.Sut<MutantState, MutantAct> for CompressMutantSut {
+    fn reset(mut sut: Self) {
+        sut.c_status = 0u8
+        sut.b_ok = false
+        sut.bytes_eq = false
+    }
+
+    fn apply(mut sut: Self, a: MutantAct) fails { verify.Refused } {
+        match a {
+            .SetCStatus(cs) => {
+                if cs >= 3u8 { fail verify.Refused {} }
+                sut.c_status = cs
+            }
+            .ToggleBOk => sut.b_ok = !sut.b_ok,
+            .ToggleBytesEq => sut.bytes_eq = !sut.bytes_eq,
+        }
+    }
+
+    fn observe(sut: Self) -> MutantState {
+        let res = classify_mutant_outcome("zstd", sut.c_status, sut.b_ok, sut.bytes_eq, "formal-detail")
+        let verdict: u8 = match res {
+            .None => 0u8,
+            .Some(cr) => match cr.outcome {
+                .Divergence => 1u8,
+                .OracleBug => 2u8,
+                _ => 3u8,
+            },
+        }
+        MutantState { c_status: sut.c_status, b_ok: sut.b_ok, bytes_eq: sut.bytes_eq, verdict }
+    }
+}
+
+test "formal/verify: CompressMutantVerdictModel explore + ReachTracker + conform + mutation kills" {
+    let sp = verify.spec<CompressMutantVerdictModel, MutantState, MutantAct>(CompressMutantVerdictModel {})
+    let space = sp.explore(.{ name: "compress_mutant_verdict", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 12u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "transport_oracle_bug_reached")
+    rt.expect(.Sometimes, "corrupt_accept_divergence_reached")
+    rt.expect(.Sometimes, "byte_diff_divergence_reached")
+    rt.expect(.Sometimes, "clean_agreement_reached")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("transport_oracle_bug_reached", st.c_status == 2u8 && st.verdict == 2u8)
+            let _ = rt.sometimes("corrupt_accept_divergence_reached", st.c_status == 1u8 && st.b_ok && st.verdict == 1u8)
+            let _ = rt.sometimes("byte_diff_divergence_reached", st.c_status == 0u8 && st.b_ok && !st.bytes_eq && st.verdict == 1u8)
+            let _ = rt.sometimes("clean_agreement_reached", st.c_status == 0u8 && st.b_ok && st.bytes_eq && st.verdict == 0u8)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = CompressMutantSut { c_status: 0u8, b_ok: false, bytes_eq: false }
+    sp.conform(space, mut sut, .{ name: "compress_mutant_verdict" })
+
+    let m_crej = verify.spec<CompressMutantVerdictModel, MutantState, MutantAct>(
+        CompressMutantVerdictModel { bug_ignore_c_reject: true }
+    ).try_explore(.{ name: "mutant_ignore_c_reject", deadlock: true }).verdict
+    let m_diff = verify.spec<CompressMutantVerdictModel, MutantState, MutantAct>(
+        CompressMutantVerdictModel { bug_ignore_byte_diff: true }
+    ).try_explore(.{ name: "mutant_ignore_byte_diff", deadlock: true }).verdict
+    let m_tr = verify.spec<CompressMutantVerdictModel, MutantState, MutantAct>(
+        CompressMutantVerdictModel { bug_hide_transport: true }
+    ).try_explore(.{ name: "mutant_hide_transport", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("c_reject_caught", m_crej, .{ op: .Some("c_reject_b_accept_is_divergence") }),
+        verify.breaks("byte_diff_caught", m_diff, .{ op: .Some("dual_accept_diff_bytes_is_divergence") }),
+        verify.breaks("transport_caught", m_tr, .{ op: .Some("transport_always_oracle_bug") }),
+    ])
+}
