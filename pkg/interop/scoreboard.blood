@@ -42,8 +42,11 @@ pub fn MultiSuiteScoreboard.with_wall_ms(move board: MultiSuiteScoreboard, ms: u
 /// qualified syntax `"<suite>:<oracle_name>:<case_id>"`. Bare case IDs never match in
 /// multi-suite mode so clearing one oracle's finding cannot disclose another oracle's failure.
 priv fn scoped_cleared_ids(suite: str, oracle_name: str, cleared_ids: [str]) -> Vec<str> {
-    let prefix = "${suite}:${oracle_name}:"
     let out: Vec<str> = []
+    if cleared_ids.len() == 0u64 {
+        return out
+    }
+    let prefix = "${suite}:${oracle_name}:"
     for entry in cleared_ids {
         if entry.starts_with(prefix) && entry.len() > prefix.len() {
             out.push(entry[prefix.len()..entry.len()].clone())
@@ -98,7 +101,7 @@ pub fn MultiSuiteScoreboard.to_json(board: MultiSuiteScoreboard) -> str {
 }
 
 pub fn MultiSuiteScoreboard.to_markdown(board: MultiSuiteScoreboard) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(384u64 + board.suites.len() * 112u64)
     let tot_cases: u64 = 0u64
     let tot_pass: u64 = 0u64
     let tot_div: u64 = 0u64
@@ -107,15 +110,13 @@ pub fn MultiSuiteScoreboard.to_markdown(board: MultiSuiteScoreboard) -> str {
     let tot_obug: u64 = 0u64
     let tot_withheld: u64 = 0u64
 
-    let safe_ver = escape_md_cell(board.blood_version)
-    out.push_str("# Blood External-Oracle Conformance Scoreboard\n\n")
-    out.push_str("- **Blood:** `${safe_ver}`\n")
-    out.push_str("- **Suites:** ${board.suites.len()}")
+    out.push_str("# Blood External-Oracle Conformance Scoreboard\n\n- **Blood:** `")
+    push_escaped_md_cell(mut out, board.blood_version)
+    out.push_str("`\n- **Suites:** ${board.suites.len()}")
     if board.wall_ms > 0u64 {
         out.push_str(" (wall: ${board.wall_ms} ms)")
     }
-    out.push_str("\n\n")
-    out.push_str("| Suite | Oracle | Pass | Diverged | Non-Goal | Ambiguous | Oracle Err | Withheld | Time |\n")
+    out.push_str("\n\n| Suite | Oracle | Pass | Diverged | Non-Goal | Ambiguous | Oracle Err | Withheld | Time |\n")
     out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
     for s in board.suites {
         let c = s.counts
@@ -126,9 +127,13 @@ pub fn MultiSuiteScoreboard.to_markdown(board: MultiSuiteScoreboard) -> str {
         tot_amb += c.spec_ambiguous
         tot_obug += c.oracle_bugs
         tot_withheld += c.withheld
-        let safe_suite = escape_md_cell(s.suite)
-        let safe_oracle = escape_md_cell("${s.oracle_name}@${s.oracle_version}")
-        out.push_str("| `${safe_suite}` | `${safe_oracle}` | ${c.passed}/${c.total} | ${c.diverged} | ${c.documented_non_goals} | ${c.spec_ambiguous} | ${c.oracle_bugs} | ${c.withheld} | ${s.duration_ms} ms |\n")
+        out.push_str("| `")
+        push_escaped_md_cell(mut out, s.suite)
+        out.push_str("` | `")
+        push_escaped_md_cell(mut out, s.oracle_name)
+        out.push_byte('@')
+        push_escaped_md_cell(mut out, s.oracle_version)
+        out.push_str("` | ${c.passed}/${c.total} | ${c.diverged} | ${c.documented_non_goals} | ${c.spec_ambiguous} | ${c.oracle_bugs} | ${c.withheld} | ${s.duration_ms} ms |\n")
     }
     out.push_str("| **Total** | — | **${tot_pass}/${tot_cases}** | **${tot_div}** | **${tot_ng}** | **${tot_amb}** | **${tot_obug}** | **${tot_withheld}** | **${board.wall_ms} ms** |\n")
     out.to_str() ?? ""

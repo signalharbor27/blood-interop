@@ -1,0 +1,69 @@
+/// Pure-Blood YAML 1.2.2 (`yaml-test-suite data-2022-01-17`) conformance adapter (`caps: []`).
+///
+/// Reuses caller-owned `yaml.ParseScratch` and `yaml.Doc` buffers with zero-copy
+/// `Doc.parse_all_view_into` + `Doc.to_events_with` across all 402 suite cases.
+namespace yaml_interop
+
+@derive(std.Json)
+pub struct YamlEvalReq {
+    pub yaml_b64: str,
+}
+
+@derive(std.Json)
+pub struct YamlEvalResp {
+    pub ok: bool,
+    pub events_b64: str,
+    pub error: str,
+}
+
+/// Parses raw YAML stream bytes zero-copy into `(scratch, doc)` and emits `test.event` text.
+pub fn eval_yaml_events_into(
+    mut scratch: yaml.ParseScratch,
+    mut doc: yaml.Doc,
+    raw_bytes: [u8],
+) -> Result<str, str> {
+    yaml.Doc.parse_all_view_into(raw_bytes, mut scratch, mut doc) catch {
+        err => return .Err("${err}"),
+    }
+    .Ok(doc.to_events_with(raw_bytes))
+}
+
+/// Handles one NDJSON line (`YamlEvalReq`) using reusable `(scratch, doc)` buffers
+/// and returns one NDJSON line (`YamlEvalResp`).
+pub fn handle_ndjson_line(
+    mut scratch: yaml.ParseScratch,
+    mut doc: yaml.Doc,
+    line: str,
+) -> str {
+    let req = std.json.decode<YamlEvalReq>(line) catch {
+        err => return std.json.encode(YamlEvalResp {
+            ok: false,
+            events_b64: "",
+            error: "bad yaml worker request json: ${err}",
+        }),
+    }
+    let b64_bytes: [u8] = req.yaml_b64
+    let raw_bytes = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        err => return std.json.encode(YamlEvalResp {
+            ok: false,
+            events_b64: "",
+            error: "bad yaml_b64: ${err}",
+        }),
+    }
+    match eval_yaml_events_into(mut scratch, mut doc, raw_bytes.view_of()) {
+        .Ok(ev) => {
+            let ev_bytes: [u8] = ev
+            let ev_b64 = std.enc.base64_str(ev_bytes, .Standard)
+            std.json.encode(YamlEvalResp {
+                ok: true,
+                events_b64: move ev_b64,
+                error: "",
+            })
+        }
+        .Err(msg) => std.json.encode(YamlEvalResp {
+            ok: false,
+            events_b64: "",
+            error: move msg,
+        }),
+    }
+}

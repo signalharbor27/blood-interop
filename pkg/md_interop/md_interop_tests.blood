@@ -1,0 +1,85 @@
+/// Independent-oracle CommonMark 0.31.2 vectors, reusable-Renderer differential
+/// proof (`verify.compare`), and arbitrary-bytes non-trap proof (`verify.property`).
+namespace md_interop
+
+test "commonmark_0_31_2_published_spec_vectors" {
+    let r = md.Renderer.html(commonmark_options())
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+
+    // CommonMark 0.31.2 Example 1 (Tabs)
+    render_commonmark_into(mut r, mut out, std.bytes.of_str("\tfoo\tbaz\t\tbim\n").view_of())
+    assert out.clone().into_str_lossy() == "<pre><code>foo\tbaz\t\tbim\n</code></pre>\n"
+
+    // CommonMark 0.31.2 Example 62 (ATX headings)
+    render_commonmark_into(mut r, mut out, std.bytes.of_str("# foo\n## foo\n").view_of())
+    assert out.clone().into_str_lossy() == "<h1>foo</h1>\n<h2>foo</h2>\n"
+
+    // CommonMark 0.31.2 Example 148 (Raw HTML block passthrough under unsafe_html)
+    render_commonmark_into(mut r, mut out, std.bytes.of_str("<div>\n*foo*\n</div>\n").view_of())
+    assert out.clone().into_str_lossy() == "<div>\n*foo*\n</div>\n"
+
+    // CommonMark 0.31.2 Example 311 (Entity references)
+    render_commonmark_into(mut r, mut out, std.bytes.of_str("&nbsp; &amp; &copy;\n").view_of())
+    assert out.clone().into_str_lossy() == "<p>\u{00a0} &amp; ©</p>\n"
+}
+
+test "ndjson_worker_roundtrip_and_invalid_base64" {
+    let r = md.Renderer.html(commonmark_options())
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+
+    let req = std.json.encode(MdRenderReq {
+        md_b64: std.enc.base64_str(std.bytes.of_str("*hi*\n").view_of(), .Standard),
+    })
+    let resp_line = handle_ndjson_line(mut r, mut out, req)
+    let resp = std.json.decode<MdRenderResp>(resp_line)?
+    assert resp.ok
+    let b64: [u8] = resp.html_b64
+    let decoded = std.enc.base64_decode_vec(b64, .Standard)?
+    assert decoded.into_str_lossy() == "<p><em>hi</em></p>\n"
+
+    let bad = std.json.decode<MdRenderResp>(handle_ndjson_line(mut r, mut out, "{\"md_b64\":\"!!!\"}"))?
+    assert !bad.ok
+}
+
+priv fn gen_markdown_doc(mut t: std.Tape) -> str {
+    let tokens: [str; 14] = [
+        "# ", "## ", "> ", "- ", "1. ", "*a*", "**b**", "`c`",
+        "[x][1]", "[1]: /u \"t\"", "<div>", "\n", "\t", "foo &amp; bar",
+    ]
+    let n = t.uint_span(0u64, 16u64)
+    let s: str = ""
+    for _ in 0u64..n {
+        s.push(tokens[t.pick(14u64)])
+    }
+    s
+}
+
+test "formal/verify: Renderer.reset reuse matches fresh md.to_html_with byte-for-byte" {
+    let r = md.Renderer.html(commonmark_options())
+    let out: Vec<u8> = Vec.with_capacity(512u64)
+    // Prime with a reference-definition doc so any leaked link-ref state is exposed.
+    render_commonmark_into(mut r, mut out, std.bytes.of_str("[1]: https://leaked.invalid\n").view_of())
+
+    verify.property(seed: 312, trials: 200) { mut t =>
+        let doc = gen_markdown_doc(mut t)
+        let bytes: [u8] = doc
+        render_commonmark_into(mut r, mut out, bytes)
+        let reused = out.clone().into_str_lossy()
+        let fresh = md.to_html_with(doc, commonmark_options())
+        reused == fresh
+    }
+}
+
+test "formal/verify: commonmark adapter never traps on arbitrary byte streams" {
+    let r = md.Renderer.html(commonmark_options())
+    let out: Vec<u8> = Vec.with_capacity(512u64)
+    verify.property(seed: 652, trials: 200) { mut t =>
+        let n = t.uint_span(0u64, 96u64)
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            buf.push(t.pick(256u64).to_u8())
+        }
+        render_commonmark_into(mut r, mut out, buf.view_of())
+        true
+    }
+}

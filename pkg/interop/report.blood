@@ -180,22 +180,37 @@ priv fn is_cleared(id: str, cleared_ids: [str]) -> bool {
 /// entries unconditionally) is redacted with its id, detail, and oracle ref stripped.
 pub fn SuiteReport.redact_for_public(report: SuiteReport, cleared_ids: [str]) -> SuiteReport {
     let cleaned: Vec<CaseResult> = Vec.with_capacity(report.cases.len())
-    let withheld_idx: u64 = 0
+    let passed: u64 = 0u64
+    let diverged: u64 = 0u64
+    let documented_non_goals: u64 = 0u64
+    let spec_ambiguous: u64 = 0u64
+    let oracle_bugs: u64 = 0u64
+    let withheld: u64 = 0u64
     for c in report.cases {
         let keep_public = match c.outcome {
             .Pass | .DocumentedNonGoal => true,
             .Withheld => false,
-            .Divergence | .SpecAmbiguous | .OracleBug => is_cleared(c.id, cleared_ids),
+            .Divergence | .SpecAmbiguous | .OracleBug => {
+                cleared_ids.len() > 0u64 && is_cleared(c.id, cleared_ids)
+            }
         }
         if !keep_public {
-            withheld_idx += 1
+            withheld += 1u64
             cleaned.push(CaseResult {
-                id: "withheld-${withheld_idx}",
+                id: "withheld-${withheld}",
                 outcome: .Withheld,
                 detail: "",
                 oracle_ref: "",
             })
         } else {
+            match c.outcome {
+                .Pass => passed += 1u64,
+                .Divergence => diverged += 1u64,
+                .DocumentedNonGoal => documented_non_goals += 1u64,
+                .SpecAmbiguous => spec_ambiguous += 1u64,
+                .OracleBug => oracle_bugs += 1u64,
+                .Withheld => withheld += 1u64,
+            }
             cleaned.push(CaseResult {
                 id: c.id.clone(),
                 outcome: c.outcome,
@@ -204,7 +219,15 @@ pub fn SuiteReport.redact_for_public(report: SuiteReport, cleared_ids: [str]) ->
             })
         }
     }
-    let counts = count_cases(cleaned.view_of())
+    let counts = SummaryCounts {
+        total: cleaned.len(),
+        passed,
+        diverged,
+        documented_non_goals,
+        spec_ambiguous,
+        oracle_bugs,
+        withheld,
+    }
     SuiteReport {
         schema_version: report.schema_version,
         suite: report.suite.clone(),
@@ -257,14 +280,53 @@ pub fn SuiteReport.to_json(report: SuiteReport) -> str {
     std.json.encode(report.to_json_model())
 }
 
+/// Single-pass zero-intermediate-allocation Markdown table-cell escaper.
+/// Appends directly into `out` (zero heap allocations when `out` has capacity).
+pub fn push_escaped_md_cell(mut out: std.bytes.Bytes, text: str) {
+    let raw: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == '|' || b == '\r' || b == '\n' {
+            if i > start {
+                out.push_bytes(raw[start..i])
+            }
+            if b == '|' {
+                out.push_str("\\|")
+            } else {
+                out.push_byte(' ')
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < raw.len {
+        out.push_bytes(raw[start..raw.len])
+    }
+}
+
 pub fn escape_md_cell(text: str) -> str {
-    text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    let raw: [u8] = text
+    let needs_escape: bool = for b in raw {
+        if b == '|' || b == '\r' || b == '\n' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_escape {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len + 8u64)
+    push_escaped_md_cell(mut out, text)
+    out.to_str() ?? ""
 }
 
 /// Renders a Markdown scoreboard table. Withheld entries are intentionally omitted from the case
 /// rows and reported only as a generic count in the header summary.
 pub fn SuiteReport.to_markdown(report: SuiteReport) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(256u64 + report.cases.len() * 96u64)
     out.push_str("# Conformance Matrix: ${report.suite}\n\n")
     out.push_str("- **Blood:** `${report.blood_version}`\n")
     out.push_str("- **Oracle:** `${report.oracle_name}` (`${report.oracle_version}`)\n")
@@ -283,11 +345,15 @@ pub fn SuiteReport.to_markdown(report: SuiteReport) -> str {
         if c.outcome == .Withheld {
             continue
         }
-        let id = escape_md_cell(c.id)
-        let label = c.outcome.label()
-        let ref_cell = escape_md_cell(c.oracle_ref)
-        let detail = escape_md_cell(c.detail)
-        out.push_str("| `${id}` | `${label}` | ${ref_cell} | ${detail} |\n")
+        out.push_str("| `")
+        push_escaped_md_cell(mut out, c.id)
+        out.push_str("` | `")
+        out.push_str(c.outcome.label())
+        out.push_str("` | ")
+        push_escaped_md_cell(mut out, c.oracle_ref)
+        out.push_str(" | ")
+        push_escaped_md_cell(mut out, c.detail)
+        out.push_str(" |\n")
     }
     out.to_str() ?? ""
 }

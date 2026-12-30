@@ -46,6 +46,8 @@ lint_out=$(blood lint \
     pkg/h2_interop/ \
     pkg/spanner_interop/ \
     pkg/toml_interop/ \
+    pkg/md_interop/ \
+    pkg/yaml_interop/ \
     pkg/parquet_interop/ \
     apps/blood-interop/ \
     pkg/grpc_interop/scenarios.blood \
@@ -71,6 +73,12 @@ echo "==> Go h2spec oracle self-verification (-race) & build"
 
 echo "==> Go toml-test oracle self-verification (-race) & build"
 (cd oracles/toml-test-go && go test -count=1 -race ./... && go build -o ../../target/toml-test-oracle .)
+
+echo "==> Go CommonMark 0.31.2 oracle self-verification (-race, goldmark 652/652) & build"
+(cd oracles/commonmark-go && go test -count=1 -race ./... && go build -o ../../target/commonmark-oracle .)
+
+echo "==> Go yaml-test-suite (2022-01-17) oracle self-verification (-race) & build"
+(cd oracles/yaml-test-go && go test -count=1 -race ./... && go build -o ../../target/yaml-test-oracle .)
 
 echo "==> Rust grpc-tonic-rs oracle self-verification & build"
 (cd oracles/grpc-tonic-rs && cargo test --locked && cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)

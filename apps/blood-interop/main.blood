@@ -4,7 +4,7 @@ namespace blood_interop
 /// `blood-interop <all|grpc|grpc-server|h2spec|spanner|parquet|arrow> [flags...]`
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, spanner, toml, toml-worker, parquet, or arrow)")
+    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, spanner, toml, toml-worker, md, md-worker, yaml, yaml-worker, parquet, or arrow)")
     pub suite: str,
     @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external gRPC oracle binary")
     pub server_bin: str,
@@ -14,6 +14,10 @@ pub struct Args {
     pub h2spec_bin: str,
     @cli.Command(long: "toml-test-bin", default: "./target/toml-test-oracle", help: "Path to external toml-test v2 oracle binary")
     pub toml_test_bin: str,
+    @cli.Command(long: "commonmark-bin", default: "./target/commonmark-oracle", help: "Path to external CommonMark 0.31.2 oracle binary")
+    pub commonmark_bin: str,
+    @cli.Command(long: "yaml-test-bin", default: "./target/yaml-test-oracle", help: "Path to external yaml-test-suite oracle binary")
+    pub yaml_test_bin: str,
     @cli.Command(long: "self-bin", default: "./target/blood-interop", help: "Path to this blood-interop binary (used by toml-test worker pool)")
     pub self_bin: str,
     @cli.Command(long: "spanner-bin", default: "/tmp/cloud-spanner-emulator/emulator_main", help: "Path to Google Cloud Spanner Emulator C++ binary")
@@ -88,10 +92,14 @@ pub fn main() -> u8
             "spanner" => run_spanner(args)?,
             "toml" => run_toml(args)?,
             "toml-worker" => run_toml_worker()?,
+            "md" => run_md(args)?,
+            "md-worker" => run_md_worker()?,
+            "yaml" => run_yaml(args)?,
+            "yaml-worker" => run_yaml_worker()?,
             "parquet" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, false)? },
             "arrow" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, true)? },
             other => {
-                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, parquet, arrow)")
+                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, parquet, arrow)")
                 2
             }
         }

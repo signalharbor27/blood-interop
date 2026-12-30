@@ -1,0 +1,15 @@
+/// Statistical `blood bench` microbenchmark for reusable CommonMark 0.31.2 rendering.
+namespace md_interop
+
+pub fn bench_commonmark_render_reuse(mut b: std.perf.Bencher) -> u64 {
+    let doc = "# Blood CommonMark\n\n- *fast* **zero-unsafe** `pkg/md`\n- [spec][1] &amp; <span>raw</span>\n\n[1]: https://spec.commonmark.org/0.31.2/ \"CM\"\n\n```blood\nlet x = 1 + 2\n```\n"
+    let bytes: [u8] = doc
+    let r = md.Renderer.html(commonmark_options())
+    let out: Vec<u8> = Vec.with_capacity(512u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        render_commonmark_into(mut r, mut out, bytes)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

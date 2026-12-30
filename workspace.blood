@@ -7,6 +7,8 @@ Workspace {
         "pkg/h2_interop",
         "pkg/spanner_interop",
         "pkg/toml_interop",
+        "pkg/md_interop",
+        "pkg/yaml_interop",
         "pkg/parquet_interop",
         "apps/blood-interop",
     ]

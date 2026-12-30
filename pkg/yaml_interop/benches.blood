@@ -1,0 +1,16 @@
+/// Statistical `blood bench` microbenchmark for zero-copy YAML 1.2.2 parsing & event emission.
+namespace yaml_interop
+
+pub fn bench_yaml_zero_copy_events(mut b: std.perf.Bencher) -> u64 {
+    let src = "---\nservice: &svc blood-interop\nports:\n  - 8080\n  - 8443\nmeta:\n  owner: *svc\n  tags: [h2c, grpc, parquet, arrow]\n  note: \"yaml-1.2.2\\nfast\"\n...\n"
+    let bytes: [u8] = src
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        if eval_yaml_events_into(mut scratch, mut doc, bytes) is .Ok(ev) {
+            acc = acc.wrapping_add(ev.len())
+        }
+    }
+    acc
+}

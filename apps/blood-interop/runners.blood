@@ -178,6 +178,33 @@ priv fn run_grpc_server(args: Args) -> u8
     }
 }
 
+priv fn exec_h2spec_shard(h2spec_bin: str, port: u16, sections: str) -> Result<OracleClientPayload, str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command(h2spec_bin)
+    cmd.args.push("--host")
+    cmd.args.push("127.0.0.1")
+    cmd.args.push("--port")
+    cmd.args.push("${port}")
+    cmd.args.push("--timeout")
+    cmd.args.push("300ms")
+    cmd.args.push("--sections")
+    cmd.args.push(sections.clone())
+    cmd.timeout_ns = 90_000_000_000
+    let stdout_text: str = try {
+        let o = std.sys.Process.run(cmd)?
+        o.stdout
+    } catch {
+        std.sys.IoError { .. } => return .Err("h2spec shard '${sections}' I/O failed on 127.0.0.1:${port}"),
+        std.sys.Nonzero { .. } => return .Err("h2spec shard '${sections}' exited nonzero on 127.0.0.1:${port}"),
+    }
+    let decoded = try std.json.decode<OracleClientPayload>(stdout_text)
+    match move decoded {
+        .Ok(p) => .Ok(p),
+        .Err(_) => .Err("failed to decode h2spec JSON for shard '${sections}'"),
+    }
+}
+
 priv fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
 {
@@ -189,53 +216,77 @@ priv fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
         err => return .Err("local_port failed: ${err}"),
     }
 
-    let run_out: Option<str> = provide { tls.Disabled } {
+    let h2bin = args.h2spec_bin.clone()
+    let shards_res: Result<Vec<OracleClientPayload>, str> = provide { tls.Disabled } {
         scope {
             let srv_task: std.tasks.Task<u64, std.tasks.NoError> = fork {
                 h2_interop.serve_h2spec_loop(listener, 512u64)
             }
-            let cmd = std.sys.command(args.h2spec_bin)
-            cmd.args.push("--host")
-            cmd.args.push("127.0.0.1")
-            cmd.args.push("--port")
-            cmd.args.push("${port}")
-            cmd.args.push("--timeout")
-            cmd.args.push("300ms")
-            cmd.timeout_ns = 90_000_000_000
-            let out_opt: Option<str> = try {
-                let out = std.sys.Process.run(cmd)?
-                .Some(out.stdout.clone())
-            } catch {
-                std.sys.IoError { .. } => .None,
-                std.sys.Nonzero { .. } => .None,
+            // Partition all 145 RFC 7540/9113 sections across 4 concurrent OS processes
+            // (eliminating upstream h2spec's global-indent data race while overlapping
+            // independent 300ms timeout probes against Blood's 8-worker H2Socket pool).
+            let t0: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
+                exec_h2spec_shard(h2bin, port, "generic,http2/3.5,http2/4.1,http2/4.2,http2/4.3,http2/5.1,http2/5.4.1,http2/5.5")
             }
+            let t1: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
+                exec_h2spec_shard(h2bin, port, "http2/5.3.1")
+            }
+            let t2: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
+                exec_h2spec_shard(h2bin, port, "http2/6.1,http2/6.2,http2/6.3,http2/6.4,http2/6.5,http2/6.7,http2/6.8,http2/6.9,http2/6.10")
+            }
+            let t3: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
+                exec_h2spec_shard(h2bin, port, "http2/7,http2/8.1,http2/8.2,hpack")
+            }
+            let r0 = std.tasks.Task.join(move t0)
+            let r1 = std.tasks.Task.join(move t1)
+            let r2 = std.tasks.Task.join(move t2)
+            let r3 = std.tasks.Task.join(move t3)
             std.tasks.Task.cancel(move srv_task)
-            out_opt
+
+            let results = [move r0, move r1, move r2, move r3]
+            let out: Vec<OracleClientPayload> = Vec.with_capacity(4u64)
+            let err_msg: Option<str> = .None
+            for r in move results {
+                match move r {
+                    .Ok(inner) => match move inner {
+                        .Ok(p) => out.push(move p),
+                        .Err(e) => if err_msg is .None { err_msg = .Some(e) },
+                    },
+                    .Err(_) => if err_msg is .None { err_msg = .Some("h2spec shard task failed") },
+                }
+            }
+            match move err_msg {
+                .Some(e) => .Err(e),
+                .None => .Ok(move out),
+            }
         }
     }
 
-    let .Some(stdout_text) = run_out else {
-        return .Err("h2spec oracle '${args.h2spec_bin}' failed against Blood H2Socket on 127.0.0.1:${port}")
+    let payloads = match move shards_res {
+        .Ok(ps) => ps,
+        .Err(e) => return .Err(e),
     }
-    let decoded = try std.json.decode<OracleClientPayload>(stdout_text)
-    let payload = match move decoded {
-        .Ok(p) => p,
-        .Err(_) => return .Err("failed to decode h2spec oracle JSON output"),
+    let oracle_version = if payloads.len() > 0u64 {
+        payloads[0u64].oracle_version.clone()
+    } else {
+        "h2spec-v2.2.1"
     }
-    let cases: Vec<interop.CaseResult> = Vec.with_capacity(payload.cases.len())
-    for c in payload.cases {
-        cases.push(h2_interop.classify_h2spec_case(h2_interop.RawH2SpecCase {
-            id: c.id.clone(),
-            outcome: c.outcome.clone(),
-            detail: c.detail.clone(),
-            oracle_ref: c.oracle_ref.clone(),
-        }))
+    let cases: Vec<interop.CaseResult> = Vec.with_capacity(150u64)
+    for payload in move payloads {
+        for c in move payload.cases {
+            cases.push(h2_interop.classify_h2spec_case(h2_interop.RawH2SpecCase {
+                id: c.id,
+                outcome: c.outcome,
+                detail: c.detail,
+                oracle_ref: c.oracle_ref,
+            }))
+        }
     }
     let meta = interop.SuiteMeta {
         suite: "http2-h2spec",
         blood_version: args.blood_version.clone(),
         oracle_name: "h2spec",
-        oracle_version: payload.oracle_version.clone(),
+        oracle_version: move oracle_version,
     }
     .Ok(interop.SuiteReport.from_cases(meta, move cases))
 }
@@ -302,12 +353,14 @@ priv fn run_spanner(args: Args) -> u8
     }
 }
 
-priv fn run_toml_worker() -> u8
+/// Shared O(1)-amortized SIMD-scanned NDJSON stdin/stdout worker loop.
+priv fn serve_ndjson_stdio(on_line: |str| -> str, on_bad_utf8: |str| -> str) -> u8
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let pending = std.bytes.Bytes.with_capacity(4096u64)
-    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let pending = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let read_off: u64 = 0u64
     loop {
         chunk.clear()
         let n = std.sys.Stdio.read_in(mut chunk)?
@@ -315,91 +368,186 @@ priv fn run_toml_worker() -> u8
             break ()
         }
         pending.push_bytes(chunk.view_of())
-        // Drain every complete newline-delimited JSON request line.
         loop {
-            let nl_pos: Option<u64> = .None
-            for i in 0u64..pending.len() {
-                if pending.byte(i) == '\n' {
-                    nl_pos = .Some(i)
-                    break ()
-                }
-            }
-            let .Some(cut) = nl_pos else {
+            let plen = pending.len()
+            let nl = std.bytes.find_byte(pending.view_of(), read_off, plen, '\n')
+            if nl >= plen {
                 break ()
             }
-            let line_buf = std.bytes.Bytes.with_capacity(cut)
-            line_buf.push_bytes(pending.view_of()[0u64..cut])
-            let rem_start = cut + 1u64
-            let rest = std.bytes.Bytes.with_capacity(pending.len() - rem_start)
-            if rem_start < pending.len() {
-                rest.push_bytes(pending.view_of()[rem_start..pending.len()])
+            let line_buf = std.bytes.Bytes.with_capacity(nl - read_off)
+            if nl > read_off {
+                line_buf.push_bytes(pending.view_of()[read_off..nl])
             }
-            pending.clear()
-            pending.push_bytes(rest.view_of())
-
+            read_off = nl + 1u64
             let resp = match try line_buf.to_str() {
                 .Ok(line_str) => {
                     let trimmed = line_str.trim()
                     if trimmed.len() == 0u64 {
                         continue
                     }
-                    toml_interop.handle_ndjson_line(trimmed)
+                    on_line(trimmed)
                 }
-                .Err(err) => std.json.encode(toml_interop.TomlDecodeResp {
-                    ok: false,
-                    json: "",
-                    error: "invalid utf-8 worker request: ${err}",
-                }),
+                .Err(err) => on_bad_utf8("${err}"),
             }
+            resp.push("\n")
             std.sys.Stdio.write_out(resp)?
-            std.sys.Stdio.write_out("\n")?
+        }
+        if read_off >= pending.len() {
+            pending.clear()
+            read_off = 0u64
+        } else if read_off >= 4096u64 {
+            let rem = pending.len() - read_off
+            let rest = std.bytes.Bytes.with_capacity(rem)
+            rest.push_bytes(pending.view_of()[read_off..pending.len()])
+            pending.clear()
+            pending.push_bytes(rest.view_of())
+            read_off = 0u64
         }
     }
     0u8
 }
 
-priv fn exec_toml(args: Args) -> Result<interop.SuiteReport, str>
+priv fn run_toml_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    serve_ndjson_stdio(
+        |line: str| -> str { toml_interop.handle_ndjson_line(line) },
+        |err: str| -> str {
+            std.json.encode(toml_interop.TomlDecodeResp {
+                ok: false,
+                json: "",
+                error: "invalid utf-8 worker request: ${err}",
+            })
+        },
+    )?
+}
+
+priv fn run_md_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let r = md.Renderer.html(md_interop.commonmark_options())
+    let out: Vec<u8> = Vec.with_capacity(1024u64)
+    serve_ndjson_stdio(
+        |line: str| -> str { md_interop.handle_ndjson_line(mut r, mut out, line) },
+        |err: str| -> str {
+            std.json.encode(md_interop.MdRenderResp {
+                ok: false,
+                html_b64: "",
+                error: "invalid utf-8 md worker request: ${err}",
+            })
+        },
+    )?
+}
+
+priv fn run_yaml_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    serve_ndjson_stdio(
+        |line: str| -> str { yaml_interop.handle_ndjson_line(mut scratch, mut doc, line) },
+        |err: str| -> str {
+            std.json.encode(yaml_interop.YamlEvalResp {
+                ok: false,
+                events_b64: "",
+                error: "invalid utf-8 yaml worker request: ${err}",
+            })
+        },
+    )?
+}
+
+priv fn exec_external_json_suite(
+    bin: str,
+    argv: [str],
+    suite: str,
+    oracle_name: str,
+    blood_version: str,
+) -> Result<interop.SuiteReport, str>
     needs { std.sys.Process }
 {
-    let cmd = std.sys.command(args.toml_test_bin)
-    cmd.args.push("--worker-bin")
-    cmd.args.push(args.self_bin.clone())
-    cmd.args.push("--versions")
-    cmd.args.push("1.0.0,1.1.0")
-    cmd.args.push("--parallel")
-    cmd.args.push("4")
-    cmd.timeout_ns = 60_000_000_000
-    let out_opt: Option<str> = try {
-        let out = std.sys.Process.run(cmd)?
-        .Some(out.stdout.clone())
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.sys.Nonzero { .. } => .None,
+    let cmd = std.sys.command(bin)
+    for a in argv {
+        cmd.args.push(a.clone())
     }
-    let .Some(stdout_text) = out_opt else {
-        return .Err("toml-test oracle '${args.toml_test_bin}' failed against Blood pkg/toml")
+    cmd.timeout_ns = 60_000_000_000
+    let stdout_text: str = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        std.sys.IoError { .. } => return .Err("${oracle_name} oracle '${bin}' I/O failed"),
+        std.sys.Nonzero { .. } => return .Err("${oracle_name} oracle '${bin}' exited nonzero"),
     }
     let decoded = try std.json.decode<OracleClientPayload>(stdout_text)
     let payload = match move decoded {
         .Ok(p) => p,
-        .Err(_) => return .Err("failed to decode toml-test oracle JSON output"),
+        .Err(_) => return .Err("failed to decode ${oracle_name} oracle JSON output"),
     }
     let cases: Vec<interop.CaseResult> = Vec.with_capacity(payload.cases.len())
-    for c in payload.cases {
+    for c in move payload.cases {
         cases.push(interop.CaseResult {
-            id: c.id.clone(),
+            id: c.id,
             outcome: parse_outcome(c.outcome),
-            detail: c.detail.clone(),
-            oracle_ref: c.oracle_ref.clone(),
+            detail: c.detail,
+            oracle_ref: c.oracle_ref,
         })
     }
     let meta = interop.SuiteMeta {
-        suite: "toml-1.0-1.1",
-        blood_version: args.blood_version.clone(),
-        oracle_name: "toml-test",
-        oracle_version: payload.oracle_version.clone(),
+        suite: suite.clone(),
+        blood_version: blood_version.clone(),
+        oracle_name: oracle_name.clone(),
+        oracle_version: payload.oracle_version,
     }
     .Ok(interop.SuiteReport.from_cases(meta, move cases))
+}
+
+priv fn exec_md(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let argv: [str; 6] = ["--decoder", args.self_bin.clone(), "--decoder-arg", "md-worker", "--workers", "4"]
+    exec_external_json_suite(args.commonmark_bin, argv, "commonmark-0.31.2", "commonmark-spec", args.blood_version)
+}
+
+priv fn run_md(args: Args) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    match exec_md(args) {
+        .Ok(rep) => emit_report(args, rep)?,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            2
+        }
+    }
+}
+
+priv fn exec_yaml(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let argv: [str; 6] = ["--decoder", args.self_bin.clone(), "--decoder-arg", "yaml-worker", "--workers", "4"]
+    exec_external_json_suite(args.yaml_test_bin, argv, "yaml-1.2.2", "yaml-test-suite", args.blood_version)
+}
+
+priv fn run_yaml(args: Args) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    match exec_yaml(args) {
+        .Ok(rep) => emit_report(args, rep)?,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            2
+        }
+    }
+}
+
+priv fn exec_toml(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let argv: [str; 6] = ["--worker-bin", args.self_bin.clone(), "--versions", "1.0.0,1.1.0", "--parallel", "4"]
+    exec_external_json_suite(args.toml_test_bin, argv, "toml-1.0-1.1", "toml-test", args.blood_version)
 }
 
 priv fn run_toml(args: Args) -> u8
@@ -531,6 +679,16 @@ priv fn run_all(args: Args) -> u8
             unwrap_or_oracle_err(exec_toml(args), fallback_meta("toml-1.0-1.1", "toml-test", args.blood_version))
                 .with_duration_ms(elapsed_ms_since(t0))
         }
+        let t_md = fork {
+            let t0 = std.perf.now_ns()
+            unwrap_or_oracle_err(exec_md(args), fallback_meta("commonmark-0.31.2", "commonmark-spec", args.blood_version))
+                .with_duration_ms(elapsed_ms_since(t0))
+        }
+        let t_yaml = fork {
+            let t0 = std.perf.now_ns()
+            unwrap_or_oracle_err(exec_yaml(args), fallback_meta("yaml-1.2.2", "yaml-test-suite", args.blood_version))
+                .with_duration_ms(elapsed_ms_since(t0))
+        }
         let t_pq = fork {
             let t0 = std.perf.now_ns()
             unwrap_or_oracle_err(exec_parquet_or_arrow(args, false), fallback_meta("parquet", "parquet-rs", args.blood_version))
@@ -557,6 +715,8 @@ priv fn run_all(args: Args) -> u8
             out.push(move sr)
         }
         out.push(std.tasks.Task.join_ok(move t_toml))
+        out.push(std.tasks.Task.join_ok(move t_md))
+        out.push(std.tasks.Task.join_ok(move t_yaml))
         out.push(std.tasks.Task.join_ok(move t_pq))
         out.push(std.tasks.Task.join_ok(move t_ar))
         out

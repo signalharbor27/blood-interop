@@ -12,6 +12,10 @@ Package {
         Dep { name: "h2_interop", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "spanner_interop", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "toml_interop", caps: [] }
+        Dep { name: "md_interop", caps: [] }
+        Dep { name: "md", source: .Blood, caps: [] }
+        Dep { name: "yaml_interop", caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
         Dep { name: "parquet_interop", caps: [.Process, .Scheduler] }
     ]
 }

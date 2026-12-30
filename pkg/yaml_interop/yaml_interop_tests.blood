@@ -1,0 +1,90 @@
+/// Independent-oracle `yaml-test-suite` event vectors, zero-copy reuse differential
+/// proof (`verify.property`), and arbitrary-bytes non-trap proof.
+namespace yaml_interop
+
+test "yaml_test_suite_published_event_vectors" {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+
+    // Empty stream -> +STR / -STR
+    let empty_ev = eval_yaml_events_into(mut scratch, mut doc, std.bytes.of_str("").view_of())
+    assert empty_ev is .Ok(ev) && ev == "+STR\n-STR\n"
+
+    // Simple block mapping with anchor and alias
+    let src = "a: &x 1\nb: *x\n"
+    let map_ev = eval_yaml_events_into(mut scratch, mut doc, std.bytes.of_str(src).view_of())
+    let want = "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL &x :1\n=VAL :b\n=ALI *x\n-MAP\n-DOC\n-STR\n"
+    assert map_ev is .Ok(ev) && ev == want
+
+    // Unclosed flow sequence -> parse error
+    let bad = eval_yaml_events_into(mut scratch, mut doc, std.bytes.of_str("[1, 2\n").view_of())
+    assert bad is .Err { .. }
+}
+
+test "ndjson_worker_roundtrip_and_invalid_base64" {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+
+    let req = std.json.encode(YamlEvalReq {
+        yaml_b64: std.enc.base64_str(std.bytes.of_str("---\nhello\n...\n").view_of(), .Standard),
+    })
+    let resp = std.json.decode<YamlEvalResp>(handle_ndjson_line(mut scratch, mut doc, req))?
+    assert resp.ok
+    let b64: [u8] = resp.events_b64
+    let decoded = std.enc.base64_decode_vec(b64, .Standard)?
+    assert decoded.into_str_lossy() == "+STR\n+DOC ---\n=VAL :hello\n-DOC ...\n-STR\n"
+
+    let bad = std.json.decode<YamlEvalResp>(handle_ndjson_line(mut scratch, mut doc, "{\"yaml_b64\":\"!!!\"}"))?
+    assert !bad.ok
+}
+
+priv fn gen_yaml_doc(mut t: std.Tape) -> str {
+    let tokens: [str; 12] = [
+        "a: 1\n", "b: [1, 2]\n", "---\n", "...\n", "- foo\n", "- bar\n",
+        "k: \"v\"\n", "x: &r 42\ny: *r\n", "# c\n", "{p: q}\n", "\n", "plain\n",
+    ]
+    let n = t.uint_span(0u64, 10u64)
+    let s: str = ""
+    for _ in 0u64..n {
+        s.push(tokens[t.pick(12u64)])
+    }
+    s
+}
+
+test "formal/verify: zero-copy ParseScratch/Doc reuse matches fresh yaml.parse_all_bytes" {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    // Prime with an anchored document to catch any leaked anchor table state.
+    let _ = eval_yaml_events_into(mut scratch, mut doc, std.bytes.of_str("p: &leak 99\n").view_of())
+
+    verify.property(seed: 122, trials: 200) { mut t =>
+        let src = gen_yaml_doc(mut t)
+        let bytes: [u8] = src
+        let reused = eval_yaml_events_into(mut scratch, mut doc, bytes)
+        let fresh: Result<str, str> = try {
+            let d = yaml.parse_all_bytes(bytes)?
+            .Ok(d.to_events())
+        } catch {
+            err => .Err("${err}"),
+        }
+        match (reused, fresh) {
+            (.Ok(a), .Ok(b)) => a == b,
+            (.Err(_), .Err(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+test "formal/verify: yaml adapter never traps on arbitrary byte streams" {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    verify.property(seed: 402, trials: 200) { mut t =>
+        let n = t.uint_span(0u64, 96u64)
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            buf.push(t.pick(256u64).to_u8())
+        }
+        let _ = eval_yaml_events_into(mut scratch, mut doc, buf.view_of())
+        true
+    }
+}

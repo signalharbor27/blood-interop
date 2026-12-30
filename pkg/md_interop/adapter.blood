@@ -1,0 +1,63 @@
+/// Pure-Blood CommonMark 0.31.2 conformance adapter (`caps: []`).
+///
+/// Reuses a persistent `md.Renderer` + output buffer across documents in the
+/// NDJSON worker pool, eliminating per-document renderer allocation.
+namespace md_interop
+
+@derive(std.Json)
+pub struct MdRenderReq {
+    pub md_b64: str,
+}
+
+@derive(std.Json)
+pub struct MdRenderResp {
+    pub ok: bool,
+    pub html_b64: str,
+    pub error: str,
+}
+
+/// Official CommonMark 0.31.2 options matching the reference spec examples
+/// (`unsafe_html: true` allows raw HTML passthrough and arbitrary link schemes).
+pub fn commonmark_options() -> md.Options {
+    let opts = md.Options.commonmark()
+    opts.unsafe_html = true
+    opts
+}
+
+/// Renders UTF-8 Markdown bytes into CommonMark 0.31.2 HTML using reusable
+/// `r` and `out` buffers (`r.reset()` + `out.clear()`).
+pub fn render_commonmark_into(mut r: md.Renderer, mut out: Vec<u8>, raw_bytes: [u8]) {
+    r.reset()
+    out.clear()
+    if raw_bytes.len > 0u64 {
+        r.feed(raw_bytes, mut out)
+    }
+    r.finish_into(mut out)
+}
+
+/// Handles one NDJSON line (`MdRenderReq`) using reusable `r` and `out` buffers
+/// and returns one NDJSON line (`MdRenderResp`).
+pub fn handle_ndjson_line(mut r: md.Renderer, mut out: Vec<u8>, line: str) -> str {
+    let req = std.json.decode<MdRenderReq>(line) catch {
+        err => return std.json.encode(MdRenderResp {
+            ok: false,
+            html_b64: "",
+            error: "bad md worker request json: ${err}",
+        }),
+    }
+    let b64_bytes: [u8] = req.md_b64
+    let raw_bytes = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        err => return std.json.encode(MdRenderResp {
+            ok: false,
+            html_b64: "",
+            error: "bad md_b64: ${err}",
+        }),
+    }
+    render_commonmark_into(mut r, mut out, raw_bytes.view_of())
+    let html_b64 = std.enc.base64_str(out.view_of(), .Standard)
+    std.json.encode(MdRenderResp {
+        ok: true,
+        html_b64: move html_b64,
+        error: "",
+    })
+}
