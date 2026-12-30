@@ -413,7 +413,7 @@ pub fn build_comparison_report_with_footprints(
     md.push_str("- **Blood toolchain:** `blood ${blood_version}` (`BLOOD_CPU=native --release --opt 3`)\n")
     md.push_str("- **External builds:** Rust/C `RUSTFLAGS=\"-C target-cpu=native\" cargo build --locked --release`; Go `GOAMD64=v3 go build`\n")
     md.push_str("- **Host:** ${host_info}\n")
-    md.push_str("- **Methodology:** Shared byte-exact fixture files, identical verified output checksums (`FNV-1a 64` or structural DOM/row checksum), CPU-pinned (`taskset`), >=120 ms warmup, 9 timed samples auto-calibrated to >=180 ms each, CV > 5.0% flagged `NOISY`, fair buffer/context reuse on both sides (including C `libzstd` & `liblz4` reusable contexts), compressed byte sizes reported side-by-side.\n")
+    md.push_str("- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), `taskset` core pinning, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, reusable buffers/contexts on both sides (including C `libzstd` and `LZ4F`), compressed sizes shown side-by-side.\n")
     let ck_status = if all_ok { "PASS (100% checksum parity across ${comparisons.len()} pairs)" } else { "FAIL (CHECKSUM MISMATCH)" }
     md.push_str("- **Correctness parity:** ${ck_status}\n")
     md.push_str("- **Noisy pairs (CV > 5.0%):** ${noisy_count}\n\n")
@@ -428,6 +428,12 @@ pub fn build_comparison_report_with_footprints(
         let noise_tag = if p.noisy { " NOISY" } else { "" }
         md.push_str("| `${p.workload}` | `${p.blood_engine}` | `${p.external_engine}` (${p.external_lang}) | ${fmt_duration(p.blood_median_ns)} (${b_tp}) | ${fmt_duration(p.external_median_ns)} (${e_tp}) | ${fmt_speedup(p.speedup_x100)} | ${p.blood_output_bytes} / ${p.external_output_bytes} | ${fmt_fixed1(p.blood_cv_pct_x10)}% / ${fmt_fixed1(p.external_cv_pct_x10)}%${noise_tag} | ${ck_cell} |\n")
     }
+
+    md.push_str("\n## Comparison Notes\n\n")
+    md.push_str("- `rust-flate2-1.2.0` uses its default pure-Rust `miniz_oxide` backend (not `zlib-ng`/`zlib-rs`).\n")
+    md.push_str("- `blood-pkg-xz` trades larger compressed output (5,088 B vs `c-liblzma` L1's 3,964 B) for lower roundtrip latency.\n")
+    md.push_str("- `blood-std-json` stores DOM objects as flat key/value arrays with lazy number strings; `json-8k-typed` compares `@derive(std.Json)` against `serde_derive` and Go struct unmarshaling on the same 8 KiB file.\n")
+    md.push_str("- `grpc-server-*` rows are timed from the same `grpc-go` client process; its RSS is attributed to `grpc-go-oracle`, not `blood-interop`.\n")
 
     if footprints.len() > 0u64 {
         md.push_str("\n## Footprint & Cold-Start (Native Binaries)\n\n")

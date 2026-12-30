@@ -3,7 +3,7 @@
 - **Blood toolchain:** `blood 0.0.27` (`BLOOD_CPU=native --release --opt 3`)
 - **External builds:** Rust/C `RUSTFLAGS="-C target-cpu=native" cargo build --locked --release`; Go `GOAMD64=v3 go build`
 - **Host:** AMD EPYC 9354P 32-Core Processor (64 vCPU, Linux 5.4.0-216-generic)
-- **Methodology:** Shared byte-exact fixture files, identical verified output checksums (`FNV-1a 64` or structural DOM/row checksum), CPU-pinned (`taskset`), >=120 ms warmup, 9 timed samples auto-calibrated to >=180 ms each, CV > 5.0% flagged `NOISY`, fair buffer/context reuse on both sides (including C `libzstd` & `liblz4` reusable contexts), compressed byte sizes reported side-by-side.
+- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), `taskset` core pinning, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, reusable buffers/contexts on both sides (including C `libzstd` and `LZ4F`), compressed sizes shown side-by-side.
 - **Correctness parity:** PASS (100% checksum parity across 21 pairs)
 - **Noisy pairs (CV > 5.0%):** 6
 
@@ -32,6 +32,13 @@
 | `grpc-server-mux-16x100` | `blood-grpc-server` | `rust-tonic-0.14-server` (Rust (tonic server)) | 23.45 ms (68223 RPC/s) | 25.93 ms (61697 RPC/s) | **1.11x Blood** | 409600 / 409600 | 2.8% / 2.3% | MATCH |
 | `grpc-server-unary-1000` | `blood-grpc-server` | `go-grpc-go-server` (Go (grpc-go server)) | 50.55 ms (19780 RPC/s) | 77.85 ms (12845 RPC/s) | **1.54x Blood** | 256000 / 256000 | 6.2% / 5.8% NOISY | MATCH |
 | `grpc-server-unary-1000` | `blood-grpc-server` | `rust-tonic-0.14-server` (Rust (tonic server)) | 50.55 ms (19780 RPC/s) | 52.95 ms (18885 RPC/s) | **1.05x Blood** | 256000 / 256000 | 6.2% / 3.7% NOISY | MATCH |
+
+## Comparison Notes
+
+- `rust-flate2-1.2.0` uses its default pure-Rust `miniz_oxide` backend (not `zlib-ng`/`zlib-rs`).
+- `blood-pkg-xz` trades larger compressed output (5,088 B vs `c-liblzma` L1's 3,964 B) for lower roundtrip latency.
+- `blood-std-json` stores DOM objects as flat key/value arrays with lazy number strings; `json-8k-typed` compares `@derive(std.Json)` against `serde_derive` and Go struct unmarshaling on the same 8 KiB file.
+- `grpc-server-*` rows are timed from the same `grpc-go` client process; its RSS is attributed to `grpc-go-oracle`, not `blood-interop`.
 
 ## Footprint & Cold-Start (Native Binaries)
 

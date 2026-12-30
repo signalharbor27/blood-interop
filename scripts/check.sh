@@ -1,5 +1,5 @@
 #!/bin/sh
-# Single local verification gate for blood-interop (mirrors Anomaly Blood repo standards).
+# Single local verification gate for blood-interop.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -19,10 +19,9 @@ if [ -z "${BLOOD_CC:-}" ]; then
 fi
 
 echo "==> Hygiene: shell syntax, zero Python, 800-line cap on hand-written .blood"
-sh -n scripts/check.sh
-sh -n scripts/run-all.sh
-sh -n scripts/prove-empirical.sh
-sh -n scripts/bench-vs.sh
+for s in scripts/*.sh; do
+    sh -n "$s"
+done
 
 py_files=$(find . -path './.git' -prune -o -path './target' -prune -o \( -name '*.py' -o -name '*.pyw' -o -name '*.pyi' \) -print)
 if [ -n "$py_files" ]; then
@@ -41,7 +40,7 @@ for f in $(find pkg apps -name '*.blood' ! -path '*/gen/*' | sort); do
 done
 [ "$over" -eq 0 ]
 
-echo "==> Blood check & lint (auto-discovered packages, lexicon enabled, zero warnings, zero advice)"
+echo "==> Blood check & lint (auto-discovered packages, lexicon enabled, zero findings)"
 blood check
 lint_targets=$(find pkg apps -name '*.blood' ! -path '*/gen/*' | sort)
 # shellcheck disable=SC2086
@@ -58,35 +57,26 @@ BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 blood test --engine native
 
 mkdir -p target
 
-echo "==> Go grpc-go oracle self-verification (-race) & build"
-(cd oracles/grpc-go && go test -count=1 -race ./... && go build -o ../../target/grpc-go-oracle .)
+echo "==> Go shared benchutil tests (-race)"
+(cd oracles/benchutil && go test -count=1 -race ./...)
 
-echo "==> Go h2spec oracle self-verification (-race) & build"
-(cd oracles/h2spec-go && go test -count=1 -race ./... && go build -o ../../target/h2spec-oracle .)
+echo "==> Go oracle self-verification (-race) & builds (auto-discovered oracles/*-go)"
+for d in oracles/*-go; do
+    name=$(basename "$d")
+    case "$name" in
+        grpc-go) bin="grpc-go-oracle" ;;
+        *) bin="${name%-go}-oracle" ;;
+    esac
+    echo "  -> $name -> target/$bin"
+    (cd "$d" && go test -count=1 -race ./... && go build -o "../../target/$bin" .)
+done
 
-echo "==> Go toml-test oracle self-verification (-race) & build"
-(cd oracles/toml-test-go && go test -count=1 -race ./... && go build -o ../../target/toml-test-oracle .)
-
-echo "==> Go CommonMark 0.31.2 oracle self-verification (-race, goldmark 652/652) & build"
-(cd oracles/commonmark-go && go test -count=1 -race ./... && go build -o ../../target/commonmark-oracle .)
-
-echo "==> Go yaml-test-suite (2022-01-17) oracle self-verification (-race) & build"
-(cd oracles/yaml-test-go && go test -count=1 -race ./... && go build -o ../../target/yaml-test-oracle .)
-
-echo "==> Go JSONTestSuite (RFC 8259) oracle self-verification (-race) & build"
-(cd oracles/json-suite-go && go test -count=1 -race ./... && go build -o ../../target/json-suite-oracle .)
-
-echo "==> Go WPT URL oracle self-verification (-race) & build"
-(cd oracles/wpt-url-go && go test -count=1 -race ./... && go build -o ../../target/wpt-url-oracle .)
-
-echo "==> Rust compress-rs (libzstd+liblz4+liblzma+flate2) oracle self-verification & build"
-(cd oracles/compress-rs && cargo test --locked && cargo build --locked --release && cp target/release/compress-rs ../../target/compress-rs)
-
-echo "==> Rust grpc-tonic-rs oracle self-verification & build"
-(cd oracles/grpc-tonic-rs && cargo test --locked && cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)
-
-echo "==> Rust parquet-arrow-rs oracle self-verification & build"
-(cd oracles/parquet-arrow-rs && cargo test --locked && cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
+echo "==> Rust oracle self-verification (--locked) & builds (auto-discovered oracles/*-rs)"
+for d in oracles/*-rs; do
+    name=$(basename "$d")
+    echo "  -> $name -> target/$name"
+    (cd "$d" && cargo test --locked && cargo build --locked --release && cp "target/release/$name" "../../target/$name")
+done
 
 echo "==> Build blood-interop CLI binary (BLOOD_CPU=native --release --opt 3)"
 BLOOD_CPU="${BLOOD_CPU:-native}" blood build --release --opt 3 blood_interop.main -o target/blood-interop
