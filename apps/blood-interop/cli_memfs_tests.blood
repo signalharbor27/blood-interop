@@ -1,0 +1,34 @@
+/// In-memory `std.sys.MemFs` verification of `--private-json` persistence + fail-closed
+/// public redaction without touching real host disk files.
+namespace blood_interop
+
+test "memfs: private-json preserves raw secret diagnostics while public output fails closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mem/private")?
+        let meta = interop.SuiteMeta {
+            suite: "memfs-suite",
+            blood_version: "0.0.27",
+            oracle_name: "memfs-oracle",
+            oracle_version: "1.0",
+        }
+        let raw = interop.SuiteReport.from_cases(meta, [
+            interop.CaseResult.pass("ok-case", "matched", "spec"),
+            interop.CaseResult.divergence("secret-crash", "SECRET_STACK_TRACE_42", "oracle-internal"),
+        ])
+        std.sys.write_text("/mem/private/raw.json", raw.to_json())?
+
+        let on_disk = std.sys.Fs.read("/mem/private/raw.json")?.into_str_lossy()
+        assert on_disk.contains("SECRET_STACK_TRACE_42")
+        assert on_disk.contains("secret-crash")
+        assert (try std.json.decode<std.json.Value>(on_disk)) is .Ok { .. }
+
+        let pub_rep = raw.redact_for_public([])
+        let pub_md = pub_rep.to_markdown()
+        let pub_json = pub_rep.to_json()
+        assert !pub_md.contains("SECRET_STACK_TRACE_42")
+        assert !pub_json.contains("SECRET_STACK_TRACE_42")
+        assert !pub_md.contains("secret-crash")
+        assert pub_md.contains("1 withheld pending private triage")
+        assert raw.exit_code() == 1u8
+    }
+}

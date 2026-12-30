@@ -234,6 +234,7 @@ pub fn SuiteReport.exit_code(report: SuiteReport) -> u8 {
 
 /// Single-pass zero-intermediate-allocation RFC 8259 JSON string escaper (`"..."`).
 /// Appends directly into `out` (zero heap allocations when `out` has capacity).
+@overflow(wrap)
 pub fn push_json_str(mut out: std.bytes.Bytes, text: str) {
     out.push_byte('"')
     let raw: [u8] = text
@@ -311,6 +312,7 @@ pub fn SuiteReport.to_json(report: SuiteReport) -> str {
 
 /// Single-pass zero-intermediate-allocation Markdown table-cell escaper.
 /// Appends directly into `out` (zero heap allocations when `out` has capacity).
+@overflow(wrap)
 pub fn push_escaped_md_cell(mut out: std.bytes.Bytes, text: str) {
     let raw: [u8] = text
     let start: u64 = 0u64

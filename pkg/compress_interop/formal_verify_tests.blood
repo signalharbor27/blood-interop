@@ -170,3 +170,201 @@ test "formal/verify: CompressMutantVerdictModel explore + ReachTracker + conform
         verify.breaks("transport_caught", m_tr, .{ op: .Some("transport_always_oracle_bug") }),
     ])
 }
+
+// ===========================================================================
+// 2. Formal Model: Exhaustive 5x5 Cross-Regime Zstd + LZ4 Scratch Reuse
+//    Steps live persistent `CompressScratch` + `DecompressScratch` across all
+//    25 ordered pairs of payload regimes (empty, 1B, RLE, structured, random).
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct ScratchReuseState {
+    pub depth: u8,
+    pub last_regime: u8,
+    pub all_exact: bool,
+}
+
+@derive(Copy, Eq)
+priv enum ScratchReuseAct {
+    RoundtripRegime(u8),
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct CompressScratchReuseMatrixModel {
+    pub bug_stale_table_corrupts_small: bool = false,
+}
+
+priv fn regime_payload(r: u8) -> Vec<u8> {
+    match r {
+        1u8 => [],
+        2u8 => [0x5au8],
+        3u8 => Vec.filled(1024u64, 0x33u8),
+        4u8 => {
+            let out: Vec<u8> = Vec.with_capacity(1024u64)
+            let p = std.bytes.of_str("zstd-lz4-scratch-reuse-frame-0123456789\n")
+            for _ in 0u64..24u64 {
+                for b in p { out.push(b) }
+            }
+            out
+        }
+        _ => {
+            let out: Vec<u8> = Vec.with_capacity(512u64)
+            let st: u64 = 0x1234_5678_9abc_def0u64
+            for _ in 0u64..512u64 {
+                st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+                out.push(((st >> 56u64) & 0xffu64).to_u8())
+            }
+            out
+        }
+    }
+}
+
+impl verify.Model<ScratchReuseState, ScratchReuseAct> for CompressScratchReuseMatrixModel {
+    fn init(_m: Self, mut out: Vec<ScratchReuseState>) {
+        out.push(ScratchReuseState { depth: 0u8, last_regime: 0u8, all_exact: true })
+    }
+
+    fn actions(_m: Self, s: ScratchReuseState, mut out: Vec<ScratchReuseAct>) {
+        if s.depth >= 2u8 {
+            out.push(.DoneStutter)
+            return
+        }
+        for r in 1u8..6u8 {
+            out.push(.RoundtripRegime(r))
+        }
+    }
+
+    fn step(m: Self, s: ScratchReuseState, a: ScratchReuseAct) -> Option<ScratchReuseState> {
+        if s.depth >= 2u8 {
+            return match a { .DoneStutter => .Some(s), _ => .None }
+        }
+        match a {
+            .DoneStutter => .None,
+            .RoundtripRegime(r) => {
+                if r < 1u8 || r > 5u8 { return .None }
+                let stale = m.bug_stale_table_corrupts_small && s.last_regime == 5u8 && r == 2u8
+                .Some(ScratchReuseState {
+                    depth: s.depth + 1u8,
+                    last_regime: r,
+                    all_exact: s.all_exact && !stale,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ScratchReuseState, mut broken: Vec<verify.FailureId>) {
+        if !s.all_exact {
+            broken.push(verify.FailureId.invariant("compress_scratch_reuse_bit_exact", .Custom("stale_scratch_state")))
+        }
+    }
+}
+
+impl verify.Named<ScratchReuseAct> for CompressScratchReuseMatrixModel {
+    fn action_name(_m: Self, a: ScratchReuseAct) -> str {
+        match a {
+            .RoundtripRegime(_) => "roundtrip_regime",
+            .DoneStutter => "done",
+        }
+    }
+}
+
+priv struct CompressReuseSut {
+    pub zcsc: std.compress.zstd.CompressScratch,
+    pub zdsc: std.compress.zstd.DecompressScratch,
+    pub lcsc: lz4.CompressScratch,
+    pub ldsc: lz4.DecompressScratch,
+    pub comp: Vec<u8>,
+    pub dec: Vec<u8>,
+    pub depth: u8,
+    pub last_regime: u8,
+    pub all_exact: bool,
+}
+
+impl verify.Sut<ScratchReuseState, ScratchReuseAct> for CompressReuseSut {
+    fn reset(mut sut: Self) {
+        sut.zcsc = std.compress.zstd.CompressScratch.new()
+        sut.zdsc = std.compress.zstd.DecompressScratch.new()
+        sut.lcsc = lz4.CompressScratch.new()
+        sut.ldsc = lz4.DecompressScratch.new()
+        sut.comp.clear()
+        sut.dec.clear()
+        sut.depth = 0u8
+        sut.last_regime = 0u8
+        sut.all_exact = true
+    }
+
+    fn apply(mut sut: Self, a: ScratchReuseAct) fails { verify.Refused } {
+        if sut.depth >= 2u8 {
+            match a { .DoneStutter => return, _ => fail verify.Refused {} }
+        }
+        match a {
+            .DoneStutter => fail verify.Refused {},
+            .RoundtripRegime(r) => {
+                if r < 1u8 || r > 5u8 { fail verify.Refused {} }
+                let src = regime_payload(r)
+                sut.comp.clear()
+                sut.dec.clear()
+                let _ = std.compress.zstd.compress_with_scratch_into(src.view_of(), mut sut.zcsc, mut sut.comp)
+                let z_ok = match try std.compress.zstd.decompress_with_scratch_into(sut.comp.view_of(), 8192u64, mut sut.zdsc, mut sut.dec) {
+                    .Ok(n) => n == src.len() && std.bytes.eq(sut.dec.view_of(), src.view_of()),
+                    .Err(_) => false,
+                }
+                sut.comp.clear()
+                sut.dec.clear()
+                let _ = lz4.compress_frame_with_scratch_into(src.view_of(), lz4.FrameOptions.default(), mut sut.lcsc, mut sut.comp)
+                let l_ok = match try lz4.decompress_frame_with_scratch_into(sut.comp.view_of(), 8192u64, mut sut.ldsc, mut sut.dec) {
+                    .Ok(n) => n == src.len() && std.bytes.eq(sut.dec.view_of(), src.view_of()),
+                    .Err(_) => false,
+                }
+                sut.depth += 1u8
+                sut.last_regime = r
+                if !z_ok || !l_ok {
+                    sut.all_exact = false
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ScratchReuseState {
+        ScratchReuseState { depth: sut.depth, last_regime: sut.last_regime, all_exact: sut.all_exact }
+    }
+}
+
+test "formal/verify: CompressScratchReuseMatrixModel 5x5 live-SUT conform + ReachTracker + kill" {
+    let sp = verify.spec<CompressScratchReuseMatrixModel, ScratchReuseState, ScratchReuseAct>(CompressScratchReuseMatrixModel {})
+    let space = sp.explore(.{ name: "compress_scratch_reuse_5x5", deadlock: true })
+    assert space.is_exhausted()
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "random_to_1b_clean")
+    rt.expect(.Sometimes, "rle_to_empty_clean")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("random_to_1b_clean", st.depth == 2u8 && st.last_regime == 2u8 && st.all_exact)
+            let _ = rt.sometimes("rle_to_empty_clean", st.depth == 2u8 && st.last_regime == 1u8 && st.all_exact)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = CompressReuseSut {
+        zcsc: std.compress.zstd.CompressScratch.new(),
+        zdsc: std.compress.zstd.DecompressScratch.new(),
+        lcsc: lz4.CompressScratch.new(),
+        ldsc: lz4.DecompressScratch.new(),
+        comp: Vec.with_capacity(4096u64),
+        dec: Vec.with_capacity(4096u64),
+        depth: 0u8,
+        last_regime: 0u8,
+        all_exact: true,
+    }
+    sp.conform(space, mut sut, .{ name: "compress_scratch_reuse_5x5" })
+
+    let m_stale = verify.spec<CompressScratchReuseMatrixModel, ScratchReuseState, ScratchReuseAct>(
+        CompressScratchReuseMatrixModel { bug_stale_table_corrupts_small: true }
+    ).try_explore(.{ name: "mutant_compress_stale", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("compress_stale_caught", m_stale, .{ op: .Some("compress_scratch_reuse_bit_exact") }),
+    ])
+}

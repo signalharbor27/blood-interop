@@ -305,7 +305,7 @@ priv fn run_h2spec(args: Args) -> u8
 }
 
 priv fn exec_spanner(args: Args) -> Result<interop.SuiteReport, str>
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     let exists = std.sys.Fs.exists(args.spanner_bin) catch {
         std.sys.IoError { .. } => false,
@@ -341,7 +341,7 @@ priv fn exec_spanner(args: Args) -> Result<interop.SuiteReport, str>
 }
 
 priv fn run_spanner(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     match exec_spanner(args) {

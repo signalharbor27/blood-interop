@@ -312,9 +312,190 @@ priv fn case_cpp_grpc_error_status(
     }
 }
 
+priv fn case_batch_write_stream(
+    mut ch: grpc.Channel,
+    db_resource: str,
+    oracle_ref: str,
+) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "spanner-batch-write-stream"
+    let sreq = encode_create_session(db_resource)
+    let sres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 10_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/CreateSession", sreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let session = match move sres {
+        .Ok(rep) => match extract_str_field(rep.payload.view_of(), 1u64) {
+            .Some(s) => s,
+            .None => return interop.CaseResult.divergence(id, "CreateSession returned empty session name", oracle_ref),
+        },
+        .Err(st) => return interop.CaseResult.divergence(id, "CreateSession failed (${st.code}): ${st.message}", oracle_ref),
+    }
+
+    let ids: [i64; 3] = [4i64, 5i64, 6i64]
+    let labels: [str; 3] = ["delta", "epsilon", "zeta"]
+    let bw_req = encode_batch_write_items(session, ids, labels)
+    let stream_res: Result<grpc.CallReceiver, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 15_000u64, false)
+        .Ok(grpc.Channel.server_stream(mut ch, "/google.spanner.v1.Spanner/BatchWrite", bw_req.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+    let recv = match move stream_res {
+        .Ok(r) => r,
+        .Err(st) => return interop.CaseResult.divergence(id, "BatchWrite open failed (${st.code}): ${st.message}", oracle_ref),
+    }
+    let ack_mask: u8 = 0u8
+    let err_status: Option<str> = .None
+    loop {
+        let next_res: Result<Option<Vec<u8>>, grpc.Status> = try {
+            .Ok(grpc.Channel.recv(mut ch, recv)?)
+        } catch {
+            st => .Err(st),
+        }
+        match move next_res {
+            .Ok(.Some(chunk)) => {
+                let (idxs, code, msg) = decode_batch_write_response(chunk.view_of())
+                if code != 0u32 {
+                    err_status = .Some("BatchWrite group status code=${code} msg=${msg}")
+                }
+                for ix in idxs {
+                    if ix < 3u32 {
+                        ack_mask = ack_mask | (1u8 << ix.to_u8())
+                    }
+                }
+            }
+            .Ok(.None) => break (),
+            .Err(st) => {
+                grpc.Channel.release(mut ch, recv)
+                return interop.CaseResult.divergence(id, "BatchWrite recv failed (${st.code}): ${st.message}", oracle_ref)
+            }
+        }
+    }
+    grpc.Channel.release(mut ch, recv)
+
+    // Verify rows 4..6 persisted via ExecuteSql.
+    let empty_tx: Vec<u8> = []
+    let qreq = encode_execute_sql(session, "SELECT label FROM items WHERE id >= 4 ORDER BY id", empty_tx.view_of(), 0u64)
+    let qres: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 10_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/ExecuteSql", qreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+
+    let dreq = encode_delete_session(session)
+    let _del: Result<grpc.UnaryReply, grpc.Status> = try {
+        let opts = call_opts_or_fail(db_resource, 10_000u64, false)
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/DeleteSession", dreq.view_of(), move opts)?)
+    } catch {
+        st => .Err(st),
+    }
+
+    if err_status is .Some(em) {
+        return interop.CaseResult.divergence(id, em, oracle_ref)
+    }
+    if ack_mask != 7u8 {
+        return interop.CaseResult.divergence(id, "expected all 3 BatchWrite groups acked (mask=7), got mask=${ack_mask}", oracle_ref)
+    }
+    match move qres {
+        .Ok(rep) => {
+            let got = decode_result_strings(rep.payload.view_of())
+            if got.len() == 3u64 && got[0] == "delta" && got[1] == "epsilon" && got[2] == "zeta" {
+                interop.CaseResult.pass(id, "server-streaming BatchWrite committed 3 MutationGroups (mask=7) and SQL verified ['delta','epsilon','zeta']", oracle_ref)
+            } else {
+                interop.CaseResult.divergence(id, "post-BatchWrite SQL expected 3 rows, got ${got.len()}", oracle_ref)
+            }
+        }
+        .Err(st) => interop.CaseResult.divergence(id, "post-BatchWrite SQL failed (${st.code}): ${st.message}", oracle_ref),
+    }
+}
+
+priv fn query_one_streaming_label(host: str, port: u16, db_resource: str, row_id: i64) -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, tls.Tls }
+{
+    let cfg = grpc.ChannelConfig.cleartext(host, port) catch { st => return .Err(st.message) }
+    let ch = grpc.Channel.open(cfg.with_private_ips().with_connect_timeout_ms(5_000u64).with_default_timeout_ms(15_000u64)) catch {
+        st => return .Err(st.message),
+    }
+    defer grpc.Channel.close(move ch)
+
+    let sreq = encode_create_session(db_resource)
+    let srep = grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/CreateSession", sreq.view_of(), call_opts_or_fail(db_resource, 10_000u64, false)) catch {
+        st => return .Err("CreateSession: ${st.message}"),
+    }
+    let .Some(session) = extract_str_field(srep.payload.view_of(), 1u64) else {
+        return .Err("empty session")
+    }
+    let empty_tx: Vec<u8> = []
+    let qreq = encode_execute_sql(session, "SELECT label FROM items WHERE id = ${row_id}", empty_tx.view_of(), 0u64)
+    let recv = grpc.Channel.server_stream(mut ch, "/google.spanner.v1.Spanner/ExecuteStreamingSql", qreq.view_of(), call_opts_or_fail(db_resource, 10_000u64, true)) catch {
+        st => return .Err("ExecuteStreamingSql: ${st.message}"),
+    }
+    let found = ""
+    loop {
+        let chunk_opt = grpc.Channel.recv(mut ch, recv) catch {
+            st => {
+                grpc.Channel.release(mut ch, recv)
+                return .Err("recv: ${st.message}")
+            }
+        }
+        match move chunk_opt {
+            .Some(chunk) => {
+                let vals = decode_result_strings(chunk.view_of())
+                if vals.len() > 0u64 { found = vals[0].clone() }
+            }
+            .None => break (),
+        }
+    }
+    grpc.Channel.release(mut ch, recv)
+    let dreq = encode_delete_session(session)
+    let _del: Result<grpc.UnaryReply, grpc.Status> = try {
+        .Ok(grpc.Channel.unary(mut ch, "/google.spanner.v1.Spanner/DeleteSession", dreq.view_of(), call_opts_or_fail(db_resource, 10_000u64, false))?)
+    } catch { st => .Err(st) }
+    .Ok(found)
+}
+
+priv fn case_parallel_streaming_sql(
+    host: str,
+    port: u16,
+    db_resource: str,
+    oracle_ref: str,
+) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, http.HostLookup, tls.Tls }
+{
+    let id = "spanner-parallel-streaming-sql"
+    let h = host.clone()
+    let db = db_resource.clone()
+    let (r0, r1, r2, r3) = scope {
+        let t0 = fork { query_one_streaming_label(h, port, db, 1i64) }
+        let t1 = fork { query_one_streaming_label(h, port, db, 2i64) }
+        let t2 = fork { query_one_streaming_label(h, port, db, 4i64) }
+        let t3 = fork { query_one_streaming_label(h, port, db, 6i64) }
+        (
+            std.tasks.Task.join_ok(move t0),
+            std.tasks.Task.join_ok(move t1),
+            std.tasks.Task.join_ok(move t2),
+            std.tasks.Task.join_ok(move t3),
+        )
+    }
+    let ok0 = r0 is .Ok(v0) && v0 == "alpha"
+    let ok1 = r1 is .Ok(v1) && v1 == "beta"
+    let ok2 = r2 is .Ok(v2) && v2 == "delta"
+    let ok3 = r3 is .Ok(v3) && v3 == "zeta"
+    if ok0 && ok1 && ok2 && ok3 {
+        interop.CaseResult.pass(id, "4-way concurrent gzip ExecuteStreamingSql matched ['alpha','beta','delta','zeta'] with zero cross-stream interference", oracle_ref)
+    } else {
+        interop.CaseResult.divergence(id, "4-way concurrent ExecuteStreamingSql mismatch (ok=${ok0}/${ok1}/${ok2}/${ok3})", oracle_ref)
+    }
+}
+
 /// Runs the Cloud Spanner C++ `grpc++` conformance suite against `host:port`.
 pub fn run_spanner_suite(host: str, port: u16, meta: interop.SuiteMeta) -> interop.SuiteReport
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, tls.Tls }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, http.HostLookup, tls.Tls }
 {
     let oracle_ref = "${meta.oracle_name}@${meta.oracle_version}"
     let cfg_res: Result<grpc.ChannelConfig, grpc.Status> = try {
@@ -355,6 +536,8 @@ pub fn run_spanner_suite(host: str, port: u16, meta: interop.SuiteMeta) -> inter
         case_admin_create(mut ch, oracle_ref),
         case_session_select1(mut ch, db_resource, oracle_ref),
         case_tx_commit_streaming_read(mut ch, db_resource, oracle_ref),
+        case_batch_write_stream(mut ch, db_resource, oracle_ref),
+        case_parallel_streaming_sql(host, port, db_resource, oracle_ref),
         case_cpp_grpc_error_status(mut ch, db_resource, oracle_ref),
     ]
     interop.SuiteReport.from_cases(meta, move cases)

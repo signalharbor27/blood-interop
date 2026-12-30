@@ -1,6 +1,7 @@
 /// Minimal bounded Protobuf3 wire encoders/decoders for Google Cloud Spanner v1 RPCs.
 namespace spanner_interop
 
+@inline @overflow(wrap)
 priv fn pb_varint(mut b: std.bytes.Bytes, v0: u64) {
     let v = v0
     while v >= 0x80u64 {
@@ -33,6 +34,7 @@ pub fn pb_u64(mut b: std.bytes.Bytes, field: u32, v: u64) {
     pb_varint(mut b, v)
 }
 
+@inline @overflow(wrap)
 priv fn read_varint(d: [u8], mut p: u64) -> Option<u64> {
     let n = d.len()
     let res: u64 = 0u64
@@ -231,4 +233,93 @@ pub fn encode_execute_sql(session_name: str, sql: str, txn_id: [u8], seqno: u64)
         pb_u64(mut req, 11u32, seqno)
     }
     std.bytes.Bytes.into_vec(move req)
+}
+
+/// Encodes one `google.protobuf.Value { string_value = 3 }` inside a `ListValue { values = 1 }`.
+priv fn pb_list_push_str_val(mut lv: std.bytes.Bytes, s: str) {
+    let val = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    pb_str(mut val, 3u32, s)
+    pb_bytes(mut lv, 1u32, val.view_of())
+}
+
+/// Encodes a wire-exact `google.spanner.v1.BatchWriteRequest` containing one `MutationGroup`
+/// (`insert_or_update` into table `items (id, label)`) per `(id, label)` pair.
+pub fn encode_batch_write_items(session_name: str, ids: [i64], labels: [str]) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(session_name.len() + ids.len * 96u64 + 32u64)
+    pb_str(mut req, 1u32, session_name)
+    let n = if ids.len < labels.len { ids.len } else { labels.len }
+    for i in 0u64..n {
+        let lv = std.bytes.Bytes.with_capacity(48u64)
+        pb_list_push_str_val(mut lv, "${ids[i]}")
+        pb_list_push_str_val(mut lv, labels[i])
+
+        let wr = std.bytes.Bytes.with_capacity(96u64)
+        pb_str(mut wr, 1u32, "items")
+        pb_str(mut wr, 2u32, "id")
+        pb_str(mut wr, 2u32, "label")
+        pb_bytes(mut wr, 3u32, lv.view_of())
+
+        // Mutation { insert_or_update = 3 }
+        let mut_msg = std.bytes.Bytes.with_capacity(wr.len() + 8u64)
+        pb_bytes(mut mut_msg, 3u32, wr.view_of())
+
+        // MutationGroup { repeated Mutation mutations = 1 }
+        let grp = std.bytes.Bytes.with_capacity(mut_msg.len() + 8u64)
+        pb_bytes(mut grp, 1u32, mut_msg.view_of())
+
+        // BatchWriteRequest { repeated MutationGroup mutation_groups = 4 }
+        pb_bytes(mut req, 4u32, grp.view_of())
+    }
+    std.bytes.Bytes.into_vec(move req)
+}
+
+/// Decodes a `google.spanner.v1.BatchWriteResponse` protobuf into `(indexes, status_code, status_msg)`.
+pub fn decode_batch_write_response(d: [u8]) -> (Vec<u32>, u32, str) {
+    let indexes: Vec<u32> = []
+    let st_code: u32 = 0u32
+    let st_msg = ""
+    let p: u64 = 0u64
+    let n = d.len()
+    while p < n {
+        let .Some(tag) = read_varint(d, mut p) else { break }
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == 0u64 {
+            if read_varint(d, mut p) is .Some(v) { indexes.push(v.to_u32()) } else { break }
+        } else if fnum == 1u64 && wt == 2u64 {
+            let .Some(ln) = read_varint(d, mut p) else { break }
+            if ln > n - p { break }
+            let end_p = p + ln
+            while p < end_p {
+                if read_varint(d, mut p) is .Some(v) { indexes.push(v.to_u32()) } else { break }
+            }
+            p = end_p
+        } else if fnum == 2u64 && wt == 2u64 {
+            let .Some(ln) = read_varint(d, mut p) else { break }
+            if ln > n - p { break }
+            let sub = d[p..(p + ln)]
+            p += ln
+            let sp: u64 = 0u64
+            while sp < sub.len() {
+                let .Some(stag) = read_varint(sub, mut sp) else { break }
+                let sf = stag >> 3u64
+                let swt = stag & 7u64
+                if sf == 1u64 && swt == 0u64 {
+                    if read_varint(sub, mut sp) is .Some(cv) { st_code = cv.to_u32() } else { break }
+                } else if sf == 2u64 && swt == 2u64 {
+                    let .Some(ml) = read_varint(sub, mut sp) else { break }
+                    if ml > sub.len() - sp { break }
+                    let b = std.bytes.Bytes.with_capacity(ml)
+                    b.push_bytes(sub[sp..(sp + ml)])
+                    st_msg = std.bytes.Bytes.into_vec(move b).into_str_lossy()
+                    sp += ml
+                } else if !skip_field(sub, mut sp, swt) {
+                    break
+                }
+            }
+        } else if !skip_field(d, mut p, wt) {
+            break
+        }
+    }
+    (indexes, st_code, st_msg)
 }

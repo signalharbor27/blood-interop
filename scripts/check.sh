@@ -99,7 +99,7 @@ echo "==> Rust grpc-tonic-rs oracle self-verification & build"
 echo "==> Rust parquet-arrow-rs oracle self-verification & build"
 (cd oracles/parquet-arrow-rs && cargo test --locked && cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
 
-echo "==> Build blood-interop CLI binary (--opt 3)"
-blood build --opt 3 blood_interop.main -o target/blood-interop
+echo "==> Build blood-interop CLI binary (BLOOD_CPU=native --release --opt 3)"
+BLOOD_CPU="${BLOOD_CPU:-native}" blood build --release --opt 3 blood_interop.main -o target/blood-interop
 
 echo "ok: blood-interop check gate passed"

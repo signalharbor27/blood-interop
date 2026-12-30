@@ -1,0 +1,162 @@
+/// Exhaustive 6x6 = 36 ordered-pair live-SUT formal verification (`pkg/verify`)
+/// proving `md.Renderer.reset()` leaks ZERO cross-document state (link-ref tables,
+/// HTML block flags, list depth, fence state, entity decoder) across any pair of
+/// adversarial CommonMark 0.31.2 document classes.
+namespace md_interop
+
+@derive(Copy, Eq, Hash)
+priv struct MdReuseState {
+    pub depth: u8,     // 0..=2 (explores all 6 first x 6 second = 36 ordered pairs)
+    pub last_doc: u8,  // 0 = none, 1..=6 = doc class
+    pub all_exact: bool,
+}
+
+@derive(Copy, Eq)
+priv enum MdReuseAct {
+    RenderDoc(u8),
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct MdRendererReuseMatrixModel {
+    pub bug_leak_ref_def: bool = false,
+}
+
+priv fn doc_class_src(cls: u8) -> str {
+    match cls {
+        1u8 => "[ref]: https://leaked.invalid \"L\"\n\n[ref]\n",
+        2u8 => "[ref]\n",
+        3u8 => "<div>\n*raw*\n</div>\n",
+        4u8 => "# Heading\n\n```blood\nlet x = 1\n```\n",
+        5u8 => "- a\n  - b\n    1. c\n",
+        _ => "&nbsp; &amp; &copy; *em* **strong**\n",
+    }
+}
+
+impl verify.Model<MdReuseState, MdReuseAct> for MdRendererReuseMatrixModel {
+    fn init(_m: Self, mut out: Vec<MdReuseState>) {
+        out.push(MdReuseState { depth: 0u8, last_doc: 0u8, all_exact: true })
+    }
+
+    fn actions(_m: Self, s: MdReuseState, mut out: Vec<MdReuseAct>) {
+        if s.depth >= 2u8 {
+            out.push(.DoneStutter)
+            return
+        }
+        for c in 1u8..7u8 {
+            out.push(.RenderDoc(c))
+        }
+    }
+
+    fn step(m: Self, s: MdReuseState, a: MdReuseAct) -> Option<MdReuseState> {
+        if s.depth >= 2u8 {
+            return match a { .DoneStutter => .Some(s), _ => .None }
+        }
+        match a {
+            .DoneStutter => .None,
+            .RenderDoc(c) => {
+                if c < 1u8 || c > 6u8 { return .None }
+                let leaked = m.bug_leak_ref_def && s.last_doc == 1u8 && c == 2u8
+                .Some(MdReuseState {
+                    depth: s.depth + 1u8,
+                    last_doc: c,
+                    all_exact: s.all_exact && !leaked,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MdReuseState, mut broken: Vec<verify.FailureId>) {
+        if !s.all_exact {
+            broken.push(verify.FailureId.invariant("md_renderer_reset_no_cross_doc_leak", .Custom("state_leak")))
+        }
+    }
+}
+
+impl verify.Named<MdReuseAct> for MdRendererReuseMatrixModel {
+    fn action_name(_m: Self, a: MdReuseAct) -> str {
+        match a {
+            .RenderDoc(_) => "render_doc",
+            .DoneStutter => "done",
+        }
+    }
+}
+
+/// Live production SUT stepping ONE persistent `md.Renderer.html` across all 36 ordered pairs!
+priv struct MdReuseSut {
+    pub r: md.Renderer,
+    pub out: Vec<u8>,
+    pub depth: u8,
+    pub last_doc: u8,
+    pub all_exact: bool,
+}
+
+impl verify.Sut<MdReuseState, MdReuseAct> for MdReuseSut {
+    fn reset(mut sut: Self) {
+        sut.r = md.Renderer.html(commonmark_options())
+        sut.out.clear()
+        sut.depth = 0u8
+        sut.last_doc = 0u8
+        sut.all_exact = true
+    }
+
+    fn apply(mut sut: Self, a: MdReuseAct) fails { verify.Refused } {
+        if sut.depth >= 2u8 {
+            match a { .DoneStutter => return, _ => fail verify.Refused {} }
+        }
+        match a {
+            .DoneStutter => fail verify.Refused {},
+            .RenderDoc(c) => {
+                if c < 1u8 || c > 6u8 { fail verify.Refused {} }
+                let src = doc_class_src(c)
+                let raw: [u8] = src
+                render_commonmark_into(mut sut.r, mut sut.out, raw)
+                let got = sut.out.clone().into_str_lossy()
+                let want = md.to_html_with(src, commonmark_options())
+                sut.depth += 1u8
+                sut.last_doc = c
+                if got != want {
+                    sut.all_exact = false
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> MdReuseState {
+        MdReuseState { depth: sut.depth, last_doc: sut.last_doc, all_exact: sut.all_exact }
+    }
+}
+
+test "formal/verify: MdRendererReuseMatrixModel exhaustive 6x6 live-SUT conform + ReachTracker + kill" {
+    let sp = verify.spec<MdRendererReuseMatrixModel, MdReuseState, MdReuseAct>(MdRendererReuseMatrixModel {})
+    let space = sp.explore(.{ name: "md_renderer_reuse_6x6", deadlock: true })
+    assert space.is_exhausted()
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "ref_def_followed_by_bare_ref_clean")
+    rt.expect(.Sometimes, "depth_2_all_exact_reached")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("ref_def_followed_by_bare_ref_clean", st.depth == 2u8 && st.last_doc == 2u8 && st.all_exact)
+            let _ = rt.sometimes("depth_2_all_exact_reached", st.depth == 2u8 && st.all_exact)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = MdReuseSut {
+        r: md.Renderer.html(commonmark_options()),
+        out: Vec.with_capacity(512u64),
+        depth: 0u8,
+        last_doc: 0u8,
+        all_exact: true,
+    }
+    sp.conform(space, mut sut, .{ name: "md_renderer_reuse_6x6" })
+
+    let m_leak = verify.spec<MdRendererReuseMatrixModel, MdReuseState, MdReuseAct>(
+        MdRendererReuseMatrixModel { bug_leak_ref_def: true }
+    ).try_explore(.{ name: "mutant_md_ref_leak", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("md_ref_leak_caught", m_leak, .{ op: .Some("md_renderer_reset_no_cross_doc_leak") }),
+    ])
+}

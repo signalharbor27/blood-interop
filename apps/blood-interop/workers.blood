@@ -3,6 +3,7 @@
 namespace blood_interop
 
 /// Shared O(1)-amortized SIMD-scanned NDJSON stdin/stdout worker loop.
+@overflow(wrap)
 priv fn serve_ndjson_stdio(on_line: |str| -> str, on_bad_utf8: |str| -> str) -> u8
     needs { std.sys.Stdio }
     fails { std.sys.IoError }

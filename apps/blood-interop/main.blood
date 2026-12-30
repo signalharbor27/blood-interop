@@ -95,7 +95,7 @@ pub fn main() -> u8
             "grpc" => run_grpc(args)?,
             "grpc-server" => provide { std.tasks.PoolTasks } { run_grpc_server(args)? },
             "h2spec" => provide { std.tasks.PoolTasks } { run_h2spec(args)? },
-            "spanner" => run_spanner(args)?,
+            "spanner" => provide { std.tasks.PoolTasks } { run_spanner(args)? },
             "toml" => run_toml(args)?,
             "toml-worker" => run_toml_worker()?,
             "md" => run_md(args)?,

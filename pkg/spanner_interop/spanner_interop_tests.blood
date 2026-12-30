@@ -57,6 +57,20 @@ test "formal/verify: spanner protobuf wire decoders never trap on arbitrary byte
         let _b = extract_bytes_field(bytes.view_of(), field)
         let _s = extract_str_field(bytes.view_of(), field)
         let _r = decode_result_strings(bytes.view_of())
+        let _bw = decode_batch_write_response(bytes.view_of())
         true
     }
+}
+
+test "batch_write_request_encode_and_response_decode" {
+    let ids: [i64; 2] = [4i64, 5i64]
+    let labels: [str; 2] = ["delta", "epsilon"]
+    let req = encode_batch_write_items("projects/p/instances/i/databases/d/sessions/s1", ids, labels)
+    assert extract_str_field(req.view_of(), 1u64) == .Some("projects/p/instances/i/databases/d/sessions/s1")
+
+    // Packed indexes [0, 1, 2] (field 1 wire 2 len 3) + Status { code=0, message="ok" } (field 2)
+    let raw: [u8; 11] = [0x0au8, 0x03u8, 0x00u8, 0x01u8, 0x02u8, 0x12u8, 0x04u8, 0x12u8, 0x02u8, 'o', 'k']
+    let (idxs, code, msg) = decode_batch_write_response(raw)
+    assert idxs.len() == 3u64 && idxs[0] == 0u32 && idxs[1] == 1u32 && idxs[2] == 2u32
+    assert code == 0u32 && msg == "ok"
 }

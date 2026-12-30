@@ -1,0 +1,169 @@
+/// Exhaustive 6x6 = 36 ordered-pair live-SUT formal verification (`pkg/verify`)
+/// proving zero-copy `(yaml.ParseScratch, yaml.Doc)` reuse leaks ZERO anchor-table,
+/// directive, or error state across any pair of adversarial YAML 1.2.2 documents.
+namespace yaml_interop
+
+@derive(Copy, Eq, Hash)
+priv struct YamlReuseState {
+    pub depth: u8,
+    pub last_doc: u8,
+    pub all_exact: bool,
+}
+
+@derive(Copy, Eq)
+priv enum YamlReuseAct {
+    EvalDoc(u8),
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct YamlScratchReuseMatrixModel {
+    pub bug_leak_anchor_after_error: bool = false,
+}
+
+priv fn yaml_doc_class(cls: u8) -> str {
+    match cls {
+        1u8 => "a: &leak 42\nb: *leak\n",
+        2u8 => "k: *leak\n",
+        3u8 => "[unclosed, syntax\n",
+        4u8 => "---\nfirst\n...\n---\nsecond\n...\n",
+        5u8 => "text: |\n  line1\n  line2\n",
+        _ => "",
+    }
+}
+
+impl verify.Model<YamlReuseState, YamlReuseAct> for YamlScratchReuseMatrixModel {
+    fn init(_m: Self, mut out: Vec<YamlReuseState>) {
+        out.push(YamlReuseState { depth: 0u8, last_doc: 0u8, all_exact: true })
+    }
+
+    fn actions(_m: Self, s: YamlReuseState, mut out: Vec<YamlReuseAct>) {
+        if s.depth >= 2u8 {
+            out.push(.DoneStutter)
+            return
+        }
+        for c in 1u8..7u8 {
+            out.push(.EvalDoc(c))
+        }
+    }
+
+    fn step(m: Self, s: YamlReuseState, a: YamlReuseAct) -> Option<YamlReuseState> {
+        if s.depth >= 2u8 {
+            return match a { .DoneStutter => .Some(s), _ => .None }
+        }
+        match a {
+            .DoneStutter => .None,
+            .EvalDoc(c) => {
+                if c < 1u8 || c > 6u8 { return .None }
+                let leaked = m.bug_leak_anchor_after_error && s.last_doc == 1u8 && c == 2u8
+                .Some(YamlReuseState {
+                    depth: s.depth + 1u8,
+                    last_doc: c,
+                    all_exact: s.all_exact && !leaked,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: YamlReuseState, mut broken: Vec<verify.FailureId>) {
+        if !s.all_exact {
+            broken.push(verify.FailureId.invariant("yaml_scratch_reuse_matches_fresh", .Custom("anchor_or_error_leak")))
+        }
+    }
+}
+
+impl verify.Named<YamlReuseAct> for YamlScratchReuseMatrixModel {
+    fn action_name(_m: Self, a: YamlReuseAct) -> str {
+        match a {
+            .EvalDoc(_) => "eval_doc",
+            .DoneStutter => "done",
+        }
+    }
+}
+
+priv struct YamlReuseSut {
+    pub scratch: yaml.ParseScratch,
+    pub doc: yaml.Doc,
+    pub depth: u8,
+    pub last_doc: u8,
+    pub all_exact: bool,
+}
+
+impl verify.Sut<YamlReuseState, YamlReuseAct> for YamlReuseSut {
+    fn reset(mut sut: Self) {
+        sut.scratch = yaml.ParseScratch.new()
+        sut.doc = yaml.Doc.new()
+        sut.depth = 0u8
+        sut.last_doc = 0u8
+        sut.all_exact = true
+    }
+
+    fn apply(mut sut: Self, a: YamlReuseAct) fails { verify.Refused } {
+        if sut.depth >= 2u8 {
+            match a { .DoneStutter => return, _ => fail verify.Refused {} }
+        }
+        match a {
+            .DoneStutter => fail verify.Refused {},
+            .EvalDoc(c) => {
+                if c < 1u8 || c > 6u8 { fail verify.Refused {} }
+                let src = yaml_doc_class(c)
+                let raw: [u8] = src
+                let got = eval_yaml_events_into(mut sut.scratch, mut sut.doc, raw)
+                let want: Result<str, str> = try {
+                    let d = yaml.parse_all_bytes(raw)?
+                    .Ok(d.to_events())
+                } catch {
+                    err => .Err("${err}"),
+                }
+                let ok = match (got, want) {
+                    (.Ok(ev_a), .Ok(ev_b)) => ev_a == ev_b,
+                    (.Err(_), .Err(_)) => true,
+                    _ => false,
+                }
+                sut.depth += 1u8
+                sut.last_doc = c
+                if !ok {
+                    sut.all_exact = false
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> YamlReuseState {
+        YamlReuseState { depth: sut.depth, last_doc: sut.last_doc, all_exact: sut.all_exact }
+    }
+}
+
+test "formal/verify: YamlScratchReuseMatrixModel exhaustive 6x6 live-SUT conform + ReachTracker + kill" {
+    let sp = verify.spec<YamlScratchReuseMatrixModel, YamlReuseState, YamlReuseAct>(YamlScratchReuseMatrixModel {})
+    let space = sp.explore(.{ name: "yaml_scratch_reuse_6x6", deadlock: true })
+    assert space.is_exhausted()
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "syntax_error_recovery_clean")
+    rt.expect(.Sometimes, "anchor_not_leaked_across_docs")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("syntax_error_recovery_clean", st.depth == 2u8 && st.last_doc == 4u8 && st.all_exact)
+            let _ = rt.sometimes("anchor_not_leaked_across_docs", st.depth == 2u8 && st.last_doc == 2u8 && st.all_exact)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = YamlReuseSut {
+        scratch: yaml.ParseScratch.new(),
+        doc: yaml.Doc.new(),
+        depth: 0u8,
+        last_doc: 0u8,
+        all_exact: true,
+    }
+    sp.conform(space, mut sut, .{ name: "yaml_scratch_reuse_6x6" })
+
+    let m_leak = verify.spec<YamlScratchReuseMatrixModel, YamlReuseState, YamlReuseAct>(
+        YamlScratchReuseMatrixModel { bug_leak_anchor_after_error: true }
+    ).try_explore(.{ name: "mutant_yaml_anchor_leak", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("yaml_anchor_leak_caught", m_leak, .{ op: .Some("yaml_scratch_reuse_matches_fresh") }),
+    ])
+}
