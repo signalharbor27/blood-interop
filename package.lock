@@ -52,6 +52,7 @@ Lock {
       name: "lz4"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
       commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
       hash: "blake3:86c47c4816531f9432cbe6f105aa520f59c1a99865b19c42318f41d57abf9533"
       path: "pkg/lz4"
@@ -140,6 +141,15 @@ Lock {
       hash: "blake3:d1f071c3f44a5455db67fe85210b6ce3425b7e9b32ed8f49f118ddfca0f45721"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "xz"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:9328ffaf78ee753e183ec47264e797011f53cbed82fa166dbf80772772292af4"
+      path: "pkg/xz"
     }
     LockedDep {
       name: "yaml"

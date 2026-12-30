@@ -1,0 +1,42 @@
+/// Independent-oracle RFC 8259 vectors and arbitrary-bytes non-trap proof (`verify.property`).
+namespace json_interop
+
+test "rfc8259_published_accept_and_reject_vectors" {
+    // Must accept (y_* cases)
+    assert parse_json_bytes(std.bytes.of_str("{\"a\":[1,-2.5e+3,true,false,null,\"\\u0041\"]}").view_of()) is .Ok(())
+    assert parse_json_bytes(std.bytes.of_str("0").view_of()) is .Ok(())
+    assert parse_json_bytes(std.bytes.of_str("\"\\uD834\\uDD1E\"").view_of()) is .Ok(())
+
+    // Must reject (n_* cases): trailing comma, leading zero, trailing garbage, invalid UTF-8
+    assert parse_json_bytes(std.bytes.of_str("[1,]").view_of()) is .Err { .. }
+    assert parse_json_bytes(std.bytes.of_str("01").view_of()) is .Err { .. }
+    assert parse_json_bytes(std.bytes.of_str("true false").view_of()) is .Err { .. }
+    let bad_utf8: [u8; 3] = [0x22u8, 0xffu8, 0x22u8]
+    assert parse_json_bytes(bad_utf8) is .Err { .. }
+}
+
+test "ndjson_worker_roundtrip" {
+    let req = std.json.encode(JsonEvalReq {
+        raw_b64: std.enc.base64_str(std.bytes.of_str("[1,2,3]").view_of(), .Standard),
+    })
+    let resp = std.json.decode<JsonEvalResp>(handle_ndjson_line(req))?
+    assert resp.ok
+
+    let bad_req = std.json.encode(JsonEvalReq {
+        raw_b64: std.enc.base64_str(std.bytes.of_str("[1,").view_of(), .Standard),
+    })
+    let bad_resp = std.json.decode<JsonEvalResp>(handle_ndjson_line(bad_req))?
+    assert !bad_resp.ok
+}
+
+test "formal/verify: std.json.decode_value_bytes never traps on arbitrary byte streams" {
+    verify.property(seed: 8259, trials: 250) { mut t =>
+        let n = t.uint_span(0u64, 128u64)
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            buf.push(t.pick(256u64).to_u8())
+        }
+        let _ = parse_json_bytes(buf.view_of())
+        true
+    }
+}

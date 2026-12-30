@@ -1,0 +1,118 @@
+/// Pure-Blood WHATWG URL (`wpt/url/resources/urltestdata.json`) conformance adapter (`caps: []`).
+///
+/// Exercises `std.url.parse` and `std.url.resolve` and extracts every WPT component
+/// (`href`, `origin`, `protocol`, `username`, `password`, `host`, `hostname`, `port`,
+/// `pathname`, `search`, `hash`) for exact comparison against WPT golden expectations.
+namespace url_interop
+
+@derive(std.Json)
+pub struct UrlEvalReq {
+    pub input_b64: str,
+    pub has_base: bool,
+    pub base_b64: str,
+}
+
+@derive(std.Json)
+pub struct UrlEvalResp {
+    pub ok: bool,
+    pub href: str,
+    pub origin: str,
+    pub protocol: str,
+    pub username: str,
+    pub password: str,
+    pub host: str,
+    pub hostname: str,
+    pub port: str,
+    pub pathname: str,
+    pub search: str,
+    pub hash: str,
+    pub error: str,
+}
+
+priv fn fail_resp(msg: str) -> UrlEvalResp {
+    UrlEvalResp {
+        ok: false,
+        href: "",
+        origin: "",
+        protocol: "",
+        username: "",
+        password: "",
+        host: "",
+        hostname: "",
+        port: "",
+        pathname: "",
+        search: "",
+        hash: "",
+        error: msg.clone(),
+    }
+}
+
+/// Parses `input` (optionally against `base`) with `std.url` and returns all WHATWG URL fields.
+pub fn eval_url(input: str, base: Option<str>) -> UrlEvalResp {
+    let parsed_res: Result<std.url.Url, str> = try {
+        match base {
+            .Some(b) => .Ok(std.url.resolve(b, input)?),
+            .None => .Ok(std.url.parse(input)?),
+        }
+    } catch {
+        std.Malformed { at } => .Err("malformed url at byte ${at}"),
+    }
+    let u = match move parsed_res {
+        .Ok(val) => val,
+        .Err(msg) => return fail_resp(msg),
+    }
+    let port_str = match u.port {
+        .Some(p) => "${p}",
+        .None => "",
+    }
+    let host_str = if port_str.len() > 0u64 {
+        "${u.host}:${port_str}"
+    } else {
+        u.host.clone()
+    }
+    let search_str = match u.query {
+        .Some(q) => if q.len() > 0u64 { "?${q}" } else { "" },
+        .None => "",
+    }
+    let hash_str = match u.fragment {
+        .Some(f) => if f.len() > 0u64 { "#${f}" } else { "" },
+        .None => "",
+    }
+    UrlEvalResp {
+        ok: true,
+        href: u.href(),
+        origin: u.origin(),
+        protocol: "${u.scheme}:",
+        username: u.username().to_owned(),
+        password: u.password().to_owned(),
+        host: move host_str,
+        hostname: u.host.clone(),
+        port: move port_str,
+        pathname: u.path.clone(),
+        search: move search_str,
+        hash: move hash_str,
+        error: "",
+    }
+}
+
+/// Handles one NDJSON line (`UrlEvalReq`) and returns one NDJSON line (`UrlEvalResp`).
+pub fn handle_ndjson_line(line: str) -> str {
+    let req = std.json.decode<UrlEvalReq>(line) catch {
+        err => return std.json.encode(fail_resp("bad url worker request: ${err}")),
+    }
+    let in_b64: [u8] = req.input_b64
+    let in_bytes = std.enc.base64_decode_vec(in_b64, .Standard) catch {
+        err => return std.json.encode(fail_resp("bad input_b64: ${err}")),
+    }
+    let input_str = in_bytes.into_str_lossy()
+    let base_opt: Option<str> = if req.has_base {
+        let b_b64: [u8] = req.base_b64
+        let b_bytes = std.enc.base64_decode_vec(b_b64, .Standard) catch {
+            err => return std.json.encode(fail_resp("bad base_b64: ${err}")),
+        }
+        .Some(b_bytes.into_str_lossy())
+    } else {
+        .None
+    }
+    std.json.encode(eval_url(input_str, base_opt))
+}

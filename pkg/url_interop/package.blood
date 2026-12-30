@@ -1,0 +1,11 @@
+Package {
+    name: "url_interop"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "interop" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,34 @@
+/// Independent roundtrip vectors and arbitrary-bytes non-trap proofs (`verify.property`)
+/// across all 5 pure-Blood compression decoders (`zstd`, `lz4-frame`, `lz4-block`, `xz`, `gzip`).
+namespace compress_interop
+
+test "blood_self_roundtrip_all_five_codecs" {
+    let payload = std.bytes.of_str("blood-interop pure-blood compression self-check 0123456789\n")
+    let codecs: [str; 5] = ["zstd", "lz4-frame", "lz4-block", "xz", "gzip"]
+    for codec in codecs {
+        let .Ok(comp) = blood_compress(codec, payload.view_of()) else {
+            assert false
+            return
+        }
+        let .Ok(dec) = blood_decompress(codec, comp.view_of(), 4096u64) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(dec.view_of(), payload.view_of())
+    }
+}
+
+test "formal/verify: all 5 Blood compression decoders never trap on arbitrary bytes" {
+    verify.property(seed: 1952, trials: 200) { mut t =>
+        let n = t.uint_span(0u64, 96u64)
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            buf.push(t.pick(256u64).to_u8())
+        }
+        let codecs: [str; 5] = ["zstd", "lz4-frame", "lz4-block", "xz", "gzip"]
+        for codec in codecs {
+            let _ = blood_decompress(codec, buf.view_of(), 4096u64)
+        }
+        true
+    }
+}

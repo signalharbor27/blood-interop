@@ -1,0 +1,182 @@
+/// Persistent NDJSON client for the C/Rust `compress-rs` reference oracle
+/// (`libzstd`, `liblz4`, `liblzma`, `flate2`).
+namespace compress_interop
+
+pub const MAX_ORACLE_REPLY_BYTES: u64 = 16_777_216u64
+
+@derive(std.Json)
+priv struct CompressReq {
+    pub op: str,
+    pub codec: str,
+    pub level: i32,
+    pub max_out: u64,
+    pub data_b64: str,
+}
+
+@derive(std.Json)
+priv struct CompressResp {
+    pub ok: bool,
+    pub version: Option<str> = .None,
+    pub out_b64: Option<str> = .None,
+    pub error: Option<str> = .None,
+}
+
+pub enum OracleCallErr {
+    Transport(str),
+    CodecReject(str),
+}
+
+pub struct CompressOracle {
+    priv child: std.sys.IoChild,
+    priv broken: bool,
+}
+
+pub fn CompressOracle.spawn(bin_path: str) -> CompressOracle
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(bin_path)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    CompressOracle { child: move child, broken: false }
+}
+
+pub fn CompressOracle.abort(move w: CompressOracle)
+    needs { std.sys.Process }
+{
+    std.sys.IoChild.abort(move w.child)
+}
+
+priv fn call_raw(mut w: CompressOracle, req: CompressReq) -> Result<CompressResp, str> {
+    if w.broken {
+        return .Err("compress oracle worker already retired after prior protocol failure")
+    }
+    let line = std.json.encode(req)
+    line.push("\n")
+    let write_res = try w.child.write_all(std.bytes.of_str(line).view_of())
+    if write_res is .Err(err) {
+        w.broken = true
+        return .Err("compress oracle stdin write failed: ${err}")
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let got_nl: bool = false
+    while !got_nl {
+        chunk.clear()
+        let n_res = try w.child.read_stdout_within(mut chunk, 5_000_000_000u64)
+        let n = match n_res {
+            .Ok(cnt) => cnt,
+            .Err(err) => {
+                w.broken = true
+                return .Err("compress oracle stdout read failed: ${err}")
+            }
+        }
+        if n == 0u64 {
+            w.broken = true
+            return .Err("compress oracle closed stdout unexpectedly (EOF)")
+        }
+        let nl = std.bytes.find_byte(chunk.view_of(), 0u64, chunk.len(), '\n')
+        if nl < chunk.len() {
+            if nl + 1u64 < chunk.len() {
+                w.broken = true
+                return .Err("compress oracle emitted trailing bytes after NDJSON reply")
+            }
+            if nl > 0u64 {
+                buf.push_bytes(chunk.view_of()[0u64..nl])
+            }
+            got_nl = true
+        } else {
+            buf.push_bytes(chunk.view_of())
+            if buf.len() > MAX_ORACLE_REPLY_BYTES {
+                w.broken = true
+                return .Err("compress oracle reply exceeded ${MAX_ORACLE_REPLY_BYTES} bytes")
+            }
+        }
+    }
+    let text = buf.to_str() catch {
+        err => {
+            w.broken = true
+            return .Err("compress oracle non-UTF-8 reply: ${err}")
+        }
+    }
+    let decoded = try std.json.decode<CompressResp>(text)
+    match move decoded {
+        .Ok(r) => .Ok(r),
+        .Err(_) => {
+            w.broken = true
+            .Err("compress oracle invalid JSON reply")
+        }
+    }
+}
+
+pub fn CompressOracle.version(mut w: CompressOracle) -> Result<str, str> {
+    let resp = match call_raw(mut w, CompressReq { op: "version", codec: "", level: 0i32, max_out: 0u64, data_b64: "" }) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !resp.ok {
+        return .Err(resp.error ?? "version failed")
+    }
+    match resp.version {
+        .Some(v) => .Ok(v),
+        .None => {
+            w.broken = true
+            .Err("version reply missing version field")
+        }
+    }
+}
+
+pub fn CompressOracle.compress(mut w: CompressOracle, codec: str, level: i32, input: [u8]) -> Result<Vec<u8>, str> {
+    let resp = match call_raw(mut w, CompressReq {
+        op: "compress",
+        codec: codec.clone(),
+        level,
+        max_out: 0u64,
+        data_b64: std.enc.base64_str(input, .Standard),
+    }) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !resp.ok {
+        return .Err(resp.error ?? "compress failed")
+    }
+    let .Some(b64) = resp.out_b64 else {
+        w.broken = true
+        return .Err("compress reply missing out_b64")
+    }
+    let b64_bytes: [u8] = b64
+    let raw = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        err => {
+            w.broken = true
+            return .Err("invalid base64 in compress reply: ${err}")
+        }
+    }
+    .Ok(raw)
+}
+
+pub fn CompressOracle.decompress(mut w: CompressOracle, codec: str, input: [u8], max_out: u64) -> Result<Vec<u8>, OracleCallErr> {
+    let resp = match call_raw(mut w, CompressReq {
+        op: "decompress",
+        codec: codec.clone(),
+        level: 0i32,
+        max_out,
+        data_b64: std.enc.base64_str(input, .Standard),
+    }) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Transport(e)),
+    }
+    if !resp.ok {
+        return .Err(.CodecReject(resp.error ?? "decompress rejected"))
+    }
+    let .Some(b64) = resp.out_b64 else {
+        w.broken = true
+        return .Err(.Transport("decompress reply missing out_b64"))
+    }
+    let b64_bytes: [u8] = b64
+    let raw = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        err => {
+            w.broken = true
+            return .Err(.Transport("invalid base64 in decompress reply: ${err}"))
+        }
+    }
+    .Ok(raw)
+}

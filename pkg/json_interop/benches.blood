@@ -1,0 +1,14 @@
+/// Statistical `blood bench` microbenchmark for `std.json.decode_value_bytes`.
+namespace json_interop
+
+pub fn bench_json_decode_value_bytes(mut b: std.perf.Bencher) -> u64 {
+    let payload = "{\"suite\":\"json\",\"ok\":true,\"counts\":{\"pass\":318,\"fail\":0},\"items\":[1,2,3,4,5,\"alpha\",\"\\u0042\\u0043\",-42.5e2,null]}"
+    let bytes: [u8] = payload
+    let acc: u64 = 0u64
+    while b.step() {
+        if parse_json_bytes(bytes) is .Ok(()) {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}

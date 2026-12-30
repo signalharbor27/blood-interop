@@ -1,0 +1,150 @@
+/// Persistent zero-exec SIMD-scanned NDJSON stdin/stdout workers driven by external
+/// conformance harnesses (`toml-test`, `commonmark`, `yaml-test-suite`, `JSONTestSuite`, `WPT URL`).
+namespace blood_interop
+
+/// Shared O(1)-amortized SIMD-scanned NDJSON stdin/stdout worker loop.
+priv fn serve_ndjson_stdio(on_line: |str| -> str, on_bad_utf8: |str| -> str) -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let pending = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let read_off: u64 = 0u64
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0u64 {
+            break ()
+        }
+        pending.push_bytes(chunk.view_of())
+        loop {
+            let plen = pending.len()
+            let nl = std.bytes.find_byte(pending.view_of(), read_off, plen, '\n')
+            if nl >= plen {
+                break ()
+            }
+            let line_buf = std.bytes.Bytes.with_capacity(nl - read_off)
+            if nl > read_off {
+                line_buf.push_bytes(pending.view_of()[read_off..nl])
+            }
+            read_off = nl + 1u64
+            let resp = match try line_buf.to_str() {
+                .Ok(line_str) => {
+                    let trimmed = line_str.trim()
+                    if trimmed.len() == 0u64 {
+                        continue
+                    }
+                    on_line(trimmed)
+                }
+                .Err(err) => on_bad_utf8("${err}"),
+            }
+            resp.push("\n")
+            std.sys.Stdio.write_out(resp)?
+        }
+        if read_off >= pending.len() {
+            pending.clear()
+            read_off = 0u64
+        } else if read_off >= 4096u64 {
+            let rem = pending.len() - read_off
+            let rest = std.bytes.Bytes.with_capacity(rem)
+            rest.push_bytes(pending.view_of()[read_off..pending.len()])
+            pending.clear()
+            pending.push_bytes(rest.view_of())
+            read_off = 0u64
+        }
+    }
+    0u8
+}
+
+priv fn run_toml_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    serve_ndjson_stdio(
+        |line: str| -> str { toml_interop.handle_ndjson_line(line) },
+        |err: str| -> str {
+            std.json.encode(toml_interop.TomlDecodeResp {
+                ok: false,
+                json: "",
+                error: "invalid utf-8 worker request: ${err}",
+            })
+        },
+    )?
+}
+
+priv fn run_md_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let r = md.Renderer.html(md_interop.commonmark_options())
+    let out: Vec<u8> = Vec.with_capacity(1024u64)
+    serve_ndjson_stdio(
+        |line: str| -> str { md_interop.handle_ndjson_line(mut r, mut out, line) },
+        |err: str| -> str {
+            std.json.encode(md_interop.MdRenderResp {
+                ok: false,
+                html_b64: "",
+                error: "invalid utf-8 md worker request: ${err}",
+            })
+        },
+    )?
+}
+
+priv fn run_yaml_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    serve_ndjson_stdio(
+        |line: str| -> str { yaml_interop.handle_ndjson_line(mut scratch, mut doc, line) },
+        |err: str| -> str {
+            std.json.encode(yaml_interop.YamlEvalResp {
+                ok: false,
+                events_b64: "",
+                error: "invalid utf-8 yaml worker request: ${err}",
+            })
+        },
+    )?
+}
+
+priv fn run_json_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    serve_ndjson_stdio(
+        |line: str| -> str { json_interop.handle_ndjson_line(line) },
+        |err: str| -> str {
+            std.json.encode(json_interop.JsonEvalResp {
+                ok: false,
+                error: "invalid utf-8 json worker request: ${err}",
+            })
+        },
+    )?
+}
+
+priv fn run_url_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    serve_ndjson_stdio(
+        |line: str| -> str { url_interop.handle_ndjson_line(line) },
+        |err: str| -> str {
+            std.json.encode(url_interop.UrlEvalResp {
+                ok: false,
+                href: "",
+                origin: "",
+                protocol: "",
+                username: "",
+                password: "",
+                host: "",
+                hostname: "",
+                port: "",
+                pathname: "",
+                search: "",
+                hash: "",
+                error: "invalid utf-8 url worker request: ${err}",
+            })
+        },
+    )?
+}

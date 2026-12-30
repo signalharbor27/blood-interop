@@ -4,7 +4,7 @@ namespace blood_interop
 /// `blood-interop <all|grpc|grpc-server|h2spec|spanner|parquet|arrow> [flags...]`
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, spanner, toml, toml-worker, md, md-worker, yaml, yaml-worker, parquet, or arrow)")
+    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, json, url, compress, parquet, or arrow)")
     pub suite: str,
     @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external gRPC oracle binary")
     pub server_bin: str,
@@ -18,6 +18,12 @@ pub struct Args {
     pub commonmark_bin: str,
     @cli.Command(long: "yaml-test-bin", default: "./target/yaml-test-oracle", help: "Path to external yaml-test-suite oracle binary")
     pub yaml_test_bin: str,
+    @cli.Command(long: "json-suite-bin", default: "./target/json-suite-oracle", help: "Path to external nst/JSONTestSuite oracle binary")
+    pub json_suite_bin: str,
+    @cli.Command(long: "wpt-url-bin", default: "./target/wpt-url-oracle", help: "Path to external WPT URL oracle binary")
+    pub wpt_url_bin: str,
+    @cli.Command(long: "compress-rs-bin", default: "./target/compress-rs", help: "Path to external C/Rust compression oracle binary")
+    pub compress_rs_bin: str,
     @cli.Command(long: "self-bin", default: "./target/blood-interop", help: "Path to this blood-interop binary (used by toml-test worker pool)")
     pub self_bin: str,
     @cli.Command(long: "spanner-bin", default: "/tmp/cloud-spanner-emulator/emulator_main", help: "Path to Google Cloud Spanner Emulator C++ binary")
@@ -96,10 +102,15 @@ pub fn main() -> u8
             "md-worker" => run_md_worker()?,
             "yaml" => run_yaml(args)?,
             "yaml-worker" => run_yaml_worker()?,
+            "json" => run_json(args)?,
+            "json-worker" => run_json_worker()?,
+            "url" => run_url(args)?,
+            "url-worker" => run_url_worker()?,
+            "compress" => provide { std.tasks.PoolTasks } { run_compress(args)? },
             "parquet" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, false)? },
             "arrow" => provide { std.tasks.PoolTasks } { run_parquet_or_arrow(args, true)? },
             other => {
-                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, parquet, arrow)")
+                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, json, url, compress, parquet, arrow)")
                 2
             }
         }

@@ -1,0 +1,45 @@
+/// Pure-Blood RFC 8259 (`nst/JSONTestSuite`) conformance adapter (`caps: []`).
+///
+/// Exercises `std.json.decode_value_bytes` directly on raw byte slices (preserving
+/// invalid-UTF-8 and unpaired-surrogate test vectors) with bounded nesting depth.
+namespace json_interop
+
+@derive(std.Json)
+pub struct JsonEvalReq {
+    pub raw_b64: str,
+}
+
+@derive(std.Json)
+pub struct JsonEvalResp {
+    pub ok: bool,
+    pub error: str,
+}
+
+/// Validates and parses raw JSON bytes using `std.json.decode_value_bytes` with max depth 512.
+pub fn parse_json_bytes(raw_bytes: [u8]) -> Result<(), str> {
+    let _ = std.json.decode_value_bytes(raw_bytes, 512u64) catch {
+        err => return .Err("${err}"),
+    }
+    .Ok(())
+}
+
+/// Handles one NDJSON line (`JsonEvalReq`) and returns one NDJSON line (`JsonEvalResp`).
+pub fn handle_ndjson_line(line: str) -> str {
+    let req = std.json.decode<JsonEvalReq>(line) catch {
+        err => return std.json.encode(JsonEvalResp {
+            ok: false,
+            error: "bad json worker request: ${err}",
+        }),
+    }
+    let b64_bytes: [u8] = req.raw_b64
+    let raw_bytes = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        err => return std.json.encode(JsonEvalResp {
+            ok: false,
+            error: "bad raw_b64: ${err}",
+        }),
+    }
+    match parse_json_bytes(raw_bytes.view_of()) {
+        .Ok(()) => std.json.encode(JsonEvalResp { ok: true, error: "" }),
+        .Err(msg) => std.json.encode(JsonEvalResp { ok: false, error: move msg }),
+    }
+}

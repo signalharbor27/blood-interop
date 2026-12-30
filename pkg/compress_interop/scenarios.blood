@@ -1,0 +1,369 @@
+/// Pure-Blood bidirectional compression conformance & Frostbyrne-style adversarial mutant
+/// differential fuzzing (`std.compress.zstd`, `std.compress.gzip`, `pkg/lz4`, `pkg/xz`)
+/// against C `libzstd`, C `liblz4`, C `liblzma`, and Rust `flate2`.
+namespace compress_interop
+
+pub const ORACLE_REF: str = "C libzstd + liblz4 + liblzma + flate2 (compress-rs)"
+priv const MAX_DEC_BYTES: u64 = 1_048_576u64
+
+pub fn blood_compress(codec: str, input: [u8]) -> Result<Vec<u8>, str> {
+    match codec {
+        "zstd" => .Ok(std.compress.zstd.compress(input)),
+        "lz4-frame" => .Ok(lz4.compress_frame(input)),
+        "lz4-block" => .Ok(lz4.compress_block(input) catch { err => return .Err("${err}") }),
+        "xz" => .Ok(xz.compress(input)),
+        "gzip" => .Ok(std.compress.gzip.compress(input)),
+        other => .Err("unknown codec '${other}'"),
+    }
+}
+
+pub fn blood_decompress(codec: str, input: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    match codec {
+        "zstd" => .Ok(std.compress.zstd.decompress(input, max_out) catch { err => return .Err("${err}") }),
+        "lz4-frame" => .Ok(lz4.decompress_frame(input, max_out) catch { err => return .Err("${err}") }),
+        "lz4-block" => .Ok(lz4.decompress_block(input, max_out) catch { err => return .Err("${err}") }),
+        "xz" => .Ok(xz.decompress(input, max_out) catch { err => return .Err("${err}") }),
+        "gzip" => .Ok(std.compress.gzip.decompress(input, max_out) catch { err => return .Err("${err}") }),
+        other => .Err("unknown codec '${other}'"),
+    }
+}
+
+priv fn make_corpus() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    out.push([])
+    out.push([0x41u8])
+    out.push(Vec.filled(2048u64, 0x7au8))
+    // Structured repetitive payload exercising match offsets & Huffman/FSE/LZMA2 tables.
+    let rep: Vec<u8> = Vec.with_capacity(8192u64)
+    let pat = std.bytes.of_str("blood-compress-conformance-0123456789-abcdef\n")
+    for _ in 0u64..180u64 {
+        for b in pat {
+            rep.push(b)
+        }
+    }
+    out.push(move rep)
+    // Pseudo-random incompressible bytes (LCG deterministic).
+    let rnd: Vec<u8> = Vec.with_capacity(4096u64)
+    let st: u64 = 0x9e3779b97f4a7c15u64
+    for _ in 0u64..4096u64 {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        rnd.push(((st >> 56u64) & 0xffu64).to_u8())
+    }
+    out.push(move rnd)
+    // Multi-block payload (>130 KiB to cross 64 KiB LZ4 / 128 KiB Zstd block boundaries).
+    let big: Vec<u8> = Vec.with_capacity(140_000u64)
+    for i in 0u64..140_000u64 {
+        big.push(((i * 31u64 + (i / 257u64)) & 0xffu64).to_u8())
+    }
+    out.push(move big)
+    out
+}
+
+priv fn case_bidi_matrix(mut w: CompressOracle, codec: str, levels: [i32]) -> interop.CaseResult {
+    let id = "${codec}-bidi-matrix"
+    let corpus = make_corpus()
+    let checks: u64 = 0u64
+    for ci in 0u64..corpus.len() {
+        let input = corpus[ci].view_of()
+        // Direction 1: Blood compress -> C reference decompress.
+        let b_comp = match blood_compress(codec, input) {
+            .Ok(v) => v,
+            .Err(e) => return interop.CaseResult.divergence(id, "corpus[${ci}] Blood compress failed: ${e}", ORACLE_REF),
+        }
+        let max_o = input.len + 1024u64
+        match w.decompress(codec, b_comp.view_of(), max_o) {
+            .Ok(dec) => {
+                if !std.bytes.eq(dec.view_of(), input) {
+                    return interop.CaseResult.divergence(id, "corpus[${ci}] Blood->C byte mismatch (got ${dec.len()} B, want ${input.len} B)", ORACLE_REF)
+                }
+            }
+            .Err(.CodecReject(e)) => return interop.CaseResult.divergence(id, "corpus[${ci}] C rejected Blood-compressed ${codec}: ${e}", ORACLE_REF),
+            .Err(.Transport(e)) => return interop.CaseResult.oracle_bug(id, e, ORACLE_REF),
+        }
+        checks += 1u64
+
+        // Direction 2: C reference compress (each level) -> Blood decompress.
+        for lvl in levels {
+            let c_comp = match w.compress(codec, lvl, input) {
+                .Ok(v) => v,
+                .Err(e) => return interop.CaseResult.oracle_bug(id, "C compress lvl=${lvl} failed: ${e}", ORACLE_REF),
+            }
+            match blood_decompress(codec, c_comp.view_of(), max_o) {
+                .Ok(dec) => {
+                    if !std.bytes.eq(dec.view_of(), input) {
+                        return interop.CaseResult.divergence(id, "corpus[${ci}] C(lvl=${lvl})->Blood byte mismatch (got ${dec.len()} B, want ${input.len} B)", ORACLE_REF)
+                    }
+                }
+                .Err(e) => return interop.CaseResult.divergence(id, "corpus[${ci}] Blood rejected C(lvl=${lvl}) ${codec}: ${e}", ORACLE_REF),
+            }
+            checks += 1u64
+        }
+    }
+    interop.CaseResult.pass(id, "${checks} bidirectional Blood<->C checks across ${corpus.len()} payloads passed bit-exact", ORACLE_REF)
+}
+
+priv fn gen_biased_payload(mut t: std.Tape) -> Vec<u8> {
+    let mode = t.pick(5u64)
+    let len = match mode {
+        0u64 => t.uint_span(0u64, 64u64),
+        1u64 => t.uint_span(64u64, 1024u64),
+        2u64 => t.uint_span(1024u64, 8192u64),
+        3u64 => t.uint_span(1u64, 512u64),
+        _ => t.uint_span(0u64, 2048u64),
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if mode == 3u64 {
+        let b = t.pick(256u64).to_u8()
+        return Vec.filled(len, b)
+    }
+    let alpha_size: u64 = if mode == 2u64 { 8u64 } else if mode == 1u64 { 26u64 } else { 256u64 }
+    for _ in 0u64..len {
+        out.push(t.pick(alpha_size).to_u8())
+    }
+    out
+}
+
+priv fn codec_by_idx(idx: u64) -> str {
+    match idx {
+        0u64 => "zstd",
+        1u64 => "lz4-frame",
+        2u64 => "lz4-block",
+        3u64 => "xz",
+        _ => "gzip",
+    }
+}
+
+priv fn run_roundtrip_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<interop.CaseResult> {
+    let codec = codec_by_idx(t.pick(5u64))
+    let lvl = (t.pick(4u64) * 2u64).to_i32()
+    let payload = gen_biased_payload(mut t)
+    let max_o = payload.len() + 1024u64
+
+    let b_comp = match blood_compress(codec, payload.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Some(interop.CaseResult.divergence("compress-diff-fuzz-roundtrip", "${codec} Blood compress failed: ${e}", ORACLE_REF)),
+    }
+    match w.decompress(codec, b_comp.view_of(), max_o) {
+        .Ok(dec) => if !std.bytes.eq(dec.view_of(), payload.view_of()) {
+            return .Some(interop.CaseResult.divergence("compress-diff-fuzz-roundtrip", "${codec} Blood->C mismatch (len=${payload.len()})", ORACLE_REF))
+        },
+        .Err(.CodecReject(e)) => return .Some(interop.CaseResult.divergence("compress-diff-fuzz-roundtrip", "${codec} C rejected Blood stream: ${e}", ORACLE_REF)),
+        .Err(.Transport(e)) => return .Some(interop.CaseResult.oracle_bug("compress-diff-fuzz-roundtrip", e, ORACLE_REF)),
+    }
+
+    let c_comp = match w.compress(codec, lvl, payload.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Some(interop.CaseResult.oracle_bug("compress-diff-fuzz-roundtrip", e, ORACLE_REF)),
+    }
+    match blood_decompress(codec, c_comp.view_of(), max_o) {
+        .Ok(dec) => if !std.bytes.eq(dec.view_of(), payload.view_of()) {
+            return .Some(interop.CaseResult.divergence("compress-diff-fuzz-roundtrip", "${codec} C->Blood mismatch (len=${payload.len()})", ORACLE_REF))
+        },
+        .Err(e) => return .Some(interop.CaseResult.divergence("compress-diff-fuzz-roundtrip", "${codec} Blood rejected C stream: ${e}", ORACLE_REF)),
+    }
+    .None
+}
+
+priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<interop.CaseResult> {
+    // Test framed codecs with integrity checksums (zstd, lz4-frame, xz, gzip).
+    let codec = match t.pick(4u64) {
+        0u64 => "zstd",
+        1u64 => "lz4-frame",
+        2u64 => "xz",
+        _ => "gzip",
+    }
+    let payload = gen_biased_payload(mut t)
+    let valid = match w.compress(codec, 1i32, payload.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Some(interop.CaseResult.oracle_bug("compress-diff-fuzz-corrupt", e, ORACLE_REF)),
+    }
+    // Apply 1 of 3 deterministic Frostbyrne-style stream mutations: truncate, bit-flip, or append.
+    let mutant = valid.clone()
+    let mut_kind = t.pick(3u64)
+    if mut_kind == 0u64 && mutant.len() > 1u64 {
+        let cut = t.uint_span(1u64, mutant.len() - 1u64)
+        mutant.truncate(cut)
+    } else if mut_kind == 1u64 && mutant.len() > 0u64 {
+        let pos = t.pick(mutant.len())
+        let mask = (1u64 << t.pick(8u64)).to_u8()
+        mutant[pos] = mutant[pos] ^ mask
+    } else {
+        let extra = t.uint_span(1u64, 8u64)
+        for _ in 0u64..extra {
+            mutant.push(t.pick(256u64).to_u8())
+        }
+    }
+
+    let c_res = w.decompress(codec, mutant.view_of(), MAX_DEC_BYTES)
+    let b_res = blood_decompress(codec, mutant.view_of(), MAX_DEC_BYTES)
+    match (c_res, b_res) {
+        (.Err(.Transport(e)), _) => .Some(interop.CaseResult.oracle_bug("compress-diff-fuzz-corrupt", e, ORACLE_REF)),
+        (.Ok(c_out), .Ok(b_out)) => {
+            if !std.bytes.eq(c_out.view_of(), b_out.view_of()) {
+                return .Some(interop.CaseResult.divergence(
+                    "compress-diff-fuzz-corrupt",
+                    "${codec} mutant accepted by both C (${c_out.len()} B) and Blood (${b_out.len()} B) with different bytes",
+                    ORACLE_REF,
+                ))
+            }
+            .None
+        }
+        // Both rejected -> agreement. One accepted a corrupted checksum or trailing garbage ->
+        // flag only when Blood silently accepts a stream that the C reference rejected.
+        (.Err(.CodecReject(ce)), .Ok(b_out)) => .Some(interop.CaseResult.divergence(
+            "compress-diff-fuzz-corrupt",
+            "${codec} Blood accepted mutated stream (${b_out.len()} B) rejected by C (${ce})",
+            ORACLE_REF,
+        )),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct Shard {
+    pub start: u64,
+    pub count: u64,
+}
+
+priv struct ShardHit {
+    pub trial_index: u64,
+    pub result: interop.CaseResult,
+}
+
+priv fn split_shards(trials: u64, jobs: u64) -> Vec<Shard> {
+    let out: Vec<Shard> = []
+    if trials == 0u64 { return out }
+    let w = if jobs == 0u64 { 1u64 } else if jobs > 8u64 { 8u64 } else { jobs }
+    if w > trials { w = trials }
+    let base = trials / w
+    let rem = trials % w
+    let cur: u64 = 0u64
+    for i in 0u64..w {
+        let c = base + if i < rem { 1u64 } else { 0u64 }
+        out.push(Shard { start: cur, count: c })
+        cur += c
+    }
+    out
+}
+
+priv fn run_parallel_fuzz(
+    bin_path: str,
+    seed: u64,
+    trials: u64,
+    jobs: u64,
+    corrupt: bool,
+) -> interop.CaseResult
+    needs { std.sys.Process, std.tasks.Tasks }
+{
+    let id = if corrupt { "compress-diff-fuzz-corrupt" } else { "compress-diff-fuzz-roundtrip" }
+    let shards = split_shards(trials, jobs)
+    let hits: Vec<Option<ShardHit>> = std.tasks.par_map(shards) { shard =>
+        let bp = bin_path.clone()
+        let w = match try CompressOracle.spawn(bp) {
+            .Ok(ok_w) => ok_w,
+            .Err(err) => return .Some(ShardHit {
+                trial_index: shard.start,
+                result: interop.CaseResult.oracle_bug(
+                    if corrupt { "compress-diff-fuzz-corrupt" } else { "compress-diff-fuzz-roundtrip" },
+                    "worker spawn failed: ${err}",
+                    ORACLE_REF,
+                ),
+            }),
+        }
+        defer CompressOracle.abort(move w)
+        for off in 0u64..shard.count {
+            let ti = shard.start + off
+            let t = std.tape.fresh_biased(seed.wrapping_add(ti.wrapping_mul(0x9e3779b97f4a7c15u64)))
+            let res = if corrupt {
+                run_corrupt_trial(mut w, mut t)
+            } else {
+                run_roundtrip_trial(mut w, mut t)
+            }
+            if res is .Some(r) {
+                return .Some(ShardHit { trial_index: ti, result: move r })
+            }
+        }
+        .None
+    }
+    let best_idx: u64 = std.u64.MAX
+    let best: Option<interop.CaseResult> = .None
+    for item in move hits {
+        if item is .Some(h) {
+            if h.trial_index < best_idx {
+                best_idx = h.trial_index
+                best = .Some(move h.result)
+            }
+        }
+    }
+    match move best {
+        .Some(r) => r,
+        .None => interop.CaseResult.pass(
+            id,
+            "${trials} parallel std.Tape trials (seed=${seed}, workers=${shards.len()}) matched C reference",
+            ORACLE_REF,
+        ),
+    }
+}
+
+priv fn case_negative_bounds(mut w: CompressOracle) -> interop.CaseResult {
+    let id = "compress-negative-bounds"
+    let bomb = Vec.filled(8192u64, 0x42u8)
+    let codecs: [str; 4] = ["zstd", "lz4-frame", "xz", "gzip"]
+    for codec in codecs {
+        let compressed = match w.compress(codec, 1i32, bomb.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => return interop.CaseResult.oracle_bug(id, "C compress bomb for ${codec}: ${e}", ORACLE_REF),
+        }
+        if blood_decompress(codec, compressed.view_of(), 256u64) is .Ok(v) {
+            return interop.CaseResult.divergence(id, "${codec} bypassed max_out=256 (returned ${v.len()} B)", ORACLE_REF)
+        }
+        let trunc: [u8; 3] = [0x00u8, 0x01u8, 0x02u8]
+        if blood_decompress(codec, trunc, 1024u64) is .Ok(_) {
+            return interop.CaseResult.divergence(id, "${codec} accepted 3-byte truncated garbage", ORACLE_REF)
+        }
+    }
+    interop.CaseResult.pass(id, "all 4 framed codecs enforced max_out=256 bomb guard and rejected truncated headers", ORACLE_REF)
+}
+
+/// Runs the full C-reference compression interop & differential fuzzing suite.
+pub fn run_compress_suite(
+    bin_path: str,
+    meta: interop.SuiteMeta,
+    seed: u64,
+    trials: u64,
+    jobs: u64,
+) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process, std.tasks.Tasks }
+{
+    let w = CompressOracle.spawn(bin_path) catch {
+        err => return .Err("failed to spawn compress-rs oracle '${bin_path}': ${err}"),
+    }
+    defer CompressOracle.abort(move w)
+    let ver = match w.version() {
+        .Ok(v) => v,
+        .Err(e) => return .Err("compress-rs handshake failed: ${e}"),
+    }
+    let final_meta = interop.SuiteMeta {
+        suite: meta.suite.clone(),
+        blood_version: meta.blood_version.clone(),
+        oracle_name: meta.oracle_name.clone(),
+        oracle_version: move ver,
+    }
+    let zstd_lvls: [i32; 3] = [1i32, 3i32, 9i32]
+    let lz4_lvls: [i32; 2] = [0i32, 4i32]
+    let blk_lvls: [i32; 1] = [0i32]
+    let xz_lvls: [i32; 2] = [0i32, 3i32]
+    let gz_lvls: [i32; 3] = [0i32, 1i32, 6i32]
+
+    let cases: Vec<interop.CaseResult> = [
+        case_bidi_matrix(mut w, "zstd", zstd_lvls),
+        case_bidi_matrix(mut w, "lz4-frame", lz4_lvls),
+        case_bidi_matrix(mut w, "lz4-block", blk_lvls),
+        case_bidi_matrix(mut w, "xz", xz_lvls),
+        case_bidi_matrix(mut w, "gzip", gz_lvls),
+        case_negative_bounds(mut w),
+        run_parallel_fuzz(bin_path, seed, trials, jobs, false),
+        run_parallel_fuzz(bin_path, seed ^ 0x5555_aaaa_1234_5678u64, trials, jobs, true),
+    ]
+    .Ok(interop.SuiteReport.from_cases(final_meta, move cases))
+}

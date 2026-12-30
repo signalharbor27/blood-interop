@@ -1,0 +1,55 @@
+/// Independent-oracle WHATWG URL vectors and arbitrary-input non-trap proof (`verify.property`).
+namespace url_interop
+
+test "whatwg_wpt_published_url_vectors" {
+    // WPT entry 0: tabs/newlines stripped from input
+    let r0 = eval_url("http://example\t.\norg", .Some("http://example.org/foo/bar"))
+    assert r0.ok
+    assert r0.href == "http://example.org/"
+    assert r0.origin == "http://example.org"
+    assert r0.protocol == "http:"
+    assert r0.host == "example.org"
+    assert r0.pathname == "/"
+
+    // WPT failure case: invalid port
+    let r1 = eval_url("http://f:b/c", .Some("http://example.org/foo/bar"))
+    assert !r1.ok
+
+    // WPT null-base empty password stripping + query/fragment
+    let r2 = eval_url("https://test:@test:443/a/b?q=1#frag", .None)
+    assert r2.ok
+    assert r2.href == "https://test@test/a/b?q=1#frag"
+    assert r2.username == "test"
+    assert r2.password == ""
+    assert r2.port == ""
+    assert r2.search == "?q=1"
+    assert r2.hash == "#frag"
+}
+
+test "ndjson_worker_roundtrip" {
+    let req = std.json.encode(UrlEvalReq {
+        input_b64: std.enc.base64_str(std.bytes.of_str("/x?y=1").view_of(), .Standard),
+        has_base: true,
+        base_b64: std.enc.base64_str(std.bytes.of_str("https://example.com/a/b").view_of(), .Standard),
+    })
+    let resp = std.json.decode<UrlEvalResp>(handle_ndjson_line(req))?
+    assert resp.ok
+    assert resp.href == "https://example.com/x?y=1"
+}
+
+test "formal/verify: std.url.parse and resolve never trap on arbitrary inputs" {
+    verify.property(seed: 3986, trials: 250) { mut t =>
+        let tokens: [str; 12] = [
+            "http://", "https://", "file://", "blob:", "user:pass@", "example.org",
+            ":8080", "/a/../b", "?k=v", "#f", "\\", "%20",
+        ]
+        let n = t.uint_span(0u64, 12u64)
+        let s: str = ""
+        for _ in 0u64..n {
+            s.push(tokens[t.pick(12u64)])
+        }
+        let _ = eval_url(s, .None)
+        let _ = eval_url(s, .Some("https://example.org/dir/page"))
+        true
+    }
+}

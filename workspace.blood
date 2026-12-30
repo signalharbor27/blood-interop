@@ -9,6 +9,9 @@ Workspace {
         "pkg/toml_interop",
         "pkg/md_interop",
         "pkg/yaml_interop",
+        "pkg/json_interop",
+        "pkg/url_interop",
+        "pkg/compress_interop",
         "pkg/parquet_interop",
         "apps/blood-interop",
     ]

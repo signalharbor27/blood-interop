@@ -16,6 +16,9 @@ Package {
         Dep { name: "md", source: .Blood, caps: [] }
         Dep { name: "yaml_interop", caps: [] }
         Dep { name: "yaml", source: .Blood, caps: [] }
+        Dep { name: "json_interop", caps: [] }
+        Dep { name: "url_interop", caps: [] }
+        Dep { name: "compress_interop", caps: [.Process, .Scheduler] }
         Dep { name: "parquet_interop", caps: [.Process, .Scheduler] }
     ]
 }

@@ -48,6 +48,9 @@ lint_out=$(blood lint \
     pkg/toml_interop/ \
     pkg/md_interop/ \
     pkg/yaml_interop/ \
+    pkg/json_interop/ \
+    pkg/url_interop/ \
+    pkg/compress_interop/ \
     pkg/parquet_interop/ \
     apps/blood-interop/ \
     pkg/grpc_interop/scenarios.blood \
@@ -79,6 +82,15 @@ echo "==> Go CommonMark 0.31.2 oracle self-verification (-race, goldmark 652/652
 
 echo "==> Go yaml-test-suite (2022-01-17) oracle self-verification (-race) & build"
 (cd oracles/yaml-test-go && go test -count=1 -race ./... && go build -o ../../target/yaml-test-oracle .)
+
+echo "==> Go JSONTestSuite (RFC 8259) oracle self-verification (-race) & build"
+(cd oracles/json-suite-go && go test -count=1 -race ./... && go build -o ../../target/json-suite-oracle .)
+
+echo "==> Go WPT URL oracle self-verification (-race) & build"
+(cd oracles/wpt-url-go && go test -count=1 -race ./... && go build -o ../../target/wpt-url-oracle .)
+
+echo "==> Rust compress-rs (libzstd+liblz4+liblzma+flate2) oracle self-verification & build"
+(cd oracles/compress-rs && cargo test --locked && cargo build --locked --release && cp target/release/compress-rs ../../target/compress-rs)
 
 echo "==> Rust grpc-tonic-rs oracle self-verification & build"
 (cd oracles/grpc-tonic-rs && cargo test --locked && cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)

@@ -1,0 +1,49 @@
+/// Statistical `blood bench` microbenchmarks for pure-Blood `zstd`, `lz4-frame`, `xz`, `gzip`.
+namespace compress_interop
+
+priv fn bench_payload_4k() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4096u64)
+    let pat = std.bytes.of_str("blood-compress-bench-structured-json-line:{\"id\":42,\"ok\":true}\n")
+    for _ in 0u64..64u64 {
+        for b in pat {
+            out.push(b)
+        }
+    }
+    out
+}
+
+pub fn bench_zstd_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_payload_4k()
+    let acc: u64 = 0u64
+    while b.step() {
+        let comp = std.compress.zstd.compress(src.view_of())
+        if (try std.compress.zstd.decompress(comp.view_of(), 8192u64)) is .Ok(dec) {
+            acc = acc.wrapping_add(dec.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_lz4_frame_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_payload_4k()
+    let acc: u64 = 0u64
+    while b.step() {
+        let comp = lz4.compress_frame(src.view_of())
+        if (try lz4.decompress_frame(comp.view_of(), 8192u64)) is .Ok(dec) {
+            acc = acc.wrapping_add(dec.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_gzip_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_payload_4k()
+    let acc: u64 = 0u64
+    while b.step() {
+        let comp = std.compress.gzip.compress(src.view_of())
+        if (try std.compress.gzip.decompress(comp.view_of(), 8192u64)) is .Ok(dec) {
+            acc = acc.wrapping_add(dec.len())
+        }
+    }
+    acc
+}

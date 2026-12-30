@@ -1,0 +1,13 @@
+/// Statistical `blood bench` microbenchmark for WHATWG `std.url.parse` + `resolve`.
+namespace url_interop
+
+pub fn bench_whatwg_url_resolve(mut b: std.perf.Bencher) -> u64 {
+    let base_opt: Option<str> = .Some("https://user:pass@Example.ORG:443/api/v1/items?page=1#top")
+    let rel = "../v2/search?q=blood+lang&limit=50#results"
+    let acc: u64 = 0u64
+    while b.step() {
+        let resp = eval_url(rel, base_opt)
+        acc = acc.wrapping_add(resp.href.len())
+    }
+    acc
+}
