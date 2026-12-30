@@ -1,0 +1,13 @@
+/// CLI runner executing Blood packages against pinned external oracle binaries.
+Package {
+    name: "blood-interop"
+    src: "."
+    entry: "blood_interop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "interop" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "grpc_interop", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

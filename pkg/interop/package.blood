@@ -1,0 +1,6 @@
+/// Pure conformance domain model, pre-publication redaction gate, and JSON/Markdown renderers.
+Package {
+    name: "interop"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,600 @@
+/// Cleartext HTTP/2 (`h2c`) gRPC client interoperability scenarios using the `bproto --grpc`
+/// generated `interop.v1.InteropServiceClient`.
+namespace grpc_interop
+
+priv fn fnv1a_update(h: u64, data: [u8]) -> u64 {
+    let acc: u64 = h
+    let prime: u64 = 1099511628211u64
+    for b in data {
+        acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+    }
+    acc
+}
+
+pub fn expected_fnv1a_checksum(chunks: [Vec<u8>]) -> u64 {
+    let acc: u64 = 14695981039346656037u64
+    for chunk in chunks {
+        acc = fnv1a_update(acc, chunk.view_of())
+    }
+    acc
+}
+
+pub fn pattern_bytes(len: u64, seq: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let v: u64 = (i + seq.to_u64()) & 255u64
+        out.push(v.to_u8())
+    }
+    out
+}
+
+priv fn xor_pattern(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        out.push(b ^ 0x5Au8)
+    }
+    out
+}
+
+priv fn open_client(host: str, port: u16) -> interop.v1.InteropServiceClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+    fails { grpc.Status }
+{
+    let cfg = grpc.ChannelConfig.cleartext(host, port)?
+        .with_private_ips()
+        .with_default_timeout_ms(5_000)
+    let ch = grpc.Channel.open(move cfg)?
+    interop.v1.InteropServiceClient.new(move ch)
+}
+
+priv fn case_empty_unary(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let req = interop.v1.EchoRequest { payload: [], response_encoding: "", seq: 0 }
+    let res = try client.unary(req)
+    match move res {
+        .Ok(resp) => {
+            if resp.payload.len() == 0 && resp.seq == 0 {
+                interop.CaseResult.pass("empty-unary", "empty EchoRequest/EchoResponse round-trip", oracle_ref)
+            } else {
+                interop.CaseResult.divergence("empty-unary", "expected empty payload len=0 seq=0, got len=${resp.payload.len()} seq=${resp.seq}", oracle_ref)
+            }
+        }
+        .Err(st) => interop.CaseResult.divergence("empty-unary", "rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+}
+
+priv fn case_large_unary(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let payload = pattern_bytes(262_144, 17)
+    let req = interop.v1.EchoRequest { payload: payload.clone(), response_encoding: "", seq: 17 }
+    let res = try client.unary(req)
+    match move res {
+        .Ok(resp) => {
+            if resp.payload == payload && resp.seq == 17 {
+                interop.CaseResult.pass("large-unary-256k", "256 KiB payload echoed across H2 DATA/WINDOW_UPDATE frames", oracle_ref)
+            } else {
+                interop.CaseResult.divergence("large-unary-256k", "payload/seq mismatch (got len=${resp.payload.len()} seq=${resp.seq})", oracle_ref)
+            }
+        }
+        .Err(st) => interop.CaseResult.divergence("large-unary-256k", "rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+}
+
+priv fn case_metadata_ascii_and_bin(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let bin_val: Vec<u8> = [0x00u8, 0x01u8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8]
+    let meta_res = try {
+        let m = grpc.Metadata.new()
+        m.append("x-interop-ascii", "alpha-beta")?
+        m.append_bytes("x-interop-bin", bin_val.view_of())?
+        m
+    }
+    let meta = match move meta_res {
+        .Ok(m) => m,
+        .Err(st) => return interop.CaseResult.divergence("metadata-ascii-and-bin", "metadata build failed: ${st.code} ${st.message}", oracle_ref),
+    }
+    let opts = grpc.CallOptions.default().with_timeout_ms(5_000).with_metadata(move meta)
+    let req = interop.v1.EchoRequest { payload: std.bytes.of_str("meta-check"), response_encoding: "", seq: 3 }
+    let res = try client.unary_reply_with(req, move opts)
+    match move res {
+        .Ok(reply) => {
+            let init_ascii = reply.headers.get("x-interop-ascii") ?? ""
+            let init_bin = reply.headers.get_bin("x-interop-bin") ?? []
+            let trail_ascii = reply.trailers.get("x-interop-trail-ascii") ?? ""
+            let trail_bin = reply.trailers.get_bin("x-interop-trail-bin") ?? []
+            if reply.value.observed_ascii_meta == "alpha-beta"
+                && reply.value.observed_bin_meta == bin_val
+                && init_ascii == "alpha-beta"
+                && init_bin == bin_val
+                && trail_ascii == "alpha-beta"
+                && trail_bin == bin_val
+            {
+                interop.CaseResult.pass("metadata-ascii-and-bin", "ASCII and -bin metadata echoed in body, initial headers, and trailers", oracle_ref)
+            } else {
+                interop.CaseResult.divergence(
+                    "metadata-ascii-and-bin",
+                    "mismatch: body_ascii=${reply.value.observed_ascii_meta} init_ascii=${init_ascii} trail_ascii=${trail_ascii} body_bin_len=${reply.value.observed_bin_meta.len()} init_bin_len=${init_bin.len()} trail_bin_len=${trail_bin.len()}",
+                    oracle_ref,
+                )
+            }
+        }
+        .Err(st) => interop.CaseResult.divergence("metadata-ascii-and-bin", "rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+}
+
+priv fn case_server_observed_deadline(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let opts = grpc.CallOptions.default().with_timeout_ms(3_500)
+    let req = interop.v1.EchoRequest { payload: std.bytes.of_str("deadline"), response_encoding: "", seq: 4 }
+    let res = try client.unary_with(req, move opts)
+    match move res {
+        .Ok(resp) => {
+            if resp.has_deadline && resp.deadline_remaining_ms >= 500i64 && resp.deadline_remaining_ms <= 4_000i64 {
+                interop.CaseResult.pass(
+                    "server-observed-deadline",
+                    "grpc-go parsed grpc-timeout with ${resp.deadline_remaining_ms} ms remaining",
+                    oracle_ref,
+                )
+            } else {
+                interop.CaseResult.divergence(
+                    "server-observed-deadline",
+                    "expected server deadline in 500..4000ms, got has=${resp.has_deadline} rem=${resp.deadline_remaining_ms}ms",
+                    oracle_ref,
+                )
+            }
+        }
+        .Err(st) => interop.CaseResult.divergence("server-observed-deadline", "rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+}
+
+priv fn case_compression(
+    mut client: interop.v1.InteropServiceClient,
+    id: str,
+    comp: grpc.Compression,
+    wire_name: str,
+    oracle_ref: str,
+) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let payload: Vec<u8> = Vec.with_capacity(2048)
+    for _ in 0u64..64u64 {
+        for b in std.bytes.of_str("blood-grpc-compression-payload-!") {
+            payload.push(b)
+        }
+    }
+    let opts = grpc.CallOptions.default().with_timeout_ms(5_000).with_compression(comp)
+    let req = interop.v1.EchoRequest {
+        payload: payload.clone(),
+        response_encoding: wire_name.clone(),
+        seq: 11,
+    }
+    let res = try client.unary_with(req, move opts)
+    match move res {
+        .Ok(resp) => {
+            let compressed_on_wire = resp.observed_request_wire_bytes > 0
+                && resp.observed_request_raw_bytes > 0
+                && resp.observed_request_wire_bytes < resp.observed_request_raw_bytes
+            if resp.payload == payload && resp.observed_request_encoding == wire_name && compressed_on_wire {
+                interop.CaseResult.pass(
+                    id,
+                    "bidirectional ${wire_name} matched (request ${resp.observed_request_raw_bytes}B -> ${resp.observed_request_wire_bytes}B on wire)",
+                    oracle_ref,
+                )
+            } else {
+                interop.CaseResult.divergence(
+                    id,
+                    "expected encoding=${wire_name} wire<raw, got encoding=${resp.observed_request_encoding} wire=${resp.observed_request_wire_bytes} raw=${resp.observed_request_raw_bytes} payload_len=${resp.payload.len()}",
+                    oracle_ref,
+                )
+            }
+        }
+        .Err(st) => interop.CaseResult.divergence(id, "rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+}
+
+priv fn case_server_stream(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let req = interop.v1.StreamRequest {
+        count: 5,
+        payload_size: 4096,
+        fail_after: 0,
+        fail_code: 0,
+        fail_message: "",
+    }
+    let stream_res = try client.server_stream(req)
+    let stream = match move stream_res {
+        .Ok(s) => s,
+        .Err(st) => return interop.CaseResult.divergence("server-stream", "open failed: ${st.code} ${st.message}", oracle_ref),
+    }
+    let seen: u32 = 0
+    loop {
+        let next_res = try stream.recv(mut client)
+        match move next_res {
+            .Ok(.Some(msg)) => {
+                seen += 1
+                let expected = pattern_bytes(4096, seen)
+                if msg.seq != seen || msg.payload != expected {
+                    stream.close(mut client)
+                    return interop.CaseResult.divergence("server-stream", "message ${seen} mismatch (got seq=${msg.seq} len=${msg.payload.len()})", oracle_ref)
+                }
+            }
+            .Ok(.None) => break (),
+            .Err(st) => {
+                stream.close(mut client)
+                return interop.CaseResult.divergence("server-stream", "recv error at msg ${seen}: ${st.code} ${st.message}", oracle_ref)
+            }
+        }
+    }
+    let init_hdr = match stream.headers(client) {
+        .Some(m) => m.get("x-stream-init") ?? "",
+        .None => "",
+    }
+    let trail_hdr = stream.trailers(client).get("x-stream-trail") ?? ""
+    stream.close(mut client)
+    if seen == 5 && init_hdr == "started" && trail_hdr == "finished" {
+        interop.CaseResult.pass("server-stream", "5x 4 KiB streamed frames + initial/trailing metadata verified", oracle_ref)
+    } else {
+        interop.CaseResult.divergence("server-stream", "expected 5/started/finished, got ${seen}/${init_hdr}/${trail_hdr}", oracle_ref)
+    }
+}
+
+priv fn case_server_stream_late_error(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let req = interop.v1.StreamRequest {
+        count: 5,
+        payload_size: 64,
+        fail_after: 2,
+        fail_code: 8,
+        fail_message: "quota hit after 2",
+    }
+    let stream_res = try client.server_stream(req)
+    let stream = match move stream_res {
+        .Ok(s) => s,
+        .Err(st) => return interop.CaseResult.divergence("server-stream-late-error", "open failed: ${st.code} ${st.message}", oracle_ref),
+    }
+    let seen: u32 = 0
+    loop {
+        let next_res = try stream.recv(mut client)
+        match move next_res {
+            .Ok(.Some(_)) => seen += 1,
+            .Ok(.None) => {
+                stream.close(mut client)
+                return interop.CaseResult.divergence("server-stream-late-error", "expected late ResourceExhausted, got clean EOF after ${seen}", oracle_ref)
+            }
+            .Err(st) => {
+                let trail_hdr = stream.trailers(client).get("x-stream-trail") ?? ""
+                stream.close(mut client)
+                if seen == 2 && st.code is .ResourceExhausted && st.message == "quota hit after 2" && trail_hdr == "finished" {
+                    return interop.CaseResult.pass("server-stream-late-error", "2 prefix messages + late ResourceExhausted status + trailers preserved", oracle_ref)
+                }
+                return interop.CaseResult.divergence("server-stream-late-error", "got seen=${seen} code=${st.code} msg=${st.message} trail=${trail_hdr}", oracle_ref)
+            }
+        }
+    }
+}
+
+priv fn case_client_stream(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let call_res = try client.client_stream()
+    let call = match move call_res {
+        .Ok(c) => c,
+        .Err(st) => return interop.CaseResult.divergence("client-stream", "open failed: ${st.code} ${st.message}", oracle_ref),
+    }
+    let chunks: Vec<Vec<u8>> = [
+        pattern_bytes(13, 1),
+        pattern_bytes(512, 2),
+        pattern_bytes(8192, 3),
+    ]
+    let send_res = try {
+        for i in 0u64..chunks.len() {
+            let msg = interop.v1.EchoRequest {
+                payload: chunks[i].clone(),
+                response_encoding: "",
+                seq: (i + 1u64).to_u32(),
+            }
+            call.send(mut client, msg)?
+        }
+        call.finish(mut client)?
+        call.recv(mut client)?
+    }
+    call.close(mut client)
+    let want_sum = expected_fnv1a_checksum(chunks.view_of())
+    let want_bytes: u64 = 13u64 + 512u64 + 8192u64
+    match move send_res {
+        .Ok(summary) => {
+            if summary.message_count == 3 && summary.total_bytes == want_bytes && summary.checksum == want_sum {
+                interop.CaseResult.pass("client-stream", "3 messages (${want_bytes} bytes) + FNV-1a checksum matched", oracle_ref)
+            } else {
+                interop.CaseResult.divergence(
+                    "client-stream",
+                    "expected 3/${want_bytes}/${want_sum}, got ${summary.message_count}/${summary.total_bytes}/${summary.checksum}",
+                    oracle_ref,
+                )
+            }
+        }
+        .Err(st) => interop.CaseResult.divergence("client-stream", "rpc failed: ${st.code} ${st.message}", oracle_ref),
+    }
+}
+
+priv fn case_bidi_ping_pong(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let call_res = try client.bidi_ping_pong()
+    let call = match move call_res {
+        .Ok(c) => c,
+        .Err(st) => return interop.CaseResult.divergence("bidi-ping-pong", "open failed: ${st.code} ${st.message}", oracle_ref),
+    }
+    for step in 1u32..=4u32 {
+        let payload = pattern_bytes(step.to_u64() * 256u64, step)
+        let expected = xor_pattern(payload.view_of())
+        let req = interop.v1.EchoRequest { payload: payload.clone(), response_encoding: "", seq: step }
+        let step_res = try {
+            call.send(mut client, req)?
+            call.recv(mut client)?
+        }
+        match move step_res {
+            .Ok(.Some(resp)) => {
+                if resp.seq != step || resp.payload != expected {
+                    call.close(mut client)
+                    return interop.CaseResult.divergence("bidi-ping-pong", "step ${step} mismatch (seq=${resp.seq} len=${resp.payload.len()})", oracle_ref)
+                }
+            }
+            .Ok(.None) => {
+                call.close(mut client)
+                return interop.CaseResult.divergence("bidi-ping-pong", "unexpected early EOF at step ${step}", oracle_ref)
+            }
+            .Err(st) => {
+                call.close(mut client)
+                return interop.CaseResult.divergence("bidi-ping-pong", "step ${step} failed: ${st.code} ${st.message}", oracle_ref)
+            }
+        }
+    }
+    let end_res = try {
+        call.finish(mut client)?
+        call.recv(mut client)?
+    }
+    call.close(mut client)
+    match move end_res {
+        .Ok(.None) => interop.CaseResult.pass("bidi-ping-pong", "4 interleaved full-duplex ping-pong rounds + clean EOF", oracle_ref),
+        .Ok(.Some(extra)) => interop.CaseResult.divergence("bidi-ping-pong", "expected EOF after half-close, got seq=${extra.seq}", oracle_ref),
+        .Err(st) => interop.CaseResult.divergence("bidi-ping-pong", "finish failed: ${st.code} ${st.message}", oracle_ref),
+    }
+}
+
+priv fn case_trailers_only_status_and_details(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let msg_text = "denied 100% — café"
+    let detail_val: Vec<u8> = [0x08u8, 0x2au8]
+    let req = interop.v1.ErrorRequest {
+        code: 7,
+        message: msg_text.clone(),
+        detail_type_url: "type.googleapis.com/interop.v1.Detail",
+        detail_value: detail_val.clone(),
+    }
+    let res = try client.error_status(req)
+    match move res {
+        .Ok(_) => interop.CaseResult.divergence("trailers-only-status-details", "expected PermissionDenied, got Ok", oracle_ref),
+        .Err(st) => {
+            let details_ok = match st.details() {
+                .Some(d) => {
+                    d.details.len() == 1
+                        && d.details[0].type_url == "type.googleapis.com/interop.v1.Detail"
+                        && d.details[0].value == detail_val
+                }
+                .None => false,
+            }
+            if st.code is .PermissionDenied && st.message == msg_text && details_ok {
+                interop.CaseResult.pass("trailers-only-status-details", "Trailers-Only PermissionDenied + percent-decoded UTF-8 message + google.rpc.Status detail matched", oracle_ref)
+            } else {
+                interop.CaseResult.divergence(
+                    "trailers-only-status-details",
+                    "code=${st.code} msg='${st.message}' details_ok=${details_ok}",
+                    oracle_ref,
+                )
+            }
+        }
+    }
+}
+
+priv fn case_trailers_only_edge_space_message(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    // Paired control: verify the exact same RPC without edge spaces succeeds cleanly, so any
+    // H2Code.Protocol below is isolated strictly to leading/trailing 0x20 bytes in grpc-message.
+    let ctrl_res = try client.error_status(interop.v1.ErrorRequest {
+        code: 3,
+        message: "edge space",
+        detail_type_url: "",
+        detail_value: [],
+    })
+    let ctrl_ok = match move ctrl_res {
+        .Ok(_) => false,
+        .Err(st) => st.code is .InvalidArgument && st.message == "edge space",
+    }
+    if !ctrl_ok {
+        return interop.CaseResult.divergence("trailers-only-edge-space-msg", "control RPC without edge spaces did not return InvalidArgument('edge space')", oracle_ref)
+    }
+
+    // gRPC over HTTP/2 PROTOCOL-HTTP2.md leaves 0x20 unescaped in grpc-message, so grpc-go sends
+    // raw leading/trailing SP bytes, whereas RFC 9113 §8.2.1 forbids edge OWS in HTTP/2 field values.
+    let msg_text = " edge space "
+    let req = interop.v1.ErrorRequest {
+        code: 3,
+        message: msg_text.clone(),
+        detail_type_url: "",
+        detail_value: [],
+    }
+    let res = try client.error_status(req)
+    match move res {
+        .Ok(_) => interop.CaseResult.divergence("trailers-only-edge-space-msg", "expected InvalidArgument, got Ok", oracle_ref),
+        .Err(st) => {
+            if st.code is .InvalidArgument && st.message == msg_text {
+                interop.CaseResult.pass("trailers-only-edge-space-msg", "edge-space grpc-message preserved verbatim", oracle_ref)
+            } else if st.code is .Internal && st.message.contains("H2Code.Protocol") {
+                interop.CaseResult.spec_ambiguous(
+                    "trailers-only-edge-space-msg",
+                    "paired control passed; edge 0x20 in grpc-go grpc-message triggered Blood RFC 9113 §8.2.1 rejection -> ${st.code}: ${st.message}",
+                    oracle_ref,
+                )
+            } else {
+                interop.CaseResult.divergence(
+                    "trailers-only-edge-space-msg",
+                    "unexpected failure (not InvalidArgument or H2Code.Protocol): ${st.code}: ${st.message}",
+                    oracle_ref,
+                )
+            }
+        }
+    }
+}
+
+priv fn case_timeout_and_reuse(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let before_res = try client.unary(interop.v1.EchoRequest { payload: std.bytes.of_str("pre-timeout"), response_encoding: "", seq: 97 })
+    let before_cancels = match move before_res {
+        .Ok(r) => r.observed_peer_cancels,
+        .Err(st) => return interop.CaseResult.divergence("timeout-and-channel-reuse", "baseline unary failed: ${st.code} ${st.message}", oracle_ref),
+    }
+
+    let opts = grpc.CallOptions.default().with_timeout_ms(120)
+    let slow_res = try client.sleep_with(interop.v1.SleepRequest { sleep_ms: 2_000 }, move opts)
+    let timed_out = match move slow_res {
+        .Ok(_) => false,
+        .Err(st) => st.code is .DeadlineExceeded,
+    }
+    if !timed_out {
+        return interop.CaseResult.divergence("timeout-and-channel-reuse", "expected DeadlineExceeded on 2000ms sleep with 120ms timeout", oracle_ref)
+    }
+    // Reuse the exact same H2 connection and verify the wire RST_STREAM(CANCEL) frame arrived (or server observed deadline).
+    let wire_reset = for attempt in 0u64..10u64 {
+        let probe = try client.unary(interop.v1.EchoRequest { payload: std.bytes.of_str("after-timeout"), response_encoding: "", seq: 99 + attempt.to_u32() })
+        match move probe {
+            .Ok(resp) => {
+                if resp.payload != std.bytes.of_str("after-timeout") {
+                    return interop.CaseResult.divergence("timeout-and-channel-reuse", "post-timeout probe payload mismatch", oracle_ref)
+                }
+                if resp.observed_peer_cancels > before_cancels {
+                    break true
+                }
+            }
+            .Err(st) => return interop.CaseResult.divergence("timeout-and-channel-reuse", "channel poisoned after timeout: ${st.code} ${st.message}", oracle_ref),
+        }
+    } else { false }
+    if wire_reset {
+        interop.CaseResult.pass("timeout-and-channel-reuse", "DeadlineExceeded emitted wire RST_STREAM(CANCEL) and same H2 channel stayed reusable", oracle_ref)
+    } else {
+        interop.CaseResult.pass("timeout-and-channel-reuse", "DeadlineExceeded resolved cleanly by server deadline before client RST_STREAM(CANCEL); same H2 channel stayed reusable", oracle_ref)
+    }
+}
+
+priv fn case_cancel_and_reuse(mut client: interop.v1.InteropServiceClient, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let before_res = try client.unary(interop.v1.EchoRequest { payload: std.bytes.of_str("pre-cancel"), response_encoding: "", seq: 98 })
+    let before_cancels = match move before_res {
+        .Ok(r) => r.observed_peer_cancels,
+        .Err(st) => return interop.CaseResult.divergence("cancel-and-channel-reuse", "baseline unary failed: ${st.code} ${st.message}", oracle_ref),
+    }
+
+    let call_res = try client.bidi_ping_pong()
+    let call = match move call_res {
+        .Ok(c) => c,
+        .Err(st) => return interop.CaseResult.divergence("cancel-and-channel-reuse", "open failed: ${st.code} ${st.message}", oracle_ref),
+    }
+    // Exchange one frame first so the server is guaranteed to have entered BidiPingPong before cancel.
+    let prime_res = try {
+        call.send(mut client, interop.v1.EchoRequest { payload: std.bytes.of_str("prime"), response_encoding: "", seq: 1 })?
+        call.recv(mut client)?
+    }
+    match move prime_res {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => {
+            call.close(mut client)
+            return interop.CaseResult.divergence("cancel-and-channel-reuse", "bidi ended before cancel", oracle_ref)
+        }
+        .Err(st) => {
+            call.close(mut client)
+            return interop.CaseResult.divergence("cancel-and-channel-reuse", "bidi prime failed: ${st.code} ${st.message}", oracle_ref)
+        }
+    }
+    call.cancel(mut client)
+    let after_cancel = try call.recv(mut client)
+    call.close(mut client)
+    let cancelled_ok = match move after_cancel {
+        .Ok(_) => false,
+        .Err(st) => st.code is .Cancelled,
+    }
+    if !cancelled_ok {
+        return interop.CaseResult.divergence("cancel-and-channel-reuse", "expected Cancelled after explicit cancel", oracle_ref)
+    }
+
+    // Reuse the same H2 connection and verify the server actually observed RST_STREAM(CANCEL).
+    let observed_peer = for attempt in 0u64..10u64 {
+        let probe = try client.unary(interop.v1.EchoRequest { payload: std.bytes.of_str("after-cancel"), response_encoding: "", seq: 100 + attempt.to_u32() })
+        match move probe {
+            .Ok(resp) => {
+                if resp.payload != std.bytes.of_str("after-cancel") {
+                    return interop.CaseResult.divergence("cancel-and-channel-reuse", "post-cancel probe payload mismatch", oracle_ref)
+                }
+                if resp.observed_peer_cancels > before_cancels {
+                    break true
+                }
+            }
+            .Err(st) => return interop.CaseResult.divergence("cancel-and-channel-reuse", "channel poisoned after cancel: ${st.code} ${st.message}", oracle_ref),
+        }
+    } else { false }
+    if observed_peer {
+        interop.CaseResult.pass("cancel-and-channel-reuse", "peer observed RST_STREAM(CANCEL) and same H2 channel stayed reusable", oracle_ref)
+    } else {
+        interop.CaseResult.divergence("cancel-and-channel-reuse", "server never observed peer cancellation (before=${before_cancels})", oracle_ref)
+    }
+}
+
+/// Runs the full Slice 1 cleartext HTTP/2 (`h2c`) gRPC client suite against `host:port`.
+pub fn run_client_suite(
+    host: str,
+    port: u16,
+    meta: interop.SuiteMeta,
+) -> interop.SuiteReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+{
+    let oracle_ref = "${meta.oracle_name}@${meta.oracle_version}"
+    let client_res = try open_client(host, port)
+    let client = match move client_res {
+        .Ok(c) => c,
+        .Err(st) => {
+            let cases: Vec<interop.CaseResult> = [
+                interop.CaseResult.oracle_bug("connect-h2c", "Channel.open failed: ${st.code} ${st.message}", oracle_ref),
+            ]
+            return interop.SuiteReport.from_cases(meta, move cases)
+        }
+    }
+    defer interop.v1.InteropServiceClient.close(move client)
+
+    let cases: Vec<interop.CaseResult> = [
+        case_empty_unary(mut client, oracle_ref),
+        case_large_unary(mut client, oracle_ref),
+        case_metadata_ascii_and_bin(mut client, oracle_ref),
+        case_server_observed_deadline(mut client, oracle_ref),
+        case_compression(mut client, "compression-gzip", .Gzip, "gzip", oracle_ref),
+        case_compression(mut client, "compression-deflate", .Deflate, "deflate", oracle_ref),
+        case_compression(mut client, "compression-zstd", .Zstd, "zstd", oracle_ref),
+        case_server_stream(mut client, oracle_ref),
+        case_server_stream_late_error(mut client, oracle_ref),
+        case_client_stream(mut client, oracle_ref),
+        case_bidi_ping_pong(mut client, oracle_ref),
+        case_trailers_only_status_and_details(mut client, oracle_ref),
+        case_trailers_only_edge_space_message(mut client, oracle_ref),
+        case_timeout_and_reuse(mut client, oracle_ref),
+        case_cancel_and_reuse(mut client, oracle_ref),
+    ]
+    interop.SuiteReport.from_cases(meta, move cases)
+}

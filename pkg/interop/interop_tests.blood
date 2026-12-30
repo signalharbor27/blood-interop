@@ -1,0 +1,98 @@
+/// Behavior tests for `interop` conformance reporting, exit codes, and security redaction.
+namespace interop
+
+test "from_cases tallies every Outcome variant accurately" {
+    let cases: Vec<CaseResult> = [
+        CaseResult.pass("unary", "ok", "grpc-go"),
+        CaseResult.pass("stream", "ok", "grpc-go"),
+        CaseResult.divergence("deadline", "server saw 0ms", "grpc-go"),
+        CaseResult.documented_non_goal("push", "disabled in pkg/http README", "RFC 9113"),
+        CaseResult.spec_ambiguous("legacy-priority", "RFC 7540 vs 9113", "h2spec"),
+        CaseResult.oracle_bug("oracle-crash", "exit 2", "grpc-go"),
+        CaseResult.withheld("hpack-trap-secret", "bounds_check at hpack.blood", "private"),
+    ]
+    let meta = SuiteMeta { suite: "grpc-h2c", blood_version: "0.0.27", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
+    let report = SuiteReport.from_cases(meta, move cases)
+    assert report.schema_version == 1
+    assert !report.redacted
+    assert report.counts.total == 7
+    assert report.counts.passed == 2
+    assert report.counts.diverged == 1
+    assert report.counts.documented_non_goals == 1
+    assert report.counts.spec_ambiguous == 1
+    assert report.counts.oracle_bugs == 1
+    assert report.counts.withheld == 1
+}
+
+test "redact_for_public fails closed on uncleared diagnostics and preserves only explicitly cleared findings" {
+    let cases: Vec<CaseResult> = [
+        CaseResult.pass("unary-echo", "payload matched", "grpc-go"),
+        CaseResult.documented_non_goal("h2-push", "disabled per README", "RFC 9113"),
+        CaseResult.withheld(
+            "secret-hpack-oom-probe",
+            "seed=424242 caused unbounded alloc in hpack",
+            "internal-corpus-7",
+        ),
+        CaseResult.divergence("uncleared-parser-bug", "unexpected trap in decoder", "grpc-go"),
+        CaseResult.spec_ambiguous("cleared-edge-space", "RFC 9113 vs gRPC edge 0x20", "grpc-go"),
+    ]
+    let meta = SuiteMeta { suite: "grpc-h2c", blood_version: "0.0.27", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
+    let raw = SuiteReport.from_cases(meta, move cases)
+
+    // With empty cleared_ids, BOTH withheld AND uncleared divergence/ambiguity are redacted.
+    let closed = raw.redact_for_public([])
+    assert closed.redacted
+    assert closed.counts.total == 5
+    assert closed.counts.passed == 1
+    assert closed.counts.documented_non_goals == 1
+    assert closed.counts.withheld == 3
+    let closed_json = closed.to_json()
+    let closed_md = closed.to_markdown()
+    assert closed_json.contains("unary-echo") && closed_json.contains("h2-push")
+    assert !closed_json.contains("secret-hpack-oom-probe")
+    assert !closed_json.contains("uncleared-parser-bug")
+    assert !closed_json.contains("cleared-edge-space")
+    assert !closed_md.contains("uncleared-parser-bug")
+    assert closed_md.contains("3 withheld pending private triage")
+
+    // Explicitly clearing one case reveals only that case; withheld and other uncleared cases stay stripped.
+    let cleared: Vec<str> = ["cleared-edge-space", "secret-hpack-oom-probe"]
+    let pub_report = raw.redact_for_public(cleared.view_of())
+    assert pub_report.counts.spec_ambiguous == 1
+    assert pub_report.counts.withheld == 2
+
+    let json = pub_report.to_json()
+    let md = pub_report.to_markdown()
+    assert json.contains("cleared-edge-space") && md.contains("cleared-edge-space")
+    assert !json.contains("secret-hpack-oom-probe") && !json.contains("seed=424242")
+    assert !json.contains("uncleared-parser-bug") && !md.contains("uncleared-parser-bug")
+
+    // JSON output parses cleanly and carries schema_version 1 and redacted=true.
+    let doc = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    assert doc.field("schema_version")?.as_u64()? == 1
+    assert doc.field("redacted")?.as_bool()?
+}
+
+test "exit_code maps clean pass, divergence, withheld, empty suite, and oracle error" {
+    let meta = SuiteMeta { suite: "s", blood_version: "0.0.27", oracle_name: "o", oracle_version: "1" }
+    let clean: Vec<CaseResult> = [
+        CaseResult.pass("a", "ok", "ref"),
+        CaseResult.documented_non_goal("b", "skip", "ref"),
+    ]
+    assert SuiteReport.from_cases(meta, move clean).exit_code() == 0
+
+    let div: Vec<CaseResult> = [CaseResult.divergence("a", "mismatch", "ref")]
+    assert SuiteReport.from_cases(meta, move div).exit_code() == 1
+
+    let held: Vec<CaseResult> = [CaseResult.withheld("a", "trap", "ref")]
+    assert SuiteReport.from_cases(meta, move held).exit_code() == 1
+
+    let empty: Vec<CaseResult> = []
+    assert SuiteReport.from_cases(meta, move empty).exit_code() == 2
+
+    let obug: Vec<CaseResult> = [
+        CaseResult.divergence("a", "mismatch", "ref"),
+        CaseResult.oracle_bug("b", "server died", "ref"),
+    ]
+    assert SuiteReport.from_cases(meta, move obug).exit_code() == 2
+}

@@ -1,0 +1,271 @@
+/// Canonical conformance report model, fail-closed pre-publication security redaction gate, and renderers.
+///
+/// `SuiteReport.redact_for_public` is the single owner enforcing `.github/SECURITY.md` safety:
+/// every non-passing, non-documented-non-goal finding is withheld and stripped by default unless
+/// its case id is explicitly listed in `cleared_ids` after human security triage.
+namespace interop
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Pass,
+    Divergence,
+    DocumentedNonGoal,
+    SpecAmbiguous,
+    OracleBug,
+    Withheld,
+}
+
+pub fn Outcome.label(o: Outcome) -> str {
+    match o {
+        .Pass => "pass",
+        .Divergence => "divergence",
+        .DocumentedNonGoal => "documented-non-goal",
+        .SpecAmbiguous => "spec-ambiguous",
+        .OracleBug => "oracle-bug",
+        .Withheld => "withheld",
+    }
+}
+
+pub struct CaseResult {
+    pub id: str,
+    pub outcome: Outcome,
+    pub detail: str,
+    pub oracle_ref: str,
+}
+
+pub fn CaseResult.pass(id: str, detail: str, oracle_ref: str) -> CaseResult {
+    CaseResult { id: id.clone(), outcome: .Pass, detail: detail.clone(), oracle_ref: oracle_ref.clone() }
+}
+
+pub fn CaseResult.divergence(id: str, detail: str, oracle_ref: str) -> CaseResult {
+    CaseResult { id: id.clone(), outcome: .Divergence, detail: detail.clone(), oracle_ref: oracle_ref.clone() }
+}
+
+pub fn CaseResult.documented_non_goal(id: str, detail: str, oracle_ref: str) -> CaseResult {
+    CaseResult { id: id.clone(), outcome: .DocumentedNonGoal, detail: detail.clone(), oracle_ref: oracle_ref.clone() }
+}
+
+pub fn CaseResult.spec_ambiguous(id: str, detail: str, oracle_ref: str) -> CaseResult {
+    CaseResult { id: id.clone(), outcome: .SpecAmbiguous, detail: detail.clone(), oracle_ref: oracle_ref.clone() }
+}
+
+pub fn CaseResult.oracle_bug(id: str, detail: str, oracle_ref: str) -> CaseResult {
+    CaseResult { id: id.clone(), outcome: .OracleBug, detail: detail.clone(), oracle_ref: oracle_ref.clone() }
+}
+
+pub fn CaseResult.withheld(id: str, detail: str, oracle_ref: str) -> CaseResult {
+    CaseResult { id: id.clone(), outcome: .Withheld, detail: detail.clone(), oracle_ref: oracle_ref.clone() }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct SummaryCounts {
+    pub total: u64,
+    pub passed: u64,
+    pub diverged: u64,
+    pub documented_non_goals: u64,
+    pub spec_ambiguous: u64,
+    pub oracle_bugs: u64,
+    pub withheld: u64,
+}
+
+pub struct SuiteMeta {
+    pub suite: str,
+    pub blood_version: str,
+    pub oracle_name: str,
+    pub oracle_version: str,
+}
+
+pub struct SuiteReport {
+    pub schema_version: u64,
+    pub suite: str,
+    pub blood_version: str,
+    pub oracle_name: str,
+    pub oracle_version: str,
+    pub redacted: bool,
+    pub counts: SummaryCounts,
+    pub cases: Vec<CaseResult>,
+}
+
+@derive(std.Json)
+priv struct JsonCase {
+    pub id: str,
+    pub outcome: str,
+    pub detail: str,
+    pub oracle_ref: str,
+}
+
+@derive(std.Json)
+priv struct JsonReport {
+    pub schema_version: u64,
+    pub suite: str,
+    pub blood_version: str,
+    pub oracle_name: str,
+    pub oracle_version: str,
+    pub redacted: bool,
+    pub counts: SummaryCounts,
+    pub cases: Vec<JsonCase>,
+}
+
+priv fn count_cases(cases: [CaseResult]) -> SummaryCounts {
+    let passed: u64 = 0
+    let diverged: u64 = 0
+    let documented_non_goals: u64 = 0
+    let spec_ambiguous: u64 = 0
+    let oracle_bugs: u64 = 0
+    let withheld: u64 = 0
+    for c in cases {
+        match c.outcome {
+            .Pass => passed += 1,
+            .Divergence => diverged += 1,
+            .DocumentedNonGoal => documented_non_goals += 1,
+            .SpecAmbiguous => spec_ambiguous += 1,
+            .OracleBug => oracle_bugs += 1,
+            .Withheld => withheld += 1,
+        }
+    }
+    SummaryCounts {
+        total: cases.len(),
+        passed,
+        diverged,
+        documented_non_goals,
+        spec_ambiguous,
+        oracle_bugs,
+        withheld,
+    }
+}
+
+pub fn SuiteReport.from_cases(meta: SuiteMeta, move cases: Vec<CaseResult>) -> SuiteReport {
+    let counts = count_cases(cases.view_of())
+    SuiteReport {
+        schema_version: 1,
+        suite: meta.suite.clone(),
+        blood_version: meta.blood_version.clone(),
+        oracle_name: meta.oracle_name.clone(),
+        oracle_version: meta.oracle_version.clone(),
+        redacted: false,
+        counts,
+        cases,
+    }
+}
+
+priv fn is_cleared(id: str, cleared_ids: [str]) -> bool {
+    for allowed in cleared_ids {
+        if allowed == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns a public-safe copy enforcing fail-closed disclosure: `Outcome.Pass` and
+/// `Outcome.DocumentedNonGoal` remain visible, while any `Divergence`, `SpecAmbiguous`,
+/// `OracleBug`, or `Withheld` entry not explicitly listed in `cleared_ids` (and all `Withheld`
+/// entries unconditionally) is redacted with its id, detail, and oracle ref stripped.
+pub fn SuiteReport.redact_for_public(report: SuiteReport, cleared_ids: [str]) -> SuiteReport {
+    let cleaned: Vec<CaseResult> = Vec.with_capacity(report.cases.len())
+    let withheld_idx: u64 = 0
+    for c in report.cases {
+        let keep_public = match c.outcome {
+            .Pass | .DocumentedNonGoal => true,
+            .Withheld => false,
+            .Divergence | .SpecAmbiguous | .OracleBug => is_cleared(c.id, cleared_ids),
+        }
+        if !keep_public {
+            withheld_idx += 1
+            cleaned.push(CaseResult {
+                id: "withheld-${withheld_idx}",
+                outcome: .Withheld,
+                detail: "",
+                oracle_ref: "",
+            })
+        } else {
+            cleaned.push(CaseResult {
+                id: c.id.clone(),
+                outcome: c.outcome,
+                detail: c.detail.clone(),
+                oracle_ref: c.oracle_ref.clone(),
+            })
+        }
+    }
+    let counts = count_cases(cleaned.view_of())
+    SuiteReport {
+        schema_version: report.schema_version,
+        suite: report.suite.clone(),
+        blood_version: report.blood_version.clone(),
+        oracle_name: report.oracle_name.clone(),
+        oracle_version: report.oracle_version.clone(),
+        redacted: true,
+        counts,
+        cases: cleaned,
+    }
+}
+
+/// Standard CLI exit code: `0` when all cases pass (or are documented non-goals/spec-ambiguous),
+/// `1` when any divergence or withheld defect was observed, `2` on empty suite or oracle failure.
+pub fn SuiteReport.exit_code(report: SuiteReport) -> u8 {
+    if report.counts.total == 0 || report.counts.oracle_bugs > 0 {
+        return 2
+    }
+    if report.counts.diverged > 0 || report.counts.withheld > 0 {
+        return 1
+    }
+    0
+}
+
+pub fn SuiteReport.to_json(report: SuiteReport) -> str {
+    let wire_cases: Vec<JsonCase> = Vec.with_capacity(report.cases.len())
+    for c in report.cases {
+        wire_cases.push(JsonCase {
+            id: c.id.clone(),
+            outcome: c.outcome.label(),
+            detail: c.detail.clone(),
+            oracle_ref: c.oracle_ref.clone(),
+        })
+    }
+    let payload = JsonReport {
+        schema_version: report.schema_version,
+        suite: report.suite.clone(),
+        blood_version: report.blood_version.clone(),
+        oracle_name: report.oracle_name.clone(),
+        oracle_version: report.oracle_version.clone(),
+        redacted: report.redacted,
+        counts: report.counts,
+        cases: wire_cases,
+    }
+    std.json.encode(payload)
+}
+
+priv fn escape_md_cell(text: str) -> str {
+    text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+}
+
+/// Renders a Markdown scoreboard table. Withheld entries are intentionally omitted from the case
+/// rows and reported only as a generic count in the header summary.
+pub fn SuiteReport.to_markdown(report: SuiteReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Conformance Matrix: ${report.suite}\n\n")
+    out.push_str("- **Blood:** `${report.blood_version}`\n")
+    out.push_str("- **Oracle:** `${report.oracle_name}` (`${report.oracle_version}`)\n")
+    out.push_str("- **Summary:** ${report.counts.passed}/${report.counts.total} passed, ")
+    out.push_str("${report.counts.diverged} diverged, ")
+    out.push_str("${report.counts.documented_non_goals} documented non-goals, ")
+    out.push_str("${report.counts.spec_ambiguous} spec-ambiguous, ")
+    out.push_str("${report.counts.oracle_bugs} oracle errors")
+    if report.counts.withheld > 0 {
+        out.push_str(", ${report.counts.withheld} withheld pending private triage")
+    }
+    out.push_str("\n\n")
+    out.push_str("| Case | Outcome | Reference | Detail |\n")
+    out.push_str("| --- | --- | --- | --- |\n")
+    for c in report.cases {
+        if c.outcome == .Withheld {
+            continue
+        }
+        let id = escape_md_cell(c.id)
+        let label = c.outcome.label()
+        let ref_cell = escape_md_cell(c.oracle_ref)
+        let detail = escape_md_cell(c.detail)
+        out.push_str("| `${id}` | `${label}` | ${ref_cell} | ${detail} |\n")
+    }
+    out.to_str() ?? ""
+}

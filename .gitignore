@@ -1,0 +1,7 @@
+target/
+.blood/
+results/private/
+*.db
+*.db-wal
+*.db-shm
+oracles/grpc-go/grpc-go-oracle

@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package interop.v1;
+
+// Request for Unary, ClientStream, and BidiPingPong RPCs.
+message EchoRequest {
+  bytes payload = 1;
+  string response_encoding = 2;
+  uint32 seq = 3;
+}
+
+// Response carrying echoed payload plus server-observed wire properties.
+message EchoResponse {
+  bytes payload = 1;
+  uint32 seq = 2;
+  bool has_deadline = 3;
+  int64 deadline_remaining_ms = 4;
+  string observed_request_encoding = 5;
+  string observed_ascii_meta = 6;
+  bytes observed_bin_meta = 7;
+  uint32 observed_request_wire_bytes = 8;
+  uint32 observed_request_raw_bytes = 9;
+  uint64 observed_peer_cancels = 10;
+}
+
+// Request for ServerStream RPC, including optional late-error injection after `fail_after` frames.
+message StreamRequest {
+  uint32 count = 1;
+  uint32 payload_size = 2;
+  uint32 fail_after = 3;
+  uint32 fail_code = 4;
+  string fail_message = 5;
+}
+
+// Aggregate result returned by ClientStream RPC.
+message StreamSummary {
+  uint32 message_count = 1;
+  uint64 total_bytes = 2;
+  uint64 checksum = 3;
+}
+
+// Request triggering an immediate Trailers-Only error with optional google.rpc.Status detail bytes.
+message ErrorRequest {
+  uint32 code = 1;
+  string message = 2;
+  string detail_type_url = 3;
+  bytes detail_value = 4;
+}
+
+// Request that blocks on the server until `sleep_ms` elapses or the peer cancels/times out.
+message SleepRequest {
+  uint32 sleep_ms = 1;
+}
+
+service InteropService {
+  rpc Unary(EchoRequest) returns (EchoResponse);
+  rpc ServerStream(StreamRequest) returns (stream EchoResponse);
+  rpc ClientStream(stream EchoRequest) returns (StreamSummary);
+  rpc BidiPingPong(stream EchoRequest) returns (stream EchoResponse);
+  rpc ErrorStatus(ErrorRequest) returns (EchoResponse);
+  rpc Sleep(SleepRequest) returns (EchoResponse);
+}

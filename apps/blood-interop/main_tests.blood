@@ -1,0 +1,26 @@
+/// CLI argument parsing and oracle readiness banner parsing tests.
+namespace blood_interop
+
+test "parse_ready_line accepts valid READY banner and rejects malformed or out-of-range ports" {
+    let .Some(ok) = parse_ready_line("READY 43210 v1.86.0\n") else {
+        assert false
+        return ()
+    }
+    assert ok.port == 43210 && ok.version == "v1.86.0"
+
+    assert parse_ready_line("READY 0 v1.86.0") is .None
+    assert parse_ready_line("READY 70000 v1.86.0") is .None
+    assert parse_ready_line("LISTEN 43210 v1.86.0") is .None
+    assert parse_ready_line("READY 43210") is .None
+}
+
+test "cli.parse handles grpc suite and custom flags" {
+    let parsed = cli.parse<Args>(["grpc", "--server-bin", "/tmp/srv", "--cleared", "a, b", "--json"])?
+    assert parsed.suite == "grpc"
+    assert parsed.server_bin == "/tmp/srv"
+    assert parsed.oracle_name == "grpc-go"
+    assert parsed.json
+    let cleared = parse_cleared_ids(parsed.cleared)
+    assert cleared.len() == 2 && cleared[0] == "a" && cleared[1] == "b"
+    assert parse_cleared_ids("   ").len() == 0
+}

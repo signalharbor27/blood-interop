@@ -1,0 +1,31 @@
+/// Independent protobuf3 wire-format tests for generated `interop.v1` messages and checksum helpers.
+namespace grpc_interop
+
+test "EchoRequest wire encoding matches hand-computed Protobuf3 wire bytes" {
+    // Field 1 (bytes): tag 0x0a, len 3, "abc" (0x61 0x62 0x63)
+    // Field 2 (string): tag 0x12, len 4, "gzip" (0x67 0x7a 0x69 0x70)
+    // Field 3 (uint32): tag 0x18, varint 150 (0x96 0x01)
+    let req = interop.v1.EchoRequest {
+        payload: [0x61u8, 0x62u8, 0x63u8],
+        response_encoding: "gzip",
+        seq: 150,
+    }
+    let encoded = req.encode()
+    let expected: Vec<u8> = [
+        0x0au8, 0x03u8, 0x61u8, 0x62u8, 0x63u8,
+        0x12u8, 0x04u8, 0x67u8, 0x7au8, 0x69u8, 0x70u8,
+        0x18u8, 0x96u8, 0x01u8,
+    ]
+    assert encoded == expected
+
+    let decoded = interop.v1.EchoRequest.decode(expected.view_of(), proto.Options {})?
+    assert decoded.payload == req.payload
+    assert decoded.response_encoding == "gzip"
+    assert decoded.seq == 150
+}
+
+test "expected_fnv1a_checksum matches independent FNV-1a 64-bit specification vector for foobar" {
+    // Published FNV-1a 64-bit test vector for ASCII "foobar" is 0x85944171f73967e8.
+    let chunks: Vec<Vec<u8>> = [std.bytes.of_str("foo"), std.bytes.of_str("bar")]
+    assert expected_fnv1a_checksum(chunks.view_of()) == 0x85944171f73967e8u64
+}

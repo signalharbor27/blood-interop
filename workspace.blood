@@ -1,0 +1,13 @@
+/// `blood-interop`: external-oracle conformance and differential harnesses for Blood packages.
+Workspace {
+    toolchain: "0.0.27"
+    members: [
+        "pkg/interop",
+        "pkg/grpc_interop",
+        "apps/blood-interop",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

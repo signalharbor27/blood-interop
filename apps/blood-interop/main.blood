@@ -1,0 +1,142 @@
+/// CLI entrypoint (`blood_interop.main`) driving Blood packages against pinned external oracles.
+namespace blood_interop
+
+/// `blood-interop grpc [--server-bin PATH] [--oracle-name NAME] [--blood-version VER] [--private-json PATH] [--cleared ID1,ID2] [--json]`
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(positional: true, help: "Suite to run (currently: grpc)")
+    pub suite: str,
+    @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external oracle server binary")
+    pub server_bin: str,
+    @cli.Command(long: "oracle-name", default: "grpc-go", help: "Oracle label recorded in reports")
+    pub oracle_name: str,
+    @cli.Command(long: "blood-version", default: "0.0.27", help: "Blood toolchain version recorded in reports")
+    pub blood_version: str,
+    @cli.Command(long: "private-json", default: "", help: "Optional path for unredacted private JSON output")
+    pub private_json: str,
+    @cli.Command(long: "cleared", default: "", help: "Comma-separated non-passing case ids cleared for public output after security triage")
+    pub cleared: str,
+    @cli.Command(long: "json", help: "Emit redacted public JSON instead of Markdown on stdout")
+    pub json: bool,
+}
+
+pub fn parse_cleared_ids(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().len() == 0 {
+        return out
+    }
+    for part in raw.split(",") {
+        let item = part.trim()
+        if item.len() > 0 {
+            out.push(item)
+        }
+    }
+    out
+}
+
+pub struct ReadyBanner {
+    pub port: u16,
+    pub version: str,
+}
+
+pub fn parse_ready_line(line: str) -> Option<ReadyBanner> {
+    let trimmed = line.trim()
+    let parts = trimmed.split(" ")
+    if parts.len() < 3 || parts[0] != "READY" {
+        return .None
+    }
+    let port_u64 = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        return .None
+    }
+    .Some(ReadyBanner { port: port_u64.to_u16(), version: parts[2].clone() })
+}
+
+priv fn wait_for_ready(mut child: std.sys.IoChild) -> Option<ReadyBanner> {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..40u64 {
+        let n = child.read_stdout_within(mut buf, 100_000_000u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n > 0 {
+            let text = buf.to_str() catch {
+                std.Malformed { .. } => return .None,
+            }
+            if text.contains("\n") {
+                let lines = text.lines()
+                if lines.len() > 0 {
+                    return parse_ready_line(lines[0])
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_grpc(args: Args) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(args.server_bin)
+    cmd.args.push("--addr")
+    cmd.args.push("127.0.0.1:0")
+    cmd.args.push("--watch-stdin")
+    let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let child = match move child_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: failed to spawn oracle '${args.server_bin}': ${err}")
+            return 2
+        }
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    let .Some(banner) = wait_for_ready(mut child) else {
+        std.sys.Stdio.eprintln("error: oracle '${args.server_bin}' did not emit READY <port> <version>")
+        return 2
+    }
+
+    let meta = interop.SuiteMeta {
+        suite: "grpc-h2c-client",
+        blood_version: args.blood_version.clone(),
+        oracle_name: args.oracle_name.clone(),
+        oracle_version: banner.version.clone(),
+    }
+    let raw_report = provide { http.LiteralLookup, tls.Disabled } {
+        grpc_interop.run_client_suite("127.0.0.1", banner.port, meta)
+    }
+
+    if args.private_json.len() > 0 {
+        std.sys.write_text(args.private_json, raw_report.to_json())?
+    }
+
+    let cleared_ids = parse_cleared_ids(args.cleared)
+    let pub_report = raw_report.redact_for_public(cleared_ids.view_of())
+    let output = if args.json { pub_report.to_json() } else { pub_report.to_markdown() }
+    std.sys.Stdio.write_out(output)?
+    if args.json {
+        std.sys.Stdio.write_out("\n")?
+    }
+    raw_report.exit_code()
+}
+
+pub fn main() -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        match args.suite {
+            "grpc" => run_grpc(args)?,
+            other => {
+                std.sys.Stdio.eprintln("error: unknown suite '${other}' (supported: grpc)")
+                2
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => 2,
+        u => cli.report(u),
+    }
+}
