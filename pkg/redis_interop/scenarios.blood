@@ -1,0 +1,539 @@
+/// Live Redis 7.4+ external-oracle conformance scenarios for Blood's `pkg/redis`.
+/// Every scenario runs against a real `redis-server` over loopback TCP (cleartext `tls.Disabled`).
+namespace redis_interop
+
+pub const ORACLE_REF: str = "Redis 7.4+ live server (RESP2 + RESP3)"
+
+priv fn connect_redis(host: str, port: u16, proto: redis.Protocol, db: u32, name: str) -> Result<redis.Client, str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout) catch {
+        err => return .Err("tcp connect 127.0.0.1:${port} failed: ${err}"),
+    }
+    let cfg = redis.Config {
+        host: host.clone(),
+        port,
+        db,
+        protocol: proto,
+        client_name: name.clone(),
+        tls: .Disable,
+        connect_timeout_ms: 5_000u64,
+        read_timeout_ms: 5_000u64,
+        write_timeout_ms: 5_000u64,
+    }
+    let res: Result<redis.Client, str> = try {
+        .Ok(redis.Client.connect_with_fd(cfg, move fd)?)
+    } catch {
+        err => .Err("redis handshake failed: ${err}"),
+    }
+    res
+}
+
+priv fn make_binary_payload() -> Vec<u8> {
+    let out: Vec<u8> = [0x00u8, 0x0du8, 0x0au8, 0x24u8, 0x2au8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8]
+    for i in 0u64..128u64 {
+        out.push(((i * 73u64 + 19u64) & 0xffu64).to_u8())
+    }
+    out
+}
+
+priv fn case_resp3_handshake(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "resp3-handshake-ping-echo"
+    let c = match connect_redis(host, port, .Resp3, 0u32, "blood-interop-resp3") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c.close()
+    if !(c.protocol() is .Resp3) {
+        return interop.CaseResult.divergence(id, "expected Protocol.Resp3 after HELLO 3", ORACLE_REF)
+    }
+    let ver = c.server_version()
+    if ver.len() == 0u64 {
+        return interop.CaseResult.divergence(id, "HELLO 3 returned empty server_version", ORACLE_REF)
+    }
+    let cid = c.client_id()
+    if cid <= 0i64 {
+        return interop.CaseResult.divergence(id, "HELLO 3 returned non-positive client_id=${cid}", ORACLE_REF)
+    }
+    let pong = c.ping() catch {
+        err => return interop.CaseResult.divergence(id, "PING failed: ${err}", ORACLE_REF),
+    }
+    if pong != "PONG" {
+        return interop.CaseResult.divergence(id, "PING got '${pong}', want 'PONG'", ORACLE_REF)
+    }
+    let msg = "blood-echo-\r\n-ok"
+    let echoed = c.echo(msg) catch {
+        err => return interop.CaseResult.divergence(id, "ECHO failed: ${err}", ORACLE_REF),
+    }
+    if echoed != msg {
+        return interop.CaseResult.divergence(id, "ECHO mismatch: got '${echoed}'", ORACLE_REF)
+    }
+    let pmsg = c.ping_msg("hello-blood") catch {
+        err => return interop.CaseResult.divergence(id, "PING <msg> failed: ${err}", ORACLE_REF),
+    }
+    if pmsg != "hello-blood" {
+        return interop.CaseResult.divergence(id, "PING <msg> got '${pmsg}'", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "HELLO 3 (redis ${ver}, id=${cid}), PING, and CRLF ECHO verified", ORACLE_REF)
+}
+
+priv fn case_resp2_handshake_db(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "resp2-handshake-select-flush"
+    // Also verify Config.from_url parser agreement on RESP2 URI syntax.
+    let parsed_url = redis.Config.from_url("redis://127.0.0.1:${port}/2?protocol=2&client_name=blood-r2") catch {
+        err => return interop.CaseResult.divergence(id, "Config.from_url failed: ${err}", ORACLE_REF),
+    }
+    if parsed_url.db != 2u32 || !(parsed_url.protocol is .Resp2) || parsed_url.client_name != "blood-r2" {
+        return interop.CaseResult.divergence(id, "Config.from_url parsed unexpected fields", ORACLE_REF)
+    }
+    let c = match connect_redis(host, port, .Resp2, 2u32, "blood-interop-resp2") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c.close()
+    if !(c.protocol() is .Resp2) {
+        return interop.CaseResult.divergence(id, "expected Protocol.Resp2", ORACLE_REF)
+    }
+    c.flushdb() catch { err => return interop.CaseResult.divergence(id, "FLUSHDB failed: ${err}", ORACLE_REF) }
+    c.set("r2:k", "v2") catch { err => return interop.CaseResult.divergence(id, "SET failed: ${err}", ORACLE_REF) }
+    let sz = c.dbsize() catch { err => return interop.CaseResult.divergence(id, "DBSIZE failed: ${err}", ORACLE_REF) }
+    if sz != 1i64 {
+        return interop.CaseResult.divergence(id, "DBSIZE got ${sz}, want 1", ORACLE_REF)
+    }
+    c.select(0u32) catch { err => return interop.CaseResult.divergence(id, "SELECT 0 failed: ${err}", ORACLE_REF) }
+    let other = c.get_str("r2:k") catch { err => return interop.CaseResult.divergence(id, "GET on db0 failed: ${err}", ORACLE_REF) }
+    if other is .Some(v) {
+        return interop.CaseResult.divergence(id, "db2 key leaked into db0: '${v}'", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "RESP2 handshake, URL config, DB 2 isolation, DBSIZE=1, SELECT 0 verified", ORACLE_REF)
+}
+
+priv fn case_strings_binary_numeric(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "strings-binary-mset-mget-numeric"
+    let c = match connect_redis(host, port, .Resp3, 0u32, "blood-strings") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c.close()
+    let raw = make_binary_payload()
+    c.set_bytes("bin:k1", raw.view_of()) catch {
+        err => return interop.CaseResult.divergence(id, "SET_BYTES failed: ${err}", ORACLE_REF),
+    }
+    let got_bin = c.get("bin:k1") catch {
+        err => return interop.CaseResult.divergence(id, "GET binary failed: ${err}", ORACLE_REF),
+    }
+    match got_bin {
+        .Some(bs) => if !std.bytes.eq(bs.view_of(), raw.view_of()) {
+            return interop.CaseResult.divergence(id, "binary round-trip corrupted (got ${bs.len()} B, want ${raw.len()} B)", ORACLE_REF)
+        },
+        .None => return interop.CaseResult.divergence(id, "GET binary returned None", ORACLE_REF),
+    }
+    let pairs: [(str, str); 3] = [("ms:a", "alpha"), ("ms:b", "beta"), ("ms:c", "")]
+    c.mset(pairs) catch { err => return interop.CaseResult.divergence(id, "MSET failed: ${err}", ORACLE_REF) }
+    let keys: [str; 4] = ["ms:a", "ms:missing", "ms:c", "ms:b"]
+    let mvals = c.mget_str(keys) catch { err => return interop.CaseResult.divergence(id, "MGET failed: ${err}", ORACLE_REF) }
+    if mvals.len() != 4u64 || mvals[0u64] != .Some("alpha") || !(mvals[1u64] is .None) || mvals[2u64] != .Some("") || mvals[3u64] != .Some("beta") {
+        return interop.CaseResult.divergence(id, "MGET_STR returned wrong elements", ORACLE_REF)
+    }
+    let n1 = c.incr("num:c") catch { err => return interop.CaseResult.divergence(id, "INCR failed: ${err}", ORACLE_REF) }
+    let n2 = c.incr_by("num:c", 41i64) catch { err => return interop.CaseResult.divergence(id, "INCRBY failed: ${err}", ORACLE_REF) }
+    let n3 = c.decr_by("num:c", 2i64) catch { err => return interop.CaseResult.divergence(id, "DECRBY failed: ${err}", ORACLE_REF) }
+    if n1 != 1i64 || n2 != 42i64 || n3 != 40i64 {
+        return interop.CaseResult.divergence(id, "counter sequence wrong: ${n1}, ${n2}, ${n3}", ORACLE_REF)
+    }
+    let f1 = c.incr_by_float("num:f", 1.25f64) catch { err => return interop.CaseResult.divergence(id, "INCRBYFLOAT failed: ${err}", ORACLE_REF) }
+    let f2 = c.incr_by_float("num:f", -0.5f64) catch { err => return interop.CaseResult.divergence(id, "INCRBYFLOAT neg failed: ${err}", ORACLE_REF) }
+    if f1 < 1.249f64 || f1 > 1.251f64 || f2 < 0.749f64 || f2 > 0.751f64 {
+        return interop.CaseResult.divergence(id, "INCRBYFLOAT precision mismatch: ${f1}, ${f2}", ORACLE_REF)
+    }
+    let gd = c.getdel("ms:a") catch { err => return interop.CaseResult.divergence(id, "GETDEL failed: ${err}", ORACLE_REF) }
+    let after = c.get_str("ms:a") catch { err => return interop.CaseResult.divergence(id, "GET after GETDEL failed: ${err}", ORACLE_REF) }
+    if gd != .Some("alpha") || !(after is .None) {
+        return interop.CaseResult.divergence(id, "GETDEL did not atomically fetch and delete", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "binary NUL/CRLF payload, MSET/MGET, INCR/DECRBY, INCRBYFLOAT, and GETDEL verified", ORACLE_REF)
+}
+
+priv fn case_collections_resp3(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "hashes-lists-sets-zsets-resp3"
+    let c = match connect_redis(host, port, .Resp3, 0u32, "blood-coll") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c.close()
+    let _ = c.hset("h:1", "lang", "blood") catch { err => return interop.CaseResult.divergence(id, "HSET failed: ${err}", ORACLE_REF) }
+    let hc = c.hincrby("h:1", "count", 7i64) catch { err => return interop.CaseResult.divergence(id, "HINCRBY failed: ${err}", ORACLE_REF) }
+    let hall = c.hgetall("h:1") catch { err => return interop.CaseResult.divergence(id, "HGETALL RESP3 Map failed: ${err}", ORACLE_REF) }
+    if hc != 7i64 || hall.len() != 2u64 {
+        return interop.CaseResult.divergence(id, "HGETALL/HINCRBY mismatch: hc=${hc} len=${hall.len()}", ORACLE_REF)
+    }
+    let items: [str; 3] = ["one", "two", "three"]
+    let llen = c.rpush("l:1", items) catch { err => return interop.CaseResult.divergence(id, "RPUSH failed: ${err}", ORACLE_REF) }
+    let lgot = c.lrange("l:1", 0i64, -1i64) catch { err => return interop.CaseResult.divergence(id, "LRANGE failed: ${err}", ORACLE_REF) }
+    if llen != 3i64 || lgot.len() != 3u64 || lgot[0u64] != "one" || lgot[2u64] != "three" {
+        return interop.CaseResult.divergence(id, "RPUSH/LRANGE mismatch", ORACLE_REF)
+    }
+    let members: [str; 3] = ["x", "y", "z"]
+    let sadd_n = c.sadd("s:1", members) catch { err => return interop.CaseResult.divergence(id, "SADD failed: ${err}", ORACLE_REF) }
+    let smem = c.smembers("s:1") catch { err => return interop.CaseResult.divergence(id, "SMEMBERS RESP3 Set failed: ${err}", ORACLE_REF) }
+    if sadd_n != 3i64 || smem.len() != 3u64 {
+        return interop.CaseResult.divergence(id, "SADD/SMEMBERS mismatch: n=${sadd_n} len=${smem.len()}", ORACLE_REF)
+    }
+    let _ = c.zadd("z:1", -2.5f64, "neg") catch { err => return interop.CaseResult.divergence(id, "ZADD neg failed: ${err}", ORACLE_REF) }
+    let _ = c.zadd("z:1", 0.0f64, "zero") catch { err => return interop.CaseResult.divergence(id, "ZADD zero failed: ${err}", ORACLE_REF) }
+    let _ = c.zadd("z:1", 3.75f64, "pos") catch { err => return interop.CaseResult.divergence(id, "ZADD pos failed: ${err}", ORACLE_REF) }
+    let zsc = c.zscore("z:1", "neg") catch { err => return interop.CaseResult.divergence(id, "ZSCORE failed: ${err}", ORACLE_REF) }
+    let zall = c.zrange_with_scores("z:1", 0i64, -1i64) catch { err => return interop.CaseResult.divergence(id, "ZRANGE WITHSCORES failed: ${err}", ORACLE_REF) }
+    if zall.len() != 3u64 || zall[0u64].member != "neg" || zall[2u64].member != "pos" {
+        return interop.CaseResult.divergence(id, "ZRANGE WITHSCORES order/len mismatch", ORACLE_REF)
+    }
+    match zsc {
+        .Some(sc) => if sc < -2.501f64 || sc > -2.499f64 {
+            return interop.CaseResult.divergence(id, "ZSCORE neg mismatch: ${sc}", ORACLE_REF)
+        },
+        .None => return interop.CaseResult.divergence(id, "ZSCORE returned None for existing member", ORACLE_REF),
+    }
+    interop.CaseResult.pass(id, "RESP3 Map (HGETALL), List (LRANGE), Set (SMEMBERS), and ZSET (ZRANGE WITHSCORES) verified", ORACLE_REF)
+}
+
+priv fn case_pipeline_large_and_tape(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "pipeline-1000-interleaved-and-tape"
+    let c = match connect_redis(host, port, .Resp3, 0u32, "blood-pipe") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c.close()
+
+    // 500 SET + 500 GET = 1,000 commands (>40 KiB wire bytes) exercising >16 KiB interleaved flush.
+    let p1 = redis.Pipeline.with_capacity(65_536u64)
+    for i in 0u64..500u64 {
+        p1.set("pipe:k:${i}", "val-${i}-0123456789abcdef0123456789abcdef")
+    }
+    for i in 0u64..500u64 {
+        p1.get("pipe:k:${i}")
+    }
+    let wire_len = p1.wire_bytes()
+    if wire_len <= 16_384u64 {
+        redis.Pipeline.discard(move p1)
+        return interop.CaseResult.oracle_bug(id, "pipeline wire_bytes=${wire_len} did not exceed 16 KiB interleaved threshold", ORACLE_REF)
+    }
+    let replies = c.exec_pipeline(move p1) catch {
+        err => return interop.CaseResult.divergence(id, "exec_pipeline(1000) failed: ${err}", ORACLE_REF),
+    }
+    if replies.len() != 1000u64 {
+        return interop.CaseResult.divergence(id, "exec_pipeline returned ${replies.len()} replies, want 1000", ORACLE_REF)
+    }
+    for i in 0u64..500u64 {
+        let want = "val-${i}-0123456789abcdef0123456789abcdef"
+        match replies[500u64 + i] {
+            .Ok(.Bulk(bs)) => if !std.bytes.eq(bs.view_of(), std.bytes.of_str(want).view_of()) {
+                return interop.CaseResult.divergence(id, "exec_pipeline GET[${i}] payload mismatch", ORACLE_REF)
+            },
+            _ => return interop.CaseResult.divergence(id, "exec_pipeline GET[${i}] unexpected reply kind", ORACLE_REF),
+        }
+    }
+
+    // Second pass: zero-allocation RespTape pipeline decoding over all 500 GETs.
+    let p2 = redis.Pipeline.with_capacity(16_384u64)
+    for i in 0u64..500u64 {
+        p2.get("pipe:k:${i}")
+    }
+    let tape = redis.RespTape.with_capacity(1024u64, 32_768u64)
+    let roots = c.exec_pipeline_tape(move p2, mut tape) catch {
+        err => return interop.CaseResult.divergence(id, "exec_pipeline_tape(500) failed: ${err}", ORACLE_REF),
+    }
+    if roots.len() != 500u64 {
+        return interop.CaseResult.divergence(id, "exec_pipeline_tape returned ${roots.len()} roots, want 500", ORACLE_REF)
+    }
+    for i in 0u64..500u64 {
+        let want = "val-${i}-0123456789abcdef0123456789abcdef"
+        let got = tape.str_of(roots[i]) catch {
+            err => return interop.CaseResult.divergence(id, "tape.str_of[${i}] failed: ${err}", ORACLE_REF),
+        }
+        if got != want {
+            return interop.CaseResult.divergence(id, "tape GET[${i}] got '${got}', want '${want}'", ORACLE_REF)
+        }
+    }
+    interop.CaseResult.pass(id, "1000-cmd (${wire_len} B >16 KiB interleaved flush) exec_pipeline + 500-cmd RespTape verified", ORACLE_REF)
+}
+
+priv fn case_transactions_watch(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "transactions-multi-exec-watch"
+    let c1 = match connect_redis(host, port, .Resp3, 0u32, "blood-tx1") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c1.close()
+    let c2 = match connect_redis(host, port, .Resp3, 0u32, "blood-tx2") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c2.close()
+
+    // 1. Committed MULTI/EXEC.
+    c1.set("tx:a", "10") catch { err => return interop.CaseResult.divergence(id, "setup SET failed: ${err}", ORACLE_REF) }
+    c1.multi() catch { err => return interop.CaseResult.divergence(id, "MULTI failed: ${err}", ORACLE_REF) }
+    let q1 = c1.cmd_strs(["INCR", "tx:a"]) catch { err => return interop.CaseResult.divergence(id, "queued INCR failed: ${err}", ORACLE_REF) }
+    let q2 = c1.cmd_strs(["GET", "tx:a"]) catch { err => return interop.CaseResult.divergence(id, "queued GET failed: ${err}", ORACLE_REF) }
+    let _ = (q1, q2)
+    let res = c1.exec() catch { err => return interop.CaseResult.divergence(id, "EXEC failed: ${err}", ORACLE_REF) }
+    match res {
+        .Some(vs) => if vs.len() != 2u64 {
+            return interop.CaseResult.divergence(id, "EXEC returned ${vs.len()} items, want 2", ORACLE_REF)
+        },
+        .None => return interop.CaseResult.divergence(id, "uncontested EXEC aborted unexpectedly", ORACLE_REF),
+    }
+
+    // 2. WATCH conflict via second connection must abort EXEC with None.
+    c1.watch(["tx:a"]) catch { err => return interop.CaseResult.divergence(id, "WATCH failed: ${err}", ORACLE_REF) }
+    c2.set("tx:a", "999") catch { err => return interop.CaseResult.divergence(id, "concurrent SET failed: ${err}", ORACLE_REF) }
+    c1.multi() catch { err => return interop.CaseResult.divergence(id, "MULTI(2) failed: ${err}", ORACLE_REF) }
+    let _ = c1.cmd_strs(["SET", "tx:a", "1000"]) catch { err => return interop.CaseResult.divergence(id, "queued SET failed: ${err}", ORACLE_REF) }
+    let aborted = c1.exec() catch { err => return interop.CaseResult.divergence(id, "contested EXEC errored: ${err}", ORACLE_REF) }
+    if aborted is .Some(_) {
+        return interop.CaseResult.divergence(id, "WATCH conflict did not abort EXEC with None", ORACLE_REF)
+    }
+    let final_v = c1.get_str("tx:a") catch { err => return interop.CaseResult.divergence(id, "post-WATCH GET failed: ${err}", ORACLE_REF) }
+    if final_v != .Some("999") {
+        return interop.CaseResult.divergence(id, "WATCH-aborted SET mutated key", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "MULTI/EXEC commit and cross-client WATCH abort (None) verified", ORACLE_REF)
+}
+
+priv fn case_lua_resp3_and_error_recovery(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "lua-eval-resp3-types-and-error-sync"
+    let c = match connect_redis(host, port, .Resp3, 0u32, "blood-lua") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c.close()
+
+    // Return RESP3 Map containing Int, Bool, Double, Set, VerbatimString, and BigNumber from Redis 7 Lua.
+    let script = "redis.setresp(3); return {map={i=42, b=true, d={double=3.5}, s={set={a=true,b=true}}, v={verbatim_string={format='txt',string='hello'}}, bn={big_number='123456789012345678901234567890'}}}"
+    let v = c.eval(script, [], []) catch {
+        err => return interop.CaseResult.divergence(id, "EVAL RESP3 types failed: ${err}", ORACLE_REF),
+    }
+    let entries = v.into_map() catch {
+        err => return interop.CaseResult.divergence(id, "EVAL reply not RESP3 Map: ${err}", ORACLE_REF),
+    }
+    if entries.len() != 6u64 {
+        return interop.CaseResult.divergence(id, "EVAL RESP3 Map had ${entries.len()} entries, want 6", ORACLE_REF)
+    }
+    let saw_set = false
+    let saw_verb = false
+    let saw_bn = false
+    let saw_dbl = false
+    for e in move entries {
+        let k = e.key.into_str() catch {
+            err => return interop.CaseResult.divergence(id, "EVAL map key not str: ${err}", ORACLE_REF),
+        }
+        if k == "s" {
+            if e.value is .Set(items) {
+                if items.len() == 2u64 { saw_set = true }
+            }
+        } else if k == "v" {
+            if e.value is .Verbatim(vs) {
+                if vs.format() == "txt" && std.bytes.eq(vs.data(), std.bytes.of_str("hello").view_of()) {
+                    saw_verb = true
+                }
+            }
+        } else if k == "bn" {
+            if e.value is .BigNumber(s) {
+                if s == "123456789012345678901234567890" { saw_bn = true }
+            }
+        } else if k == "d" {
+            if e.value is .Double(x) {
+                if x > 3.49f64 && x < 3.51f64 { saw_dbl = true }
+            }
+        }
+    }
+    if !saw_set || !saw_verb || !saw_bn || !saw_dbl {
+        return interop.CaseResult.divergence(id, "EVAL RESP3 nested types mismatch (set=${saw_set} verb=${saw_verb} bn=${saw_bn} dbl=${saw_dbl})", ORACLE_REF)
+    }
+
+    // Trigger WRONGTYPE server error and confirm connection remains open and synchronized.
+    c.set("err:str", "not-a-list") catch { err => return interop.CaseResult.divergence(id, "SET err:str failed: ${err}", ORACLE_REF) }
+    let wt_res: Result<i64, redis.Error> = try { .Ok(c.llen("err:str")?) } catch { err => .Err(err) }
+    match wt_res {
+        .Err(.Server(se)) => if !se.is_wrong_type() {
+            return interop.CaseResult.divergence(id, "expected WRONGTYPE server error, got '${se.raw}'", ORACLE_REF)
+        },
+        _ => return interop.CaseResult.divergence(id, "LLEN on string key did not fail with Server(WRONGTYPE)", ORACLE_REF),
+    }
+    if c.is_closed() {
+        return interop.CaseResult.divergence(id, "ServerError closed connection instead of staying synchronized", ORACLE_REF)
+    }
+    let pong = c.ping() catch {
+        err => return interop.CaseResult.divergence(id, "PING after WRONGTYPE failed: ${err}", ORACLE_REF),
+    }
+    if pong != "PONG" {
+        return interop.CaseResult.divergence(id, "PING after WRONGTYPE got '${pong}'", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "Lua RESP3 Map/Set/Verbatim/BigNumber/Double/Bool/Int decoded and connection stayed synced after WRONGTYPE", ORACLE_REF)
+}
+
+priv fn case_resp2_resp3_typed_parity(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "resp2-vs-resp3-typed-parity"
+    let c2 = match connect_redis(host, port, .Resp2, 0u32, "blood-p2") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c2.close()
+    let c3 = match connect_redis(host, port, .Resp3, 0u32, "blood-p3") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c3.close()
+
+    let h2 = c2.hgetall("h:1") catch { err => return interop.CaseResult.divergence(id, "RESP2 HGETALL failed: ${err}", ORACLE_REF) }
+    let h3 = c3.hgetall("h:1") catch { err => return interop.CaseResult.divergence(id, "RESP3 HGETALL failed: ${err}", ORACLE_REF) }
+    if h2.len() != h3.len() || h2.len() != 2u64 {
+        return interop.CaseResult.divergence(id, "HGETALL RESP2(${h2.len()}) != RESP3(${h3.len()})", ORACLE_REF)
+    }
+    let s2 = c2.smembers("s:1") catch { err => return interop.CaseResult.divergence(id, "RESP2 SMEMBERS failed: ${err}", ORACLE_REF) }
+    let s3 = c3.smembers("s:1") catch { err => return interop.CaseResult.divergence(id, "RESP3 SMEMBERS failed: ${err}", ORACLE_REF) }
+    if s2.len() != s3.len() || s2.len() != 3u64 {
+        return interop.CaseResult.divergence(id, "SMEMBERS RESP2(${s2.len()}) != RESP3(${s3.len()})", ORACLE_REF)
+    }
+    let z2 = c2.zrange_with_scores("z:1", 0i64, -1i64) catch { err => return interop.CaseResult.divergence(id, "RESP2 ZRANGE failed: ${err}", ORACLE_REF) }
+    let z3 = c3.zrange_with_scores("z:1", 0i64, -1i64) catch { err => return interop.CaseResult.divergence(id, "RESP3 ZRANGE failed: ${err}", ORACLE_REF) }
+    if z2.len() != z3.len() || z2.len() != 3u64 {
+        return interop.CaseResult.divergence(id, "ZRANGE WITHSCORES RESP2(${z2.len()}) != RESP3(${z3.len()})", ORACLE_REF)
+    }
+    for i in 0u64..3u64 {
+        if z2[i].member != z3[i].member {
+            return interop.CaseResult.divergence(id, "ZRANGE[${i}] member RESP2='${z2[i].member}' != RESP3='${z3[i].member}'", ORACLE_REF)
+        }
+    }
+    interop.CaseResult.pass(id, "HGETALL, SMEMBERS, and ZRANGE WITHSCORES returned identical typed results on RESP2 and RESP3", ORACLE_REF)
+}
+
+priv fn case_pubsub_resp3_push(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "pubsub-resp3-push-inbox"
+    let sub = match connect_redis(host, port, .Resp3, 0u32, "blood-sub") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer sub.close()
+    let pub_cli = match connect_redis(host, port, .Resp3, 0u32, "blood-pub") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer pub_cli.close()
+
+    let confirms = sub.subscribe(["blood:ch1"]) catch {
+        err => return interop.CaseResult.divergence(id, "SUBSCRIBE failed: ${err}", ORACLE_REF),
+    }
+    if confirms.len() != 1u64 {
+        return interop.CaseResult.divergence(id, "SUBSCRIBE returned ${confirms.len()} confirmations, want 1", ORACLE_REF)
+    }
+    let receivers = pub_cli.publish("blood:ch1", "hello-pubsub-payload") catch {
+        err => return interop.CaseResult.divergence(id, "PUBLISH failed: ${err}", ORACLE_REF),
+    }
+    if receivers != 1i64 {
+        return interop.CaseResult.divergence(id, "PUBLISH reported ${receivers} receivers, want 1", ORACLE_REF)
+    }
+    let push = sub.next_push() catch {
+        err => return interop.CaseResult.divergence(id, "next_push failed: ${err}", ORACLE_REF),
+    }
+    if push.len() != 3u64 {
+        return interop.CaseResult.divergence(id, "push frame had ${push.len()} items, want 3", ORACLE_REF)
+    }
+    let kind = push[0u64].clone().into_str() catch {
+        err => return interop.CaseResult.divergence(id, "push[0] not str: ${err}", ORACLE_REF),
+    }
+    let ch = push[1u64].clone().into_str() catch {
+        err => return interop.CaseResult.divergence(id, "push[1] not str: ${err}", ORACLE_REF),
+    }
+    let body = push[2u64].clone().into_str() catch {
+        err => return interop.CaseResult.divergence(id, "push[2] not str: ${err}", ORACLE_REF),
+    }
+    if kind != "message" || ch != "blood:ch1" || body != "hello-pubsub-payload" {
+        return interop.CaseResult.divergence(id, "push payload mismatch: (${kind}, ${ch}, ${body})", ORACLE_REF)
+    }
+    let unsub = sub.unsubscribe(["blood:ch1"]) catch {
+        err => return interop.CaseResult.divergence(id, "UNSUBSCRIBE failed: ${err}", ORACLE_REF),
+    }
+    if unsub.len() != 1u64 {
+        return interop.CaseResult.divergence(id, "UNSUBSCRIBE returned ${unsub.len()} confirmations, want 1", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "RESP3 SUBSCRIBE, PUBLISH(1), next_push delivery, and UNSUBSCRIBE verified", ORACLE_REF)
+}
+
+priv fn case_scan_pagination(host: str, port: u16) -> interop.CaseResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let id = "scan-cursor-pagination"
+    let c = match connect_redis(host, port, .Resp3, 0u32, "blood-scan") {
+        .Ok(cli) => cli,
+        .Err(e) => return interop.CaseResult.divergence(id, e, ORACLE_REF),
+    }
+    defer c.close()
+
+    let p = redis.Pipeline.with_capacity(4096u64)
+    for i in 0u64..60u64 {
+        p.set("scan:item:${i}", "${i}")
+    }
+    c.exec_pipeline_ok(move p) catch {
+        err => return interop.CaseResult.divergence(id, "seed pipeline failed: ${err}", ORACLE_REF),
+    }
+
+    let seen: Map<str, bool> = Map.new()
+    let cursor: u64 = 0u64
+    let pages: u64 = 0u64
+    loop {
+        let res = c.scan(cursor, .Some("scan:item:*"), .Some(10u64)) catch {
+            err => return interop.CaseResult.divergence(id, "SCAN cursor=${cursor} failed: ${err}", ORACLE_REF),
+        }
+        pages += 1u64
+        for k in move res.keys {
+            seen.insert(move k, true)
+        }
+        cursor = res.cursor
+        if cursor == 0u64 || pages > 200u64 {
+            break
+        }
+    }
+    if cursor != 0u64 || seen.len() != 60u64 {
+        return interop.CaseResult.divergence(id, "SCAN returned ${seen.len()} unique keys in ${pages} pages (want 60, final cursor=${cursor})", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "SCAN MATCH scan:item:* COUNT 10 paginated all 60 keys across ${pages} pages", ORACLE_REF)
+}
+
+/// Runs the live Redis 7.4+ conformance suite against a real `redis-server` at `host:port`.
+pub fn run_redis_suite(host: str, port: u16, meta: interop.SuiteMeta) -> interop.SuiteReport
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let cases: Vec<interop.CaseResult> = [
+        case_resp3_handshake(host, port),
+        case_resp2_handshake_db(host, port),
+        case_strings_binary_numeric(host, port),
+        case_collections_resp3(host, port),
+        case_pipeline_large_and_tape(host, port),
+        case_transactions_watch(host, port),
+        case_lua_resp3_and_error_recovery(host, port),
+        case_resp2_resp3_typed_parity(host, port),
+        case_pubsub_resp3_push(host, port),
+        case_scan_pagination(host, port),
+    ]
+    interop.SuiteReport.from_cases(meta, move cases)
+}

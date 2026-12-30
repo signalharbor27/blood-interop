@@ -3,7 +3,7 @@
 Package {
     name: "bench_vs"
     src: "."
-    caps: [.Clock, .Fs]
+    caps: [.Clock, .Fs, .Scheduler]
     deps: [
         Dep { name: "md", source: .Blood, caps: [] }
         Dep { name: "md_interop", caps: [] }

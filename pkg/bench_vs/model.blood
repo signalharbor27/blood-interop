@@ -330,6 +330,10 @@ priv fn fmt_throughput(workload: str, input_bytes: u64, ns: u64) -> str {
         let rpcs_per_sec: u64 = 1_600_000_000_000u64 / ns
         return "${rpcs_per_sec} RPC/s"
     }
+    if workload == "http1-keepalive-4000" {
+        let rps: u64 = 4_000_000_000_000u64 / ns
+        return "${rps} req/s"
+    }
     if workload == "parquet-64k-filter-sum" {
         let qps: u64 = 1_000_000_000u64 / ns
         return "${qps} q/s"

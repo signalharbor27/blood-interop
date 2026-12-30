@@ -1,0 +1,71 @@
+/// Unit tests verifying `redis.Decoder` exhaustive chunk-split equivalence (every split width
+/// 1..=32 bytes) and bounded `Limits` enforcement across RESP3 wire frames.
+namespace redis_interop
+
+test "resp3 incremental chunk-split equivalence" {
+    let sample = redis.Value.Array([
+        redis.Value.SimpleString("OK"),
+        redis.Value.Int(-9223372036854775807i64),
+        redis.Value.Bulk([0x00u8, 0x0du8, 0x0au8, 0xffu8]),
+        redis.Value.Bool(true),
+        redis.Value.Null,
+        redis.Value.Map([
+            redis.MapEntry { key: redis.Value.Bulk(std.bytes.of_str("k")), value: redis.Value.Double(3.5f64) },
+        ]),
+    ])
+    let wire = std.bytes.Bytes.new()
+    let enc_res: Result<(), redis.Error> = try { redis.encode_value(mut wire, sample, .Resp3)?; .Ok(()) } catch { err => .Err(err) }
+    assert enc_res is .Ok(())
+    let raw = wire.view_of()
+
+    // Exhaustive: every chunk split width 1..=32 must decode the exact same Value as one-shot.
+    for step in 1u64..33u64 {
+        let dec = redis.Decoder.new()
+        let at: u64 = 0u64
+        let decoded: Option<redis.Value> = .None
+        while at < raw.len() {
+            let end = if at + step > raw.len() { raw.len() } else { at + step }
+            let pos: u64 = 0u64
+            let chunk = raw[at..end]
+            let step_res: Result<Option<redis.Value>, redis.Error> = try {
+                .Ok(dec.decode_value(chunk, mut pos)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move step_res {
+                .Ok(.Some(v)) => {
+                    decoded = .Some(move v)
+                    break
+                }
+                .Ok(.None) => { assert pos == chunk.len() }
+                .Err(_) => { assert false }
+            }
+            at = end
+        }
+        match move decoded {
+            .Some(v) => { assert v == sample }
+            .None => { assert false }
+        }
+    }
+}
+
+test "resp3 decoder rejects malformed and oversized frames" {
+    let lim = redis.Limits { max_depth: 4u64, max_bulk_len: 16u64, max_line_len: 32u64 }
+    let d1 = redis.Decoder.with_limits(lim)
+    let p1: u64 = 0u64
+    let r1: Result<Option<redis.Value>, redis.Error> = try {
+        .Ok(d1.decode_value(std.bytes.of_str("$32\r\nabc").view_of(), mut p1)?)
+    } catch {
+        err => .Err(err),
+    }
+    assert r1 is .Err(.Protocol(.MaxBulkLenExceeded))
+
+    let d2 = redis.Decoder.with_limits(lim)
+    let p2: u64 = 0u64
+    let r2: Result<Option<redis.Value>, redis.Error> = try {
+        .Ok(d2.decode_value(std.bytes.of_str("+OK\n").view_of(), mut p2)?)
+    } catch {
+        err => .Err(err),
+    }
+    assert r2 is .Err(.Protocol(.InvalidLineEnding))
+}

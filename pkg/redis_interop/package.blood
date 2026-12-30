@@ -1,0 +1,13 @@
+/// Live Redis 7.4+ external-oracle conformance suite exercising Blood's `pkg/redis`
+/// (RESP2/RESP3 handshakes, data types, >16 KiB interleaved pipelines + `RespTape`,
+/// transactions, Lua RESP3 types, Pub/Sub push inbox, and SCAN pagination).
+Package {
+    name: "redis_interop"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "interop" }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

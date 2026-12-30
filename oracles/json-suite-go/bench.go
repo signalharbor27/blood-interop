@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"runtime"
+	"sync"
 
 	"blood-interop/oracles/benchutil"
 )
@@ -145,5 +147,47 @@ func runGoJSONBench(path string) error {
 	if err != nil {
 		return err
 	}
-	return benchutil.EmitJSON([]benchutil.Row{domRow, typedRow})
+	runtime.GOMAXPROCS(8)
+	parRow, err := benchutil.RunTimed(
+		"par8-json-typed-128",
+		"go-encoding-json-par8",
+		"Go (8 goroutines)",
+		uint64(len(raw)*128),
+		"8-core goroutines x 16 typed json.Unmarshal (128 docs/batch)",
+		3,
+		func() (uint64, uint64, error) {
+			var partials [8]uint64
+			var errs [8]error
+			var wg sync.WaitGroup
+			wg.Add(8)
+			for w := 0; w < 8; w++ {
+				go func(wid int) {
+					defer wg.Done()
+					var acc uint64
+					for k := 0; k < 16; k++ {
+						var cfg benchConfig
+						if err := json.Unmarshal(raw, &cfg); err != nil {
+							errs[wid] = err
+							return
+						}
+						acc += typedJsonChecksum(&cfg)
+					}
+					partials[wid] = acc
+				}(w)
+			}
+			wg.Wait()
+			var sum uint64
+			for w := 0; w < 8; w++ {
+				if errs[w] != nil {
+					return 0, 0, errs[w]
+				}
+				sum += partials[w]
+			}
+			return uint64(len(raw) * 128), sum, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return benchutil.EmitJSON([]benchutil.Row{domRow, typedRow, parRow})
 }

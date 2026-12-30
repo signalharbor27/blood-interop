@@ -127,6 +127,97 @@ pub fn run_grpc_serve_bench(args: Args) -> u8
     0u8
 }
 
+priv fn http1_bench_body_256() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        out.push(((i * 37u64 + 11u64) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn fmt_u64_hex16_lower(v: u64) -> str {
+    let raw: [u8; 8] = [
+        ((v >> 56u64) & 0xffu64).to_u8(),
+        ((v >> 48u64) & 0xffu64).to_u8(),
+        ((v >> 40u64) & 0xffu64).to_u8(),
+        ((v >> 32u64) & 0xffu64).to_u8(),
+        ((v >> 24u64) & 0xffu64).to_u8(),
+        ((v >> 16u64) & 0xffu64).to_u8(),
+        ((v >> 8u64) & 0xffu64).to_u8(),
+        (v & 0xffu64).to_u8(),
+    ]
+    std.enc.hex_str(raw)
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+priv layer BenchHttp1Exchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/bench", 1u32)?
+        b.add(http.Method.Get, "/echo", 2u32)?
+        b.add(http.Method.Post, "/echo", 3u32)?
+        b.add(http.Method.Put, "/echo", 4u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = req.route_id()
+        if rid == 1u32 {
+            return http.Outcome.Reply(http.Response.bytes(200u16, http1_bench_body_256()))
+        }
+        let m = method_name(req.method())
+        let body = req.body_bytes()
+        let ck = bench_vs.fnv1a64(body)
+        let hex = fmt_u64_hex16_lower(ck)
+        http.Outcome.Reply(http.Response.text(200u16, "${m}|/echo|${body.len()}|${hex}"))
+    }
+}
+
+/// Runs Blood's native non-blocking `http.BoundServer` on `127.0.0.1:0`, emits `READY <port> blood-<ver>`,
+/// and serves `/bench` (256B keep-alive shootout) and `/echo` (RFC 9112 framing differential).
+pub fn run_http1_serve_bench(args: Args) -> u8
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 0u16 }) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: http1 bind failed: ${err}")
+            return 2u8
+        }
+    }
+    defer handle.release()
+    std.sys.Stdio.write_out("READY ${srv.port()} blood-${args.blood_version}\n") catch {
+        err => {
+            srv.close()
+            fail err
+        }
+    }
+    provide { BenchHttp1Exchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        srv.run() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: http1 server I/O failure")
+                return 2u8
+            }
+            rc => {
+                std.sys.Stdio.eprintln("error: http1 route conflict: ${rc}")
+                return 2u8
+            }
+        }
+    }
+    0u8
+}
+
 priv fn exec_h2spec_shard(h2spec_bin: str, port: u16, sections: str) -> Result<OracleClientPayload, str>
     needs { std.sys.Process }
 {
@@ -268,5 +359,143 @@ pub fn exec_spanner(args: Args) -> Result<interop.SuiteReport, str>
     }
     .Ok(provide { http.LiteralLookup, tls.Disabled } {
         spanner_interop.run_spanner_suite("127.0.0.1", banner.port, meta)
+    })
+}
+
+/// Runs the 3-way RFC 9112 HTTP/1.1 framing & anti-smuggling differential suite comparing
+/// Blood `http.BoundServer` against Go `net/http` and Rust `hyper 1.13`.
+pub fn exec_http1_framing(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let b_cmd = std.sys.command(args.self_bin)
+    b_cmd.args.push("http1-serve-bench")
+    b_cmd.args.push("--blood-version")
+    b_cmd.args.push(args.blood_version.clone())
+    let b_child = std.sys.spawn_io(b_cmd, std.sys.SpawnOptions.piped()) catch {
+        err => return .Err("failed to spawn Blood HTTP/1.1 server: ${err}"),
+    }
+    defer std.sys.IoChild.abort(move b_child)
+    let .Some(b_ready) = wait_for_ready(mut b_child) else {
+        return .Err("Blood HTTP/1.1 server did not emit READY")
+    }
+
+    let g_cmd = std.sys.command(args.http1_bin)
+    g_cmd.args.push("--serve")
+    g_cmd.args.push("--addr")
+    g_cmd.args.push("127.0.0.1:0")
+    let g_child = std.sys.spawn_io(g_cmd, std.sys.SpawnOptions.piped()) catch {
+        err => return .Err("failed to spawn Go HTTP/1.1 oracle: ${err}"),
+    }
+    defer std.sys.IoChild.abort(move g_child)
+    let .Some(g_ready) = wait_for_ready(mut g_child) else {
+        return .Err("Go HTTP/1.1 oracle did not emit READY")
+    }
+
+    let r_cmd = std.sys.command(args.tonic_bin)
+    r_cmd.args.push("--http1-serve")
+    r_cmd.args.push("--addr")
+    r_cmd.args.push("127.0.0.1:0")
+    let r_child = std.sys.spawn_io(r_cmd, std.sys.SpawnOptions.piped()) catch {
+        err => return .Err("failed to spawn Rust hyper HTTP/1.1 oracle: ${err}"),
+    }
+    defer std.sys.IoChild.abort(move r_child)
+    let .Some(r_ready) = wait_for_ready(mut r_child) else {
+        return .Err("Rust hyper HTTP/1.1 oracle did not emit READY")
+    }
+
+    let d_cmd = std.sys.command(args.http1_bin)
+    d_cmd.args.push("--diff-framing")
+    d_cmd.args.push("--blood-target")
+    d_cmd.args.push("127.0.0.1:${b_ready.port}")
+    d_cmd.args.push("--go-target")
+    d_cmd.args.push("127.0.0.1:${g_ready.port}")
+    d_cmd.args.push("--rust-target")
+    d_cmd.args.push("127.0.0.1:${r_ready.port}")
+    d_cmd.timeout_ns = 30_000_000_000u64
+    let out = std.sys.Process.run(d_cmd) catch {
+        std.sys.IoError { .. } => return .Err("http1-oracle --diff-framing I/O failed"),
+        std.sys.Nonzero { .. } => return .Err("http1-oracle --diff-framing exited nonzero"),
+    }
+    decode_oracle_payload_report(
+        out.stdout,
+        ReportSpec {
+            suite: "http1-rfc9112-framing",
+            oracle_name: "go-net-http+rust-hyper",
+            blood_version: args.blood_version.clone(),
+        },
+    )
+}
+
+priv fn wait_for_tcp_port(port: u16) -> bool
+    needs { std.sys.Clock, std.sys.Net }
+{
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 })
+    for _ in 0u64..100u64 {
+        let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move conn_res {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return true
+            }
+            .Err(_) => (),
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+/// Spawns an ephemeral local `redis-server` (in-memory, no persistence) and runs Blood's
+/// `pkg/redis` live RESP2/RESP3 conformance suite against it.
+pub fn exec_redis(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process }
+{
+    let exists = std.sys.Fs.exists(args.redis_bin) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .Err("redis-server binary not found at '${args.redis_bin}'")
+    }
+    let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 }) catch {
+        err => return .Err("ephemeral port probe failed: ${err}"),
+    }
+    let port = std.sys.Net.local_port(probe) catch {
+        err => {
+            std.sys.Net.close_quiet(move probe)
+            return .Err("ephemeral local_port failed: ${err}")
+        }
+    }
+    std.sys.Net.close_quiet(move probe)
+
+    let cmd = std.sys.command(args.redis_bin)
+    cmd.args.push("--bind")
+    cmd.args.push("127.0.0.1")
+    cmd.args.push("--port")
+    cmd.args.push("${port}")
+    cmd.args.push("--save")
+    cmd.args.push("")
+    cmd.args.push("--appendonly")
+    cmd.args.push("no")
+    cmd.args.push("--loglevel")
+    cmd.args.push("warning")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        err => return .Err("failed to spawn redis-server: ${err}"),
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    if !wait_for_tcp_port(port) {
+        return .Err("redis-server on 127.0.0.1:${port} did not become ready within 2s")
+    }
+    let meta = interop.SuiteMeta {
+        suite: "redis-resp2-resp3",
+        blood_version: args.blood_version.clone(),
+        oracle_name: "redis-server",
+        oracle_version: "7.4.12",
+    }
+    .Ok(provide { tls.Disabled } {
+        redis_interop.run_redis_suite("127.0.0.1", port, meta)
     })
 }

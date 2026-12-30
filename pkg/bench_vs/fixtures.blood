@@ -160,6 +160,47 @@ pub fn build_analytics_64k_parquet() -> Result<Vec<u8>, str> {
     .Ok(move out)
 }
 
+/// Builds a deterministic 256-line corpus of realistic HTTP/HTTPS/WS/API/CDN/IPv6 URLs
+/// whose `(scheme, host, port, path, query, fragment)` match identically between WHATWG
+/// `std.url.parse` and RFC 3986 `net/url.Parse`.
+pub fn build_urls_256() -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..256u64 {
+        let scheme = match i & 3u64 {
+            0u64 => "https",
+            1u64 => "http",
+            2u64 => "wss",
+            _ => "https",
+        }
+        let host = match (i / 4u64) & 3u64 {
+            0u64 => "api.example.com",
+            1u64 => "cdn-${i}.assets.example.org",
+            2u64 => "127.0.0.1",
+            _ => "[2001:db8::1]",
+        }
+        let port_part = match (i / 16u64) & 3u64 {
+            0u64 => "",
+            1u64 => ":8443",
+            2u64 => ":9090",
+            _ => ":3000",
+        }
+        let query_part = if (i & 1u64) == 0u64 {
+            "?page=${i}&limit=50&sort=created_at&tag=v${i}"
+        } else {
+            ""
+        }
+        let frag_part = if (i % 3u64) == 0u64 {
+            "#section-${i}"
+        } else {
+            ""
+        }
+        out.push_str("${scheme}://${host}${port_part}/v1/projects/team-${i}/items/item-${i}.json${query_part}${frag_part}\n")
+    }
+    out.to_str() catch {
+        err => "fixture-utf8-error: ${err}",
+    }
+}
+
 /// Writes all shared benchmark fixture files into `dir` (creating `dir` if needed).
 pub fn write_fixtures(dir: str)
     needs { std.sys.Fs }
@@ -171,6 +212,7 @@ pub fn write_fixtures(dir: str)
     std.sys.write_text("${dir}/payload-8k.json", build_payload_8k_json())?
     std.sys.write_text("${dir}/payload-3k.toml", build_payload_3k_toml())?
     std.sys.write_text("${dir}/payload-4k.yaml", build_payload_4k_yaml())?
+    std.sys.write_text("${dir}/urls-256.txt", build_urls_256())?
     if build_analytics_64k_parquet() is .Ok(pq_bytes) {
         std.sys.Fs.write("${dir}/analytics-64k.parquet", pq_bytes)?
     }

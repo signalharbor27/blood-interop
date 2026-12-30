@@ -1,0 +1,93 @@
+/// Pure-Blood multi-core parallel scaling head-to-head workloads using `std.tasks.par_map`
+/// across 8 worker chunks (`par8-json-typed-128`, `par8-zstd-64k-64`).
+namespace bench_vs
+
+pub fn bench_par8_json_typed(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let shared: Vec<Vec<u8>> = Vec.with_capacity(8u64)
+    for _ in 0u64..8u64 {
+        let copy: Vec<u8> = Vec.with_capacity(raw.len())
+        for b in raw {
+            copy.push(b)
+        }
+        shared.push(move copy)
+    }
+    let total_bytes: u64 = raw.len() * 128u64
+    let t = BenchTimer.start(
+        "par8-json-typed-128",
+        "blood-std-json-par8",
+        total_bytes,
+        "8-core std.tasks.par_map x 16 @derive(std.Json) parses (128 docs/batch)",
+        20_000u64,
+    )
+    while t.step() {
+        let partial: Vec<u64> = std.tasks.par_map<Vec<u8>, u64>(shared.view_of(), |buf| {
+            let acc: u64 = 0u64
+            let slice = buf.view_of()
+            for _ in 0u64..16u64 {
+                if (try std.json.decode_bytes<BenchConfig>(slice)) is .Ok(cfg) {
+                    acc = acc.wrapping_add(typed_json_checksum(cfg))
+                }
+            }
+            acc
+        })
+        let sum_ck: u64 = 0u64
+        for c in partial {
+            sum_ck = sum_ck.wrapping_add(c)
+        }
+        t.record(total_bytes, sum_ck)
+    }
+    t.finish()
+}
+
+pub fn bench_par8_zstd_64k(data: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let shared: Vec<Vec<u8>> = Vec.with_capacity(8u64)
+    for _ in 0u64..8u64 {
+        let copy: Vec<u8> = Vec.with_capacity(data.len())
+        for b in data {
+            copy.push(b)
+        }
+        shared.push(move copy)
+    }
+    let total_bytes: u64 = data.len() * 64u64
+    let t = BenchTimer.start(
+        "par8-zstd-64k-64",
+        "blood-std-zstd-par8",
+        total_bytes,
+        "8-core std.tasks.par_map x 8 64KiB Zstd roundtrips (per-worker scratch)",
+        10_000u64,
+    )
+    while t.step() {
+        let partial: Vec<(u64, u64)> = std.tasks.par_map<Vec<u8>, (u64, u64)>(shared.view_of(), |src_vec| {
+            let src = src_vec.view_of()
+            let max_out: u64 = src.len() + 1024u64
+            let csc = std.compress.zstd.CompressScratch.new()
+            let dsc = std.compress.zstd.DecompressScratch.new()
+            let comp: Vec<u8> = Vec.with_capacity(max_out)
+            let dec: Vec<u8> = Vec.with_capacity(max_out)
+            let out_sum: u64 = 0u64
+            let ck_sum: u64 = 0u64
+            for _ in 0u64..8u64 {
+                comp.clear()
+                dec.clear()
+                let _ = std.compress.zstd.compress_with_scratch_into(src, mut csc, mut comp)
+                if (try std.compress.zstd.decompress_with_scratch_into(comp.view_of(), max_out, mut dsc, mut dec)) is .Ok(_) {
+                    out_sum = out_sum.wrapping_add(comp.len())
+                    ck_sum = ck_sum.wrapping_add(fnv1a64(dec.view_of()))
+                }
+            }
+            (out_sum, ck_sum)
+        })
+        let total_out: u64 = 0u64
+        let total_ck: u64 = 0u64
+        for (ob, ck) in partial {
+            total_out = total_out.wrapping_add(ob)
+            total_ck = total_ck.wrapping_add(ck)
+        }
+        t.record(total_out, total_ck)
+    }
+    t.finish()
+}

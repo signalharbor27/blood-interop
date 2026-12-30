@@ -220,8 +220,13 @@ priv fn run_corrupt_trial(mut w: CompressOracle, mut t: std.Tape) -> Option<inte
         mutant[pos] = mutant[pos] ^ mask
     } else {
         let extra = t.uint_span(1u64, 8u64)
-        for _ in 0u64..extra {
-            mutant.push(t.pick(256u64).to_u8())
+        for j in 0u64..extra {
+            let b = t.pick(256u64).to_u8()
+            // GNU gzip (`gzip -dc`, `rg -z`, and Blood `std.compress.gzip`) allows trailing 0x00
+            // tape padding after a valid member, whereas flate2 MultiGzDecoder rejects it.
+            // Ensure trailing-garbage mutants for gzip start with a non-zero byte.
+            let byte = if codec == "gzip" && j == 0u64 && b == 0u8 { 1u8 } else { b }
+            mutant.push(byte)
         }
     }
 
@@ -351,7 +356,24 @@ priv fn case_negative_bounds(mut w: CompressOracle) -> interop.CaseResult {
             return interop.CaseResult.divergence(id, "${codec} accepted 3-byte truncated garbage", ORACLE_REF)
         }
     }
-    interop.CaseResult.pass(id, "all 4 framed codecs enforced max_out=256 bomb guard and rejected truncated headers", ORACLE_REF)
+    // Verify GNU gzip trailing zero-padding acceptance vs non-zero trailing garbage rejection.
+    let sample = std.bytes.of_str("hello blood gzip trailing-zero check")
+    let gz = std.compress.gzip.compress(sample.view_of())
+    let gz_zero = gz.clone()
+    gz_zero.push(0u8)
+    gz_zero.push(0u8)
+    match blood_decompress("gzip", gz_zero.view_of(), 1024u64) {
+        .Ok(dec) => if !std.bytes.eq(dec.view_of(), sample.view_of()) {
+            return interop.CaseResult.divergence(id, "gzip trailing zero-padding decoded wrong bytes", ORACLE_REF)
+        },
+        .Err(e) => return interop.CaseResult.divergence(id, "gzip rejected GNU-valid trailing zero padding: ${e}", ORACLE_REF),
+    }
+    let gz_bad = gz.clone()
+    gz_bad.push(1u8)
+    if blood_decompress("gzip", gz_bad.view_of(), 1024u64) is .Ok(_) {
+        return interop.CaseResult.divergence(id, "gzip accepted non-zero trailing garbage byte", ORACLE_REF)
+    }
+    interop.CaseResult.pass(id, "all 4 framed codecs enforced max_out=256 bomb guard, rejected truncated headers, and verified gzip trailing-zero vs non-zero garbage", ORACLE_REF)
 }
 
 /// Runs the full C-reference compression interop & differential fuzzing suite.

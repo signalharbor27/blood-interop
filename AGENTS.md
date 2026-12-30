@@ -13,11 +13,12 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 | `pkg/{toml,md,yaml,json,url}_interop/` | Pure conformance adapters, `benches.blood`, and `pkg/verify` reuse/non-trap proofs for TOML, CommonMark, YAML, JSON, and WHATWG URL | `caps: []` |
 | `pkg/compress_interop/` | Bidirectional & adversarial-mutant `std.Tape` fuzzer (`zstd`, `gzip`, `lz4`, `xz`) vs C reference codecs | `Process`, `Scheduler` |
 | `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC conformance, pruning matrix, parallel `std.Tape` fuzzers (`parquet_diff_fuzz.blood`, `arrow_diff_fuzz.blood`), `--replay`, `OracleWorkerProtocolModel`, `ShrinkColdConfirmModel` | `Process` (pure core `caps: []`) |
-| `pkg/bench_vs/` | `BenchTimer`, deterministic shared fixtures, FNV-1a/DOM/typed/columnar checksums, CV noise flagger, footprint & report renderer | `Clock`, `Fs` |
+| `pkg/redis_interop/` | Live Redis 7.4+ RESP2/RESP3 conformance suite (10 cases) + exhaustive chunk-split `Decoder` unit tests | `Clock`, `Fs`, `Net`, `Random` |
+| `pkg/bench_vs/` | `BenchTimer`, deterministic shared fixtures, FNV-1a/DOM/typed/columnar/parallel (`par8`) workloads, CV noise flagger, footprint & report renderer | `Clock`, `Fs`, `Scheduler` |
 | `apps/blood-interop/` | CLI (`main.blood`, `bench_cli.blood`), modular runners (`runners.blood`, `suites_net.blood`, `suites_data.blood` with `--only`), NDJSON workers (`workers.blood`) | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `oracles/benchutil/` | Shared Go timing, RSS, FNV-1a, and `Row` JSON library | Go 1.26+ |
-| `oracles/*-go/` | 7 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.26+ |
-| `oracles/*-rs/` | 3 pinned Rust `--locked` oracles (`grpc-tonic-rs`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.88+ |
+| `oracles/*-go/` | 8 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.26+ |
+| `oracles/*-rs/` | 3 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.88+ |
 | `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (`ONLY=`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
 | `docs/ADDING_A_TARGET.md` | Plug-in guide for adding a conformance suite or head-to-head benchmark | docs |
 

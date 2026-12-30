@@ -4,14 +4,18 @@ namespace blood_interop
 /// `blood-interop <all|grpc|grpc-server|h2spec|spanner|parquet|arrow> [flags...]`
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, spanner, toml, md, yaml, json, url, compress, parquet, or arrow)")
+    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, http1-framing, redis, spanner, toml, md, yaml, json, url, compress, parquet, or arrow)")
     pub suite: str,
     @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external gRPC oracle binary")
     pub server_bin: str,
-    @cli.Command(long: "tonic-bin", default: "./target/grpc-tonic-rs", help: "Path to Rust tonic gRPC oracle binary (used by `all`)")
+    @cli.Command(long: "tonic-bin", default: "./target/grpc-tonic-rs", help: "Path to Rust tonic gRPC/HTTP1 oracle binary")
     pub tonic_bin: str,
     @cli.Command(long: "h2spec-bin", default: "./target/h2spec-oracle", help: "Path to external h2spec oracle binary")
     pub h2spec_bin: str,
+    @cli.Command(long: "http1-bin", default: "./target/http1-oracle", help: "Path to external Go HTTP/1.1 framing & benchmark oracle binary")
+    pub http1_bin: str,
+    @cli.Command(long: "redis-bin", default: "/usr/bin/redis-server", help: "Path to external redis-server binary for live Redis suite")
+    pub redis_bin: str,
     @cli.Command(long: "toml-test-bin", default: "./target/toml-test-oracle", help: "Path to external toml-test v2 oracle binary")
     pub toml_test_bin: str,
     @cli.Command(long: "commonmark-bin", default: "./target/commonmark-oracle", help: "Path to external CommonMark 0.31.2 oracle binary")
@@ -115,6 +119,9 @@ pub fn main() -> u8
             "grpc" => finish_suite(args, exec_grpc(args.server_bin, args.oracle_name, args.blood_version))?,
             "grpc-server" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_grpc_server(args))? },
             "grpc-serve-bench" => run_grpc_serve_bench(args)?,
+            "http1-serve-bench" => run_http1_serve_bench(args)?,
+            "http1-framing" => finish_suite(args, exec_http1_framing(args))?,
+            "redis" => finish_suite(args, exec_redis(args))?,
             "h2spec" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_h2spec(args))? },
             "spanner" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_spanner(args))? },
             "toml" => finish_suite(args, exec_toml(args))?,
@@ -131,7 +138,7 @@ pub fn main() -> u8
             "parquet" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_parquet_or_arrow(args, false))? },
             "arrow" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_parquet_or_arrow(args, true))? },
             "bench-fixtures" => run_bench_fixtures(args)?,
-            "bench-blood" => run_bench_blood(args)?,
+            "bench-blood" => provide { std.tasks.PoolTasks } { run_bench_blood(args)? },
             "bench-grpc-blood" => run_bench_grpc_blood(args)?,
             "bench-footprint" => run_bench_footprint()?,
             "bench-report" => run_bench_report(args)?,

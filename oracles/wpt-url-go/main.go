@@ -310,10 +310,16 @@ func truncate(s string, max int) string {
 }
 
 func main() {
+	benchPath := flag.String("bench", "", "path to newline-delimited URL corpus to benchmark with net/url.Parse")
 	decoder := flag.String("decoder", "", "path to Blood CLI binary")
 	decoderArg := flag.String("decoder-arg", "url-worker", "subcommand passed to Blood CLI")
 	workers := flag.Int("workers", 4, "number of persistent worker processes")
 	flag.Parse()
+
+	if *benchPath != "" {
+		runGoURLBenchCLI(*benchPath)
+		return
+	}
 
 	if *decoder == "" {
 		fmt.Fprintln(os.Stderr, "error: --decoder is required")

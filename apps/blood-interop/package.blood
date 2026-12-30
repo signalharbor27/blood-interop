@@ -20,6 +20,7 @@ Package {
         Dep { name: "url_interop", caps: [] }
         Dep { name: "compress_interop", caps: [.Process, .Scheduler] }
         Dep { name: "parquet_interop", caps: [.Process, .Scheduler] }
-        Dep { name: "bench_vs", caps: [.Clock, .Fs] }
+        Dep { name: "redis_interop", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bench_vs", caps: [.Clock, .Fs, .Scheduler] }
     ]
 }

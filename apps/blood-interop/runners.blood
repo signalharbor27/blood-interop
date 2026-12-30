@@ -100,6 +100,9 @@ pub fn run_all(args: Args) -> u8
     let has_spanner = only_matches(only, "spanner") && (std.sys.Fs.exists(args.spanner_bin) catch {
         std.sys.IoError { .. } => false,
     })
+    let has_redis = only_matches(only, "redis") && (std.sys.Fs.exists(args.redis_bin) catch {
+        std.sys.IoError { .. } => false,
+    })
     let suites: Vec<interop.SuiteReport> = scope {
         let t_go: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
             if !only_matches(only, "grpc") { no_report() } else {
@@ -123,6 +126,18 @@ pub fn run_all(args: Args) -> u8
             if !only_matches(only, "h2spec") { no_report() } else {
                 let t0 = std.perf.now_ns()
                 timed_report(exec_h2spec(args), "http2-h2spec", "h2spec", args.blood_version, t0)
+            }
+        }
+        let t_h1: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "http1-framing") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_http1_framing(args), "http1-rfc9112-framing", "go-net-http+rust-hyper", args.blood_version, t0)
+            }
+        }
+        let t_redis: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !has_redis { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_redis(args), "redis-resp2-resp3", "redis-server", args.blood_version, t0)
             }
         }
         let t_toml: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
@@ -180,11 +195,13 @@ pub fn run_all(args: Args) -> u8
             .None
         }
         let out: Vec<interop.SuiteReport> = []
-        let joined: [Option<interop.SuiteReport>; 13] = [
+        let joined: [Option<interop.SuiteReport>; 15] = [
             std.tasks.Task.join_ok(move t_go),
             std.tasks.Task.join_ok(move t_tonic),
             std.tasks.Task.join_ok(move t_srv),
             std.tasks.Task.join_ok(move t_h2),
+            std.tasks.Task.join_ok(move t_h1),
+            std.tasks.Task.join_ok(move t_redis),
             move spanner_rep,
             std.tasks.Task.join_ok(move t_toml),
             std.tasks.Task.join_ok(move t_md),

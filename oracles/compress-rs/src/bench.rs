@@ -404,6 +404,131 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
         },
     ));
 
+    // 7. 8-core parallel typed JSON decode (persistent 8-thread Barrier pool x 16 docs = 128/batch)
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let start_b = Arc::new(Barrier::new(9));
+        let end_b = Arc::new(Barrier::new(9));
+        let stop = Arc::new(AtomicBool::new(false));
+        let partials: Arc<[AtomicU64; 8]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let shared_json: Arc<[u8]> = Arc::from(json_bytes.as_slice());
+        let mut workers = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let sb = start_b.clone();
+            let eb = end_b.clone();
+            let st = stop.clone();
+            let ps = partials.clone();
+            let jb = shared_json.clone();
+            workers.push(std::thread::spawn(move || loop {
+                sb.wait();
+                if st.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut acc: u64 = 0;
+                for _ in 0..16 {
+                    let cfg: BenchConfig = serde_json::from_slice(&jb).expect("json par8");
+                    acc = acc.wrapping_add(typed_json_checksum(&cfg));
+                }
+                ps[tid].store(acc, Ordering::Relaxed);
+                eb.wait();
+            }));
+        }
+        rows.push(run_timed(
+            "par8-json-typed-128",
+            "rust-serde_json-par8",
+            "Rust (8-thread pool)",
+            (json_bytes.len() * 128) as u64,
+            "8-core persistent Barrier pool x 16 serde_json derive parses (128 docs/batch)",
+            || {
+                start_b.wait();
+                end_b.wait();
+                let mut sum_ck: u64 = 0;
+                for p in partials.iter() {
+                    sum_ck = sum_ck.wrapping_add(p.load(Ordering::Relaxed));
+                }
+                ((json_bytes.len() * 128) as u64, sum_ck)
+            },
+        ));
+        stop.store(true, Ordering::Release);
+        start_b.wait();
+        for w in workers {
+            w.join().unwrap();
+        }
+    }
+
+    // 8. 8-core parallel C libzstd L3 roundtrip (persistent 8-thread Barrier pool x 8 payloads = 64/batch)
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let start_b = Arc::new(Barrier::new(9));
+        let end_b = Arc::new(Barrier::new(9));
+        let stop = Arc::new(AtomicBool::new(false));
+        let out_parts: Arc<[AtomicU64; 8]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let ck_parts: Arc<[AtomicU64; 8]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let shared_data: Arc<[u8]> = Arc::from(data.as_slice());
+        let mut workers = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let sb = start_b.clone();
+            let eb = end_b.clone();
+            let st = stop.clone();
+            let op = out_parts.clone();
+            let cp = ck_parts.clone();
+            let src = shared_data.clone();
+            workers.push(std::thread::spawn(move || {
+                let mut comp = zstd::bulk::Compressor::new(3).expect("zstd c");
+                comp.include_checksum(true).expect("zstd ck");
+                let mut dec = zstd::bulk::Decompressor::new().expect("zstd d");
+                let mut cbuf = Vec::with_capacity(src.len() + 1024);
+                let mut dbuf = Vec::with_capacity(src.len() + 1024);
+                loop {
+                    sb.wait();
+                    if st.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut ob: u64 = 0;
+                    let mut ck: u64 = 0;
+                    for _ in 0..8 {
+                        cbuf.clear();
+                        dbuf.clear();
+                        comp.compress_to_buffer(&src, &mut cbuf).expect("zstd c");
+                        dec.decompress_to_buffer(&cbuf, &mut dbuf).expect("zstd d");
+                        ob = ob.wrapping_add(cbuf.len() as u64);
+                        ck = ck.wrapping_add(fnv1a64(&dbuf));
+                    }
+                    op[tid].store(ob, Ordering::Relaxed);
+                    cp[tid].store(ck, Ordering::Relaxed);
+                    eb.wait();
+                }
+            }));
+        }
+        rows.push(run_timed(
+            "par8-zstd-64k-64",
+            "c-libzstd-1.6.0-L3-par8",
+            "C (libzstd 8-thread pool)",
+            (data.len() * 64) as u64,
+            "8-core persistent Barrier pool x 8 64KiB libzstd L3 roundtrips (reusable ctx)",
+            || {
+                start_b.wait();
+                end_b.wait();
+                let mut out_sum: u64 = 0;
+                let mut ck_sum: u64 = 0;
+                for i in 0..8 {
+                    out_sum = out_sum.wrapping_add(out_parts[i].load(Ordering::Relaxed));
+                    ck_sum = ck_sum.wrapping_add(ck_parts[i].load(Ordering::Relaxed));
+                }
+                (out_sum, ck_sum)
+            },
+        ));
+        stop.store(true, Ordering::Release);
+        start_b.wait();
+        for w in workers {
+            w.join().unwrap();
+        }
+    }
+
     let out = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
     println!("{out}");
     Ok(())

@@ -27,13 +27,14 @@ pub fn run_bench_fixtures(args: Args) -> u8
 }
 
 pub fn run_bench_blood(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let p64 = std.sys.Fs.read("${args.bench_dir}/payload-64k.bin")?
     let p8j = std.sys.Fs.read("${args.bench_dir}/payload-8k.json")?
     let p3t = std.sys.Fs.read("${args.bench_dir}/payload-3k.toml")?
     let p4y = std.sys.Fs.read("${args.bench_dir}/payload-4k.yaml")?
+    let u256 = std.sys.Fs.read("${args.bench_dir}/urls-256.txt")?.into_str_lossy()
     let pq64 = std.sys.Fs.read("${args.bench_dir}/analytics-64k.parquet")?
     let only = args.only
 
@@ -60,6 +61,9 @@ pub fn run_bench_blood(args: Args) -> u8
     if only_matches(only, "yaml") {
         rows.push(bench_vs.bench_yaml_4k(p4y.view_of()))
     }
+    if only_matches(only, "url") {
+        rows.push(bench_vs.bench_url_256(u256))
+    }
     if only_matches(only, "md") {
         match bench_vs.bench_commonmark_652(args.cm_spec_json) {
             .Ok(r) => rows.push(move r),
@@ -75,6 +79,10 @@ pub fn run_bench_blood(args: Args) -> u8
     }
     if only_matches(only, "arrow") {
         rows.push(bench_vs.bench_arrow_4096())
+    }
+    if only_matches(only, "par8") {
+        rows.push(bench_vs.bench_par8_json_typed(p8j.view_of()))
+        rows.push(bench_vs.bench_par8_zstd_64k(p64.view_of()))
     }
 
     std.sys.Stdio.write_out(std.json.encode(rows))?

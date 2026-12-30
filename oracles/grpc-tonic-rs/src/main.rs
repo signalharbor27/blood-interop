@@ -1,3 +1,4 @@
+mod http1_srv;
 mod inspect;
 mod proto;
 
@@ -550,6 +551,7 @@ async fn serve_on(listener: TcpListener, shutdown: impl Future<Output = ()> + Se
 async fn main() {
     let mut addr = "127.0.0.1:0".to_string();
     let mut watch_stdin = false;
+    let mut http1_serve = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -565,6 +567,10 @@ async fn main() {
             }
             "--watch-stdin" => {
                 watch_stdin = true;
+                i += 1;
+            }
+            "--http1-serve" => {
+                http1_serve = true;
                 i += 1;
             }
             other => {
@@ -589,6 +595,15 @@ async fn main() {
         }
     };
     let port = listener.local_addr().unwrap().port();
+    if http1_serve {
+        println!("READY {port} hyper-1.13.1");
+        let _ = io::Write::flush(&mut io::stdout());
+        if let Err(e) = http1_srv::serve_http1(listener).await {
+            eprintln!("hyper http1 serve failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     println!("READY {port} {ORACLE_VERSION}");
     let _ = io::Write::flush(&mut io::stdout());
 

@@ -2,7 +2,7 @@
 # Empirical end-to-end proof harness for blood-interop:
 # 1. Fault-injection mutation kills against REAL compiled binaries (proves suites catch bugs & fail closed).
 # 2. Bounded non-hanging startup failure & SIGINT process-group reaping (zero orphan processes).
-# 3. 3x consecutive full 13-suite cross-run determinism & wall-time proof.
+# 3. 3x consecutive full 15-suite cross-run determinism & wall-time proof.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -113,7 +113,7 @@ if pgrep -x grpc-go-oracle >/dev/null 2>&1; then
 fi
 echo "  PASS sigint-reap: 0 orphan grpc-go-oracle processes"
 
-echo "==> [Empirical 3/4] 3x consecutive full 13-suite cross-run determinism & wall-time proof"
+echo "==> [Empirical 3/4] 3x consecutive full 15-suite cross-run determinism & wall-time proof"
 mkdir -p results/private
 prev_sig=""
 for run in 1 2 3; do
@@ -133,9 +133,9 @@ for run in 1 2 3; do
 done
 echo "  PASS 3x-determinism: identical per-suite counts across all 3 runs"
 
-echo "==> [Empirical 4/4] Zero leaked oracle processes across all 10 binaries"
-for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs emulator_main; do
-    if pgrep -x "$proc" >/dev/null 2>&1; then
+echo "==> [Empirical 4/4] Zero leaked oracle processes across all 13 binaries"
+for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs emulator_main redis-server; do
+    if pgrep -u "$(id -u)" -x "$proc" >/dev/null 2>&1; then
         echo "FAIL: leaked oracle process '$proc'!" >&2
         exit 1
     fi

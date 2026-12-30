@@ -48,6 +48,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd oracles/toml-test-go && GOAMD64=v3 go build -o ../../target/toml-test-oracle .)
     (cd oracles/json-suite-go && GOAMD64=v3 go build -o ../../target/json-suite-oracle .)
     (cd oracles/yaml-test-go && GOAMD64=v3 go build -o ../../target/yaml-test-oracle .)
+    (cd oracles/wpt-url-go && GOAMD64=v3 go build -o ../../target/wpt-url-oracle .)
+    (cd oracles/http1-go && GOAMD64=v3 go build -o ../../target/http1-oracle .)
     (cd oracles/compress-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/compress-rs ../../target/compress-rs)
     (cd oracles/parquet-arrow-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
     (cd oracles/grpc-tonic-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)
@@ -55,24 +57,41 @@ fi
 
 PIN_CPU=""
 PIN_SRV=""
+PIN_PAR8=""
 if command -v taskset >/dev/null 2>&1; then
     PIN_CPU="taskset -c 2"
     PIN_SRV="taskset -c 3"
+    PIN_PAR8="taskset -c 0-7"
 fi
 
 echo "==> Generating deterministic shared fixtures in $FIX_DIR"
 ./target/blood-interop bench-fixtures --bench-dir "$FIX_DIR"
 
-echo "==> Running Blood pure-native benchmarks"
-$PIN_CPU ./target/blood-interop bench-blood \
-    --bench-dir "$FIX_DIR" \
-    --cm-spec-json "$ROOT/oracles/commonmark-go/spec.json" \
-    --only "$ONLY" \
-    > "$RAW_DIR/blood-local.json"
+echo "==> Running Blood pure-native benchmarks (single-core)"
+BLOOD_SINGLE_ONLY="$ONLY"
+if [ -z "$ONLY" ]; then
+    BLOOD_SINGLE_ONLY="compress,json,toml,yaml,url,md,parquet,arrow"
+fi
+if [ "$BLOOD_SINGLE_ONLY" != "par8" ] && [ "$BLOOD_SINGLE_ONLY" != "grpc" ] && [ "$BLOOD_SINGLE_ONLY" != "http1" ]; then
+    $PIN_CPU ./target/blood-interop bench-blood \
+        --bench-dir "$FIX_DIR" \
+        --cm-spec-json "$ROOT/oracles/commonmark-go/spec.json" \
+        --only "$BLOOD_SINGLE_ONLY" \
+        > "$RAW_DIR/blood-local.json"
+fi
 
-if want compress || want zstd || want lz4 || want gzip || want xz || want json; then
-    echo "==> Running C/Rust compression + serde_json (DOM & typed) benchmarks"
-    $PIN_CPU ./target/compress-rs --bench "$FIX_DIR/payload-64k.bin" "$FIX_DIR/payload-8k.json" \
+if want par8; then
+    echo "==> Running Blood 8-core std.tasks.par_map benchmarks"
+    $PIN_PAR8 ./target/blood-interop bench-blood \
+        --bench-dir "$FIX_DIR" \
+        --cm-spec-json "$ROOT/oracles/commonmark-go/spec.json" \
+        --only par8 \
+        > "$RAW_DIR/blood-par8.json"
+fi
+
+if want compress || want zstd || want lz4 || want gzip || want xz || want json || want par8; then
+    echo "==> Running C/Rust compression + serde_json (DOM, typed, & 8-core par8) benchmarks"
+    $PIN_PAR8 ./target/compress-rs --bench "$FIX_DIR/payload-64k.bin" "$FIX_DIR/payload-8k.json" \
         > "$RAW_DIR/compress-rs.json"
 fi
 
@@ -97,9 +116,14 @@ if want yaml; then
     $PIN_CPU ./target/yaml-test-oracle --bench "$FIX_DIR/payload-4k.yaml" > "$RAW_DIR/yaml-go.json"
 fi
 
-if want json; then
-    echo "==> Running Go encoding/json (DOM & typed) benchmark"
-    $PIN_CPU ./target/json-suite-oracle --bench "$FIX_DIR/payload-8k.json" > "$RAW_DIR/json-go.json"
+if want json || want par8; then
+    echo "==> Running Go encoding/json (DOM, typed, & 8-core goroutines) benchmark"
+    $PIN_PAR8 ./target/json-suite-oracle --bench "$FIX_DIR/payload-8k.json" > "$RAW_DIR/json-go.json"
+fi
+
+if want url; then
+    echo "==> Running Go net/url 256-URL corpus benchmark"
+    $PIN_CPU ./target/wpt-url-oracle --bench "$FIX_DIR/urls-256.txt" > "$RAW_DIR/url-go.json"
 fi
 
 start_server() {
@@ -189,6 +213,30 @@ if want grpc; then
         --bench-engine blood-grpc-server --bench-lang "Blood (pure)" \
         --bench-note "16 concurrent H2 streams x 100 RPCs served by Blood ServerConnection" \
         > "$RAW_DIR/grpc-srv-blood-mux.json"
+    stop_server
+fi
+
+if want http1; then
+    echo "==> Running 3-way HTTP/1.1 keep-alive server shootout (8 conns x 500 GET /bench = 4,000 reqs)"
+    H1_BLOOD_PORT=$(start_server "$RAW_DIR/http1-blood.ready" ./target/blood-interop http1-serve-bench)
+    $PIN_CPU ./target/http1-oracle --bench-client --target "127.0.0.1:$H1_BLOOD_PORT" \
+        --engine blood-pkg-http-server --lang "Blood (pure)" \
+        --note "8 keep-alive conns x 500 GET /bench (256B) served by Blood BoundServer" \
+        > "$RAW_DIR/http1-srv-blood.json"
+    stop_server
+
+    H1_GO_PORT=$(start_server "$RAW_DIR/http1-go.ready" ./target/http1-oracle --serve --addr 127.0.0.1:0)
+    $PIN_CPU ./target/http1-oracle --bench-client --target "127.0.0.1:$H1_GO_PORT" \
+        --engine go-net-http-server --lang "Go (net/http)" \
+        --note "8 keep-alive conns x 500 GET /bench (256B) served by Go net/http" \
+        > "$RAW_DIR/http1-srv-go.json"
+    stop_server
+
+    H1_RUST_PORT=$(start_server "$RAW_DIR/http1-rust.ready" ./target/grpc-tonic-rs --http1-serve --addr 127.0.0.1:0)
+    $PIN_CPU ./target/http1-oracle --bench-client --target "127.0.0.1:$H1_RUST_PORT" \
+        --engine rust-hyper-1.13-server --lang "Rust (hyper 1.13)" \
+        --note "8 keep-alive conns x 500 GET /bench (256B) served by Rust hyper" \
+        > "$RAW_DIR/http1-srv-rust.json"
     stop_server
 fi
 
