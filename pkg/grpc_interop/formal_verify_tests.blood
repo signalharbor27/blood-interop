@@ -1,0 +1,387 @@
+/// Formal verification suite (`pkg/verify`) for Blood's `pkg/grpc` `Deframer` state machine.
+///
+/// Proves via exhaustive BFS (`explore`), `@derive(verify.Statechart)`, live production
+/// `grpc.Deframer` `verify.Sut` + `Snapshot` + `Spec.refine_out`, `ReachTracker`, and
+/// `verify.breaks` that:
+/// 1. Arbitrary 1-byte and 3-byte chunk splits over uncompressed and gzip-compressed
+///    `grpc.frame_message` envelopes decode byte-identically and leave `!is_pending()`.
+/// 2. Oversize frames (> `max_recv_message_bytes`) and invalid compression flags (`0x02`)
+///    always fail and transition `Deframer` into a sticky `Poisoned` state where subsequent
+///    `feed` and `finish` calls fail closed.
+/// 3. Truncated trailing envelopes report `is_pending() == true` and fail `finish()`.
+namespace grpc_interop
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv enum DeframerPhase {
+    @verify.Statechart(initial: true, to: "Clean, Pending, Poisoned", via: "feed")
+    Clean,
+    @verify.Statechart(to: "Clean, Poisoned", via: "feed")
+    Pending,
+    @verify.Statechart(terminal: true)
+    Poisoned,
+}
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv struct DeframerState {
+    pub phase: DeframerPhase,
+    pub decoded_msgs: u8,
+    pub was_poisoned: bool,
+}
+
+@derive(Copy, Eq)
+priv enum DeframerAct {
+    FeedRaw1B,
+    FeedGzip3B,
+    FeedPartialHeader,
+    FeedBadFlag,
+    FeedOversize,
+    Done,
+}
+
+@derive(Copy)
+priv struct GrpcDeframerModel {
+    pub bug_accept_bad_flag: bool = false,
+    pub bug_recover_from_poison: bool = false,
+}
+
+impl verify.Model<DeframerState, DeframerAct> for GrpcDeframerModel {
+    fn init(_m: Self, mut out: Vec<DeframerState>) {
+        out.push(DeframerState { phase: .Clean, decoded_msgs: 0u8, was_poisoned: false })
+    }
+
+    fn actions(_m: Self, s: DeframerState, mut out: Vec<DeframerAct>) {
+        if s.phase is .Poisoned {
+            out.push(.FeedRaw1B)
+            out.push(.Done)
+            return
+        }
+        if s.phase is .Pending || s.decoded_msgs >= 2u8 {
+            out.push(.Done)
+            return
+        }
+        out.push(.FeedRaw1B)
+        out.push(.FeedGzip3B)
+        out.push(.FeedPartialHeader)
+        out.push(.FeedBadFlag)
+        out.push(.FeedOversize)
+    }
+
+    fn step(m: Self, s: DeframerState, a: DeframerAct) -> Option<DeframerState> {
+        if s.phase is .Poisoned {
+            return match a {
+                .Done => .Some(s),
+                .FeedRaw1B => if m.bug_recover_from_poison {
+                    .Some(DeframerState { phase: .Clean, decoded_msgs: s.decoded_msgs + 1u8, was_poisoned: true })
+                } else {
+                    .Some(s)
+                },
+                _ => .None,
+            }
+        }
+        if s.phase is .Pending || s.decoded_msgs >= 2u8 {
+            return match a { .Done => .Some(s), _ => .None }
+        }
+        match a {
+            .Done => .None,
+            .FeedRaw1B | .FeedGzip3B => .Some(DeframerState { phase: .Clean, decoded_msgs: s.decoded_msgs + 1u8, was_poisoned: s.was_poisoned }),
+            .FeedPartialHeader => .Some(DeframerState { phase: .Pending, decoded_msgs: s.decoded_msgs, was_poisoned: s.was_poisoned }),
+            .FeedBadFlag => if m.bug_accept_bad_flag {
+                .Some(DeframerState { phase: .Clean, decoded_msgs: s.decoded_msgs + 1u8, was_poisoned: s.was_poisoned })
+            } else {
+                .Some(DeframerState { phase: .Poisoned, decoded_msgs: s.decoded_msgs, was_poisoned: true })
+            },
+            .FeedOversize => .Some(DeframerState { phase: .Poisoned, decoded_msgs: s.decoded_msgs, was_poisoned: true }),
+        }
+    }
+
+    fn check(_m: Self, s: DeframerState, mut broken: Vec<verify.FailureId>) {
+        if s.decoded_msgs > 2u8 {
+            broken.push(verify.FailureId.invariant("msg_bound", .Custom("exceeded")))
+        }
+        if s.was_poisoned && !(s.phase is .Poisoned) {
+            broken.push(verify.FailureId.invariant("poison_is_sticky", .Custom("recovered_from_poison")))
+        }
+    }
+}
+
+impl verify.Named<DeframerAct> for GrpcDeframerModel {
+    fn action_name(_m: Self, a: DeframerAct) -> str {
+        match a {
+            .FeedRaw1B => "feed_raw_1b",
+            .FeedGzip3B => "feed_gzip_3b",
+            .FeedPartialHeader => "feed_partial_header",
+            .FeedBadFlag => "feed_bad_flag",
+            .FeedOversize => "feed_oversize",
+            .Done => "done",
+        }
+    }
+}
+
+// poison_cause: 0 = none, 1 = bad_flag, 2 = oversize
+@derive(Copy, Eq, Hash)
+priv struct DeframerSnap {
+    pub phase: DeframerPhase,
+    pub decoded_msgs: u8,
+    pub poison_cause: u8,
+}
+
+priv struct DeframerSut {
+    pub dec: grpc.Deframer,
+    pub phase: DeframerPhase,
+    pub decoded_msgs: u8,
+    pub poison_cause: u8,
+    pub last_ok: bool,
+}
+
+priv fn make_bounded_deframer() -> grpc.Deframer {
+    grpc.Deframer.new(.Gzip, grpc.EnvelopeLimits { max_recv_message_bytes: 16u64, max_send_message_bytes: 64u64 })
+}
+
+priv fn feed_chunked(mut d: grpc.Deframer, wire: [u8], step: u64) -> Result<Vec<Vec<u8>>, grpc.Status> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0u64
+    while at < wire.len {
+        let end: u64 = if at + step < wire.len { at + step } else { wire.len }
+        let step_res = try d.feed(wire[at..end], mut out)
+        match move step_res {
+            .Ok(()) => {}
+            .Err(err) => return .Err(move err),
+        }
+        at = end
+    }
+    .Ok(move out)
+}
+
+impl verify.Snapshot<DeframerSnap> for DeframerSut {
+    fn save(sut: Self) -> DeframerSnap {
+        DeframerSnap { phase: sut.phase, decoded_msgs: sut.decoded_msgs, poison_cause: sut.poison_cause }
+    }
+    fn restore(mut sut: Self, move snap: DeframerSnap) {
+        sut.dec = make_bounded_deframer()
+        sut.phase = snap.phase
+        sut.decoded_msgs = snap.decoded_msgs
+        sut.poison_cause = snap.poison_cause
+        sut.last_ok = false
+        // Re-materialize the exact Poisoned cause (bad_flag vs oversize) or Pending state on the restored Deframer.
+        if snap.phase is .Poisoned {
+            let trigger: [u8; 5] = if snap.poison_cause == 2u8 {
+                [0u8, 0u8, 0u8, 0u8, 32u8]
+            } else {
+                [2u8, 0u8, 0u8, 0u8, 0u8]
+            }
+            let out: Vec<Vec<u8>> = []
+            let _ = try sut.dec.feed(trigger, mut out)
+        } else if snap.phase is .Pending {
+            let partial: [u8; 3] = [0u8, 0u8, 0u8]
+            let out: Vec<Vec<u8>> = []
+            let _ = try sut.dec.feed(partial, mut out)
+        }
+    }
+}
+
+impl verify.Sut<DeframerState, DeframerAct> for DeframerSut {
+    fn reset(mut sut: Self) {
+        sut.dec = make_bounded_deframer()
+        sut.phase = .Clean
+        sut.decoded_msgs = 0u8
+        sut.poison_cause = 0u8
+        sut.last_ok = false
+    }
+
+    fn apply(mut sut: Self, a: DeframerAct) fails { verify.Refused } {
+        if sut.phase is .Poisoned {
+            match a {
+                .Done => {
+                    // Finish on a poisoned Deframer MUST fail closed.
+                    let fin = try sut.dec.finish()
+                    sut.last_ok = fin is .Err(_)
+                    return
+                }
+                .FeedRaw1B => {
+                    let wire = match try grpc.frame_message(std.bytes.of_str("hi").view_of(), .Identity, grpc.EnvelopeLimits.default()) {
+                        .Ok(w) => w,
+                        .Err(_) => fail verify.Refused {},
+                    }
+                    let res = feed_chunked(mut sut.dec, wire.view_of(), 1u64)
+                    // Sticky poison: feeding valid bytes after poison MUST still fail.
+                    sut.last_ok = res is .Err(_)
+                    if res is .Ok(_) {
+                        sut.phase = .Clean
+                        sut.decoded_msgs += 1u8
+                    }
+                    return
+                }
+                _ => fail verify.Refused {},
+            }
+        }
+        if sut.phase is .Pending || sut.decoded_msgs >= 2u8 {
+            if a is .Done {
+                let fin = try sut.dec.finish()
+                if sut.phase is .Pending {
+                    sut.last_ok = sut.dec.is_pending() && (fin is .Err(_))
+                } else {
+                    sut.last_ok = !sut.dec.is_pending() && (fin is .Ok(()))
+                }
+                return
+            }
+            fail verify.Refused {}
+        }
+        match a {
+            .Done => fail verify.Refused {},
+            .FeedRaw1B => {
+                let msg = std.bytes.of_str("hello-raw")
+                let wire = match try grpc.frame_message(msg.view_of(), .Identity, grpc.EnvelopeLimits.default()) {
+                    .Ok(w) => w,
+                    .Err(_) => fail verify.Refused {},
+                }
+                match feed_chunked(mut sut.dec, wire.view_of(), 1u64) {
+                    .Ok(msgs) => {
+                        let matched = msgs.len() == 1u64 && std.bytes.eq(msgs[0u64].view_of(), "hello-raw") && !sut.dec.is_pending()
+                        sut.last_ok = matched
+                        if matched {
+                            sut.decoded_msgs += 1u8
+                        } else {
+                            sut.phase = .Poisoned
+                        }
+                    }
+                    .Err(_) => {
+                        sut.last_ok = false
+                        sut.phase = .Poisoned
+                    }
+                }
+            }
+            .FeedGzip3B => {
+                let msg = std.bytes.of_str("hello-gzip!!")
+                let wire = match try grpc.frame_message(msg.view_of(), .Gzip, grpc.EnvelopeLimits.default()) {
+                    .Ok(w) => w,
+                    .Err(_) => fail verify.Refused {},
+                }
+                match feed_chunked(mut sut.dec, wire.view_of(), 3u64) {
+                    .Ok(msgs) => {
+                        let matched = msgs.len() == 1u64 && std.bytes.eq(msgs[0u64].view_of(), "hello-gzip!!") && !sut.dec.is_pending()
+                        sut.last_ok = matched
+                        if matched {
+                            sut.decoded_msgs += 1u8
+                        } else {
+                            sut.phase = .Poisoned
+                        }
+                    }
+                    .Err(_) => {
+                        sut.last_ok = false
+                        sut.phase = .Poisoned
+                    }
+                }
+            }
+            .FeedPartialHeader => {
+                let partial: [u8; 3] = [0u8, 0u8, 0u8]
+                let out: Vec<Vec<u8>> = []
+                let res = try sut.dec.feed(partial, mut out)
+                sut.last_ok = (res is .Ok(())) && out.len() == 0u64 && sut.dec.is_pending()
+                sut.phase = if sut.last_ok { .Pending } else { .Poisoned }
+            }
+            .FeedBadFlag => {
+                let bad: [u8; 5] = [2u8, 0u8, 0u8, 0u8, 0u8]
+                let out: Vec<Vec<u8>> = []
+                let res = try sut.dec.feed(bad, mut out)
+                let still_poisoned: bool = if res is .Err(_) {
+                    let valid_wire: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 2u8, 111u8, 107u8]
+                    let follow_feed = try sut.dec.feed(valid_wire, mut out)
+                    let follow_fin = try sut.dec.finish()
+                    (follow_feed is .Err(_)) && (follow_fin is .Err(_))
+                } else {
+                    false
+                }
+                sut.last_ok = still_poisoned
+                sut.poison_cause = if still_poisoned { 1u8 } else { 0u8 }
+                sut.phase = if still_poisoned { .Poisoned } else { .Clean }
+            }
+            .FeedOversize => {
+                // Length 32 exceeds max_recv_message_bytes=16 -> ResourceExhausted + sticky Poisoned
+                // verified directly on this exact Deframer instance (follow-up valid feed + finish MUST fail).
+                let over: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 32u8]
+                let out: Vec<Vec<u8>> = []
+                let res = try sut.dec.feed(over, mut out)
+                let rejected = match res {
+                    .Err(st) => st.code is .ResourceExhausted,
+                    .Ok(()) => false,
+                }
+                let still_poisoned: bool = if rejected {
+                    let valid_wire: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 2u8, 111u8, 107u8]
+                    let follow_feed = try sut.dec.feed(valid_wire, mut out)
+                    let follow_fin = try sut.dec.finish()
+                    (follow_feed is .Err(_)) && (follow_fin is .Err(_))
+                } else {
+                    false
+                }
+                sut.last_ok = still_poisoned
+                sut.poison_cause = if still_poisoned { 2u8 } else { 0u8 }
+                sut.phase = if still_poisoned { .Poisoned } else { .Clean }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> DeframerState {
+        DeframerState { phase: sut.phase, decoded_msgs: sut.decoded_msgs, was_poisoned: sut.phase is .Poisoned }
+    }
+}
+
+test "formal/verify: GrpcDeframerModel verifies live Blood grpc.Deframer + refine_out + mutation kills" {
+    let sp = verify.spec<GrpcDeframerModel, DeframerState, DeframerAct>(GrpcDeframerModel {})
+    let found = sp.try_explore(.{ name: "grpc_deframer", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+
+    let chart = verify.Spec.render_statechart(GrpcDeframerModel {}, "grpc_deframer", found)
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Poisoned")
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "decoded_two")
+    rt.expect(.Sometimes, "pending_reached")
+    rt.expect(.Sometimes, "poisoned_reached")
+    for idx in 0u64..found.space.states_len() {
+        if found.space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("decoded_two", (st.phase is .Clean) && st.decoded_msgs == 2u8)
+            let _ = rt.sometimes("pending_reached", st.phase is .Pending)
+            let _ = rt.sometimes("poisoned_reached", st.phase is .Poisoned)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = DeframerSut {
+        dec: make_bounded_deframer(),
+        phase: .Clean,
+        decoded_msgs: 0u8,
+        poison_cause: 0u8,
+        last_ok: false,
+    }
+    sp.refine_out(
+        found.space,
+        mut sut,
+        .{ name: "grpc_deframer_refine" },
+        { st: DeframerState => st },
+        { _prev: DeframerState, _act: DeframerAct, code: DeframerSut => code.last_ok },
+    )
+
+    let mut_sp = verify.spec<GrpcDeframerModel, DeframerState, DeframerAct>(
+        GrpcDeframerModel { bug_accept_bad_flag: true }
+    )
+    let m_flag = mut_sp.try_explore(.{ name: "mutant_bad_flag", deadlock: true })
+    let sut_check = DeframerSut {
+        dec: make_bounded_deframer(),
+        phase: .Clean,
+        decoded_msgs: 0u8,
+        poison_cause: 0u8,
+        last_ok: false,
+    }
+    let v_flag = mut_sp.try_conform(m_flag.space, mut sut_check, .{ name: "mutant_bad_flag_conform" })
+
+    let m_recover = verify.spec<GrpcDeframerModel, DeframerState, DeframerAct>(
+        GrpcDeframerModel { bug_recover_from_poison: true }
+    ).try_explore(.{ name: "mutant_recover", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("bad_flag_must_diverge_from_real_deframer", v_flag, .{}),
+        verify.breaks("poison_must_stay_terminal", m_recover, .{ op: .Some("poison_is_sticky") }),
+    ])
+}

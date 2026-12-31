@@ -139,7 +139,7 @@ pub fn run_bench_footprint() -> u8
         ("./target/grpc-go-oracle", "Go (grpc-go)", "-h", "gRPC server/client oracle + Spanner supervisor"),
         ("./target/commonmark-oracle", "Go (goldmark)", "-h", "CommonMark 0.31.2 spec oracle + goldmark"),
         ("./target/yaml-test-oracle", "Go (yaml.v3)", "-h", "YAML 1.2.2 test-suite oracle + yaml.v3"),
-        ("./target/compress-rs", "Rust/C (libzstd/lz4/lzma)", "--help", "C compression + serde_json oracle"),
+        ("./target/compress-rs", "Rust/C (libzstd/zlib-rs/SOTA parsers)", "--help", "C compression + sonic-rs/comrak/toml/url/yaml-rust2 oracle"),
         ("./target/parquet-arrow-rs", "Rust (parquet-rs/arrow-rs)", "--help", "Apache Parquet + Arrow IPC oracle"),
     ]
     let out: Vec<bench_vs.FootprintRow> = Vec.with_capacity(6u64)

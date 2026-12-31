@@ -23,13 +23,18 @@ pub struct BenchRow {
     pub note: String,
 }
 
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+pub const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_update(FNV1A_OFFSET, bytes)
 }
 
 pub fn read_vm_hwm_kib() -> u64 {
@@ -118,34 +123,34 @@ where
 }
 
 #[derive(Deserialize)]
-struct BenchLimits {
-    max_streams: u64,
-    window: u64,
+pub struct BenchLimits {
+    pub max_streams: u64,
+    pub window: u64,
 }
 
 #[derive(Deserialize)]
-struct BenchService {
-    id: u64,
-    name: String,
-    port: u64,
-    delta: i64,
-    weight: f64,
-    enabled: bool,
-    last_error: Option<String>,
-    tags: Vec<String>,
-    limits: BenchLimits,
+pub struct BenchService {
+    pub id: u64,
+    pub name: String,
+    pub port: u64,
+    pub delta: i64,
+    pub weight: f64,
+    pub enabled: bool,
+    pub last_error: Option<String>,
+    pub tags: Vec<String>,
+    pub limits: BenchLimits,
 }
 
 #[derive(Deserialize)]
-struct BenchConfig {
-    schema: String,
-    active: bool,
-    deprecated: bool,
-    owner: Option<String>,
-    services: Vec<BenchService>,
+pub struct BenchConfig {
+    pub schema: String,
+    pub active: bool,
+    pub deprecated: bool,
+    pub owner: Option<String>,
+    pub services: Vec<BenchService>,
 }
 
-fn typed_json_checksum(cfg: &BenchConfig) -> u64 {
+pub fn typed_json_checksum(cfg: &BenchConfig) -> u64 {
     let mut acc = (cfg.schema.len() as u64)
         .wrapping_mul(31)
         .wrapping_add(if cfg.active { 3 } else { 2 })
@@ -169,28 +174,34 @@ fn typed_json_checksum(cfg: &BenchConfig) -> u64 {
     acc
 }
 
+pub fn json_f64_checksum(f: f64) -> u64 {
+    if !f.is_nan()
+        && !f.is_infinite()
+        && f.trunc() == f
+        && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f)
+    {
+        return (f as i64 as u64).wrapping_add(7);
+    }
+    let scaled = (f * 4.0).trunc();
+    if !scaled.is_nan()
+        && !scaled.is_infinite()
+        && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&scaled)
+    {
+        return (scaled as i64 as u64).wrapping_add(11);
+    }
+    11
+}
+
 fn json_value_checksum(v: &serde_json::Value) -> u64 {
     match v {
         serde_json::Value::Null => 1,
         serde_json::Value::Bool(b) => if *b { 3 } else { 2 },
         serde_json::Value::Number(n) => {
             if let Some(f) = n.as_f64() {
-                if !f.is_nan()
-                    && !f.is_infinite()
-                    && f.trunc() == f
-                    && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f)
-                {
-                    return (f as i64 as u64).wrapping_add(7);
-                }
-                let scaled = (f * 4.0).trunc();
-                if !scaled.is_nan()
-                    && !scaled.is_infinite()
-                    && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&scaled)
-                {
-                    return (scaled as i64 as u64).wrapping_add(11);
-                }
+                json_f64_checksum(f)
+            } else {
+                11
             }
-            11
         }
         serde_json::Value::String(s) => (s.len() as u64).wrapping_mul(31).wrapping_add(13),
         serde_json::Value::Array(arr) => {
@@ -338,7 +349,7 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str, mode: &str) -
         }
     }
 
-    // 3. Rust flate2 gzip level 6 (matching Blood default level 6; miniz_oxide backend,
+    // 3. Rust flate2 gzip level 6 (matching Blood default level 6; SIMD zlib-rs backend,
     //    reusable Compress + Decompress state with RFC 1952 header/CRC32/ISIZE framing).
     {
         let mut comp = Compress::new(Compression::new(6), false);
@@ -347,10 +358,10 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str, mode: &str) -
         let mut dbuf = Vec::with_capacity(data.len() + 1024);
         rows.push(run_timed(
             "gzip-64k-roundtrip",
-            "rust-flate2-1.2.0",
-            "Rust (flate2/miniz_oxide)",
+            "rust-flate2-zlib-rs-1.2.0",
+            "Rust (flate2/zlib-rs)",
             data.len() as u64,
-            "level=6 (miniz_oxide backend, reusable Compress+Decompress state)",
+            "level=6 (SIMD zlib-rs backend, reusable Compress+Decompress state)",
             || {
                 cbuf.clear();
                 dbuf.clear();
@@ -485,6 +496,60 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str, mode: &str) -
             "Rust (8-thread pool)",
             (json_bytes.len() * 128) as u64,
             "8-core persistent Barrier pool x 16 serde_json derive parses (128 docs/batch)",
+            || {
+                start_b.wait();
+                end_b.wait();
+                let mut sum_ck: u64 = 0;
+                for p in partials.iter() {
+                    sum_ck = sum_ck.wrapping_add(p.load(Ordering::Relaxed));
+                }
+                ((json_bytes.len() * 128) as u64, sum_ck)
+            },
+        ));
+        stop.store(true, Ordering::Release);
+        start_b.wait();
+        for w in workers {
+            w.join().unwrap();
+        }
+    }
+
+    // 7b. 8-core parallel SIMD sonic-rs typed JSON decode (persistent 8-thread Barrier pool x 16 docs = 128/batch)
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let start_b = Arc::new(Barrier::new(9));
+        let end_b = Arc::new(Barrier::new(9));
+        let stop = Arc::new(AtomicBool::new(false));
+        let partials: Arc<[AtomicU64; 8]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let shared_json: Arc<[u8]> = Arc::from(json_bytes.as_slice());
+        let mut workers = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let sb = start_b.clone();
+            let eb = end_b.clone();
+            let st = stop.clone();
+            let ps = partials.clone();
+            let jb = shared_json.clone();
+            workers.push(std::thread::spawn(move || loop {
+                sb.wait();
+                if st.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut acc: u64 = 0;
+                for _ in 0..16 {
+                    let cfg: BenchConfig = sonic_rs::from_slice(&jb).expect("sonic par8");
+                    acc = acc.wrapping_add(typed_json_checksum(&cfg));
+                }
+                ps[tid].store(acc, Ordering::Relaxed);
+                eb.wait();
+            }));
+        }
+        rows.push(run_timed(
+            "par8-json-typed-128",
+            "rust-sonic-rs-par8",
+            "Rust (sonic-rs 8-thread pool)",
+            (json_bytes.len() * 128) as u64,
+            "8-core persistent Barrier pool x 16 sonic-rs SIMD parses (128 docs/batch)",
             || {
                 start_b.wait();
                 end_b.wait();

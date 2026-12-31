@@ -1,0 +1,488 @@
+/// Formal verification suites (`pkg/verify`) targeting Blood's own `pkg/http` protocol state machines:
+/// 1. `H2SansIoModel`: exhaustive BFS + live in-memory `http.H2Conn` client<->server pair
+///    verifying preface/SETTINGS handshake, concurrent stream accounting, request/respond
+///    round-trip, `RST_STREAM` cancel cleanup, and `GOAWAY` drain.
+/// 2. `WsFrameDecoderModel`: exhaustive BFS + live `http.ws_decode_frame` / `http.ws_encode_frame`
+///    verifying RFC 6455 valid frame decoding, prefix `Incomplete`, `TooLarge` cap, and `Malformed`
+///    rejection for RSV bits, reserved opcodes, fragmented control frames, non-minimal lengths,
+///    forbidden Close status codes, and invalid UTF-8.
+namespace h2_interop
+
+// ===========================================================================
+// 1. Live Sans-I/O RFC 9113 HTTP/2 State Machine (`http.H2Conn`)
+// ===========================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct H2LiveState {
+    pub active_client: u8,
+    pub active_server: u8,
+    pub completed: u8,
+    pub cancelled: u8,
+    pub drained: bool,
+}
+
+@derive(Copy, Eq)
+priv enum H2LiveAct {
+    SendRequest,
+    RespondOldest,
+    CancelOldest,
+    DrainServer,
+    Done,
+}
+
+@derive(Copy)
+priv struct H2SansIoModel {
+    pub bug_leak_stream_on_cancel: bool = false,
+}
+
+impl verify.Model<H2LiveState, H2LiveAct> for H2SansIoModel {
+    fn init(_m: Self, mut out: Vec<H2LiveState>) {
+        out.push(H2LiveState { active_client: 0u8, active_server: 0u8, completed: 0u8, cancelled: 0u8, drained: false })
+    }
+
+    fn actions(_m: Self, s: H2LiveState, mut out: Vec<H2LiveAct>) {
+        if s.drained && s.active_client == 0u8 {
+            out.push(.Done)
+            return
+        }
+        if !s.drained && s.active_client < 2u8 && (s.completed + s.cancelled + s.active_client) < 2u8 {
+            out.push(.SendRequest)
+        }
+        if s.active_client > 0u8 {
+            out.push(.RespondOldest)
+            out.push(.CancelOldest)
+        }
+        if !s.drained && (s.completed + s.cancelled) >= 1u8 && s.active_client == 0u8 {
+            out.push(.DrainServer)
+        }
+        if out.len() == 0u64 {
+            out.push(.Done)
+        }
+    }
+
+    fn step(m: Self, s: H2LiveState, a: H2LiveAct) -> Option<H2LiveState> {
+        match a {
+            .Done => .Some(s),
+            .SendRequest => if !s.drained && s.active_client < 2u8 && (s.completed + s.cancelled + s.active_client) < 2u8 {
+                .Some(H2LiveState {
+                    active_client: s.active_client + 1u8,
+                    active_server: s.active_server + 1u8,
+                    completed: s.completed,
+                    cancelled: s.cancelled,
+                    drained: s.drained,
+                })
+            } else { .None },
+            .RespondOldest => if s.active_client > 0u8 {
+                .Some(H2LiveState {
+                    active_client: s.active_client - 1u8,
+                    active_server: s.active_server - 1u8,
+                    completed: s.completed + 1u8,
+                    cancelled: s.cancelled,
+                    drained: s.drained,
+                })
+            } else { .None },
+            .CancelOldest => if s.active_client > 0u8 {
+                .Some(H2LiveState {
+                    active_client: s.active_client - 1u8,
+                    active_server: if m.bug_leak_stream_on_cancel { s.active_server } else { s.active_server - 1u8 },
+                    completed: s.completed,
+                    cancelled: s.cancelled + 1u8,
+                    drained: s.drained,
+                })
+            } else { .None },
+            .DrainServer => if !s.drained && s.active_client == 0u8 {
+                .Some(H2LiveState {
+                    active_client: 0u8,
+                    active_server: 0u8,
+                    completed: s.completed,
+                    cancelled: s.cancelled,
+                    drained: true,
+                })
+            } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: H2LiveState, mut broken: Vec<verify.FailureId>) {
+        if s.active_client != s.active_server {
+            broken.push(verify.FailureId.invariant("client_server_stream_balance", .Custom("stream_leak")))
+        }
+    }
+}
+
+impl verify.Named<H2LiveAct> for H2SansIoModel {
+    fn action_name(_m: Self, a: H2LiveAct) -> str {
+        match a {
+            .SendRequest => "send_request",
+            .RespondOldest => "respond_oldest",
+            .CancelOldest => "cancel_oldest",
+            .DrainServer => "drain_server",
+            .Done => "done",
+        }
+    }
+}
+
+priv struct H2PairSut {
+    pub client: http.H2Conn,
+    pub server: http.H2Conn,
+    pub open_streams: Vec<u32>,
+    pub completed: u8,
+    pub cancelled: u8,
+    pub drained: bool,
+}
+
+priv fn pump_h2_wire(
+    mut src_out: std.bytes.Bytes,
+    mut dst: http.H2Conn,
+    mut dst_out: std.bytes.Bytes,
+) -> Vec<http.H2Event> fails { http.H2Error } {
+    let raw = src_out.into_vec()
+    src_out = std.bytes.Bytes.new()
+    let events: Vec<http.H2Event> = []
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let before: u64 = at
+        let ev = dst.receive(raw.view_of(), mut at, mut dst_out)?
+        match move ev {
+            .Some(e) => events.push(move e),
+            .None => if at == before { break },
+        }
+    }
+    move events
+}
+
+priv fn make_h2_pair() -> H2PairSut {
+    let c_out = std.bytes.Bytes.new()
+    let s_out = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config {}, mut c_out)
+    let server = http.H2Conn.open(.Server, http.H2Config {}, mut s_out)
+    // Complete initial RFC 9113 preface + SETTINGS exchange in memory.
+    let _ = try pump_h2_wire(mut c_out, mut server, mut s_out)
+    let _ = try pump_h2_wire(mut s_out, mut client, mut c_out)
+    let _ = try pump_h2_wire(mut c_out, mut server, mut s_out)
+    H2PairSut { client: move client, server: move server, open_streams: [], completed: 0u8, cancelled: 0u8, drained: false }
+}
+
+priv fn make_get_msg() -> http.H2Message {
+    http.H2Message {
+        headers: [
+            http.H2Field.new(std.bytes.of_str(":method").view_of(), std.bytes.of_str("GET").view_of()),
+            http.H2Field.new(std.bytes.of_str(":scheme").view_of(), std.bytes.of_str("http").view_of()),
+            http.H2Field.new(std.bytes.of_str(":path").view_of(), std.bytes.of_str("/ping").view_of()),
+            http.H2Field.new(std.bytes.of_str(":authority").view_of(), std.bytes.of_str("localhost").view_of()),
+        ],
+        body: [],
+        trailers: [],
+    }
+}
+
+priv fn make_200_msg() -> http.H2Message {
+    http.H2Message {
+        headers: [
+            http.H2Field.new(std.bytes.of_str(":status").view_of(), std.bytes.of_str("200").view_of()),
+            http.H2Field.new(std.bytes.of_str("content-length").view_of(), std.bytes.of_str("2").view_of()),
+        ],
+        body: std.bytes.of_str("ok"),
+        trailers: [],
+    }
+}
+
+impl verify.Sut<H2LiveState, H2LiveAct> for H2PairSut {
+    fn reset(mut sut: Self) {
+        sut = make_h2_pair()
+    }
+
+    fn apply(mut sut: Self, a: H2LiveAct) fails { verify.Refused } {
+        let c_out = std.bytes.Bytes.new()
+        let s_out = std.bytes.Bytes.new()
+        match a {
+            .Done => {}
+            .SendRequest => {
+                let sid = match try sut.client.request(make_get_msg(), mut c_out) {
+                    .Ok(id) => id,
+                    .Err(_) => fail verify.Refused {},
+                }
+                let evs = match try pump_h2_wire(mut c_out, mut sut.server, mut s_out) {
+                    .Ok(v) => v,
+                    .Err(_) => fail verify.Refused {},
+                }
+                let got_req: bool = false
+                for ev in move evs {
+                    if ev is .Message { stream, .. } && stream == sid {
+                        got_req = true
+                    }
+                }
+                if !got_req { fail verify.Refused {} }
+                sut.open_streams.push(sid)
+            }
+            .RespondOldest => {
+                if sut.open_streams.len() == 0u64 { fail verify.Refused {} }
+                let sid = sut.open_streams[0u64]
+                let rest: Vec<u32> = []
+                for i in 1u64..sut.open_streams.len() { rest.push(sut.open_streams[i]) }
+                sut.open_streams = move rest
+                let r = try sut.server.respond(sid, make_200_msg(), mut s_out)
+                if r is .Err(_) { fail verify.Refused {} }
+                let evs = match try pump_h2_wire(mut s_out, mut sut.client, mut c_out) {
+                    .Ok(v) => v,
+                    .Err(_) => fail verify.Refused {},
+                }
+                let got_ok: bool = false
+                for ev in move evs {
+                    if ev is .Message { stream, message } && stream == sid && std.bytes.eq(message.body.view_of(), "ok") {
+                        got_ok = true
+                    }
+                }
+                if !got_ok { fail verify.Refused {} }
+                sut.completed += 1u8
+            }
+            .CancelOldest => {
+                if sut.open_streams.len() == 0u64 { fail verify.Refused {} }
+                let sid = sut.open_streams[0u64]
+                let rest: Vec<u32> = []
+                for i in 1u64..sut.open_streams.len() { rest.push(sut.open_streams[i]) }
+                sut.open_streams = move rest
+                sut.client.cancel(sid, mut c_out)
+                let evs = match try pump_h2_wire(mut c_out, mut sut.server, mut s_out) {
+                    .Ok(v) => v,
+                    .Err(_) => fail verify.Refused {},
+                }
+                let got_rst: bool = false
+                for ev in move evs {
+                    if ev is .Reset { stream, .. } && stream == sid {
+                        got_rst = true
+                    }
+                }
+                if !got_rst { fail verify.Refused {} }
+                sut.cancelled += 1u8
+            }
+            .DrainServer => {
+                sut.server.drain(mut s_out)
+                let evs = match try pump_h2_wire(mut s_out, mut sut.client, mut c_out) {
+                    .Ok(v) => v,
+                    .Err(_) => fail verify.Refused {},
+                }
+                let got_ga: bool = false
+                for ev in move evs {
+                    if ev is .GoAway { .. } { got_ga = true }
+                }
+                if !got_ga || !sut.server.draining() { fail verify.Refused {} }
+                // After receiving GOAWAY, the client MUST refuse opening a new stream.
+                let post_req = try sut.client.request(make_get_msg(), mut c_out)
+                if post_req is .Ok(_) { fail verify.Refused {} }
+                sut.drained = true
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> H2LiveState {
+        H2LiveState {
+            active_client: sut.client.active().to_u8(),
+            active_server: sut.server.active().to_u8(),
+            completed: sut.completed,
+            cancelled: sut.cancelled,
+            drained: sut.drained,
+        }
+    }
+}
+
+test "formal/verify: H2SansIoModel verifies live Blood http.H2Conn state machine + mutation kills" {
+    let sp = verify.spec<H2SansIoModel, H2LiveState, H2LiveAct>(H2SansIoModel {})
+    let space = sp.explore(.{ name: "h2_sans_io", deadlock: true })
+    assert space.is_exhausted()
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "two_concurrent_streams")
+    rt.expect(.Sometimes, "cancel_clean")
+    rt.expect(.Sometimes, "drained_clean")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("two_concurrent_streams", st.active_client == 2u8 && st.active_server == 2u8)
+            let _ = rt.sometimes("cancel_clean", st.cancelled >= 1u8 && st.active_server == 0u8)
+            let _ = rt.sometimes("drained_clean", st.drained && st.active_client == 0u8)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = make_h2_pair()
+    sp.conform(space, mut sut, .{ name: "h2_sans_io_live" })
+
+    let m_leak = verify.spec<H2SansIoModel, H2LiveState, H2LiveAct>(
+        H2SansIoModel { bug_leak_stream_on_cancel: true }
+    ).try_explore(.{ name: "mutant_h2_leak", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("cancel_must_not_leak_server_stream", m_leak, .{ op: .Some("client_server_stream_balance") }),
+    ])
+}
+
+// ===========================================================================
+// 2. RFC 6455 WebSocket Frame Decoder (`http.ws_decode_frame`)
+// ===========================================================================
+
+// CaseKind:
+// 0 = valid masked TEXT ("hi"), 1 = truncated prefix, 2 = oversize (> max_payload=8),
+// 3 = RSV1 bit set, 4 = reserved opcode 0x03, 5 = fragmented PING control frame,
+// 6 = non-minimal 16-bit length (<126), 7 = forbidden Close code 1005, 8 = invalid UTF-8 TEXT
+// Verdict: 0 = Frame, 1 = Incomplete, 2 = TooLarge, 3 = Malformed
+@derive(Copy, Eq, Hash)
+priv struct WsDecState {
+    pub case_id: u8,
+    pub verdict: u8,
+}
+
+@derive(Copy, Eq)
+priv enum WsDecAct {
+    Select(u8),
+}
+
+@derive(Copy)
+priv struct WsFrameDecoderModel {
+    pub bug_accept_non_minimal_len: bool = false,
+    pub bug_accept_close_1005: bool = false,
+    pub skip_invariant_for_conform_kill: bool = false,
+}
+
+priv fn ws_expected(m: WsFrameDecoderModel, id: u8) -> u8 {
+    match id {
+        0u8 => 0u8,
+        1u8 => 1u8,
+        2u8 => 2u8,
+        6u8 => if m.bug_accept_non_minimal_len { 0u8 } else { 3u8 },
+        7u8 => if m.bug_accept_close_1005 { 0u8 } else { 3u8 },
+        _ => 3u8,
+    }
+}
+
+impl verify.Model<WsDecState, WsDecAct> for WsFrameDecoderModel {
+    fn init(m: Self, mut out: Vec<WsDecState>) {
+        out.push(WsDecState { case_id: 0u8, verdict: ws_expected(m, 0u8) })
+    }
+
+    fn actions(_m: Self, s: WsDecState, mut out: Vec<WsDecAct>) {
+        for c in 0u8..9u8 {
+            if c != s.case_id { out.push(.Select(c)) }
+        }
+    }
+
+    fn step(m: Self, _s: WsDecState, a: WsDecAct) -> Option<WsDecState> {
+        match a {
+            .Select(c) => if c < 9u8 { .Some(WsDecState { case_id: c, verdict: ws_expected(m, c) }) } else { .None },
+        }
+    }
+
+    fn check(m: Self, s: WsDecState, mut broken: Vec<verify.FailureId>) {
+        if !m.skip_invariant_for_conform_kill && s.case_id >= 3u8 && s.verdict != 3u8 {
+            broken.push(verify.FailureId.invariant("rfc6455_invalid_must_be_malformed", .Custom("accepted_invalid_ws")))
+        }
+    }
+}
+
+impl verify.Named<WsDecAct> for WsFrameDecoderModel {
+    fn action_name(_m: Self, a: WsDecAct) -> str {
+        match a { .Select(_) => "select_ws_case" }
+    }
+}
+
+@derive(Copy)
+priv struct WsDecSut {
+    pub case_id: u8,
+}
+
+impl verify.Sut<WsDecState, WsDecAct> for WsDecSut {
+    fn reset(mut sut: Self) { sut.case_id = 0u8 }
+    fn apply(mut sut: Self, a: WsDecAct) fails { verify.Refused } {
+        match a {
+            .Select(c) => if c < 9u8 { sut.case_id = c } else { fail verify.Refused {} },
+        }
+    }
+    fn observe(sut: Self) -> WsDecState {
+        let mask: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+        let wire: Vec<u8> = match sut.case_id {
+            0u8 => http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("hi").view_of(), .Some(mask)).into_vec(),
+            1u8 => {
+                let full = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, std.bytes.of_str("abcd").view_of(), .None).into_vec()
+                let pref: Vec<u8> = []
+                for i in 0u64..(full.len() - 1u64) { pref.push(full[i]) }
+                move pref
+            }
+            2u8 => http.ws_encode_frame(true, http.WS_OPCODE_BINARY, std.bytes.of_str("0123456789").view_of(), .None).into_vec(),
+            3u8 => [0xc1u8, 0x00u8],                       // RSV1 set
+            4u8 => [0x83u8, 0x00u8],                       // reserved opcode 0x03
+            5u8 => [0x09u8, 0x00u8],                       // fragmented PING (fin=0)
+            6u8 => [0x82u8, 126u8, 0x00u8, 0x04u8, 1u8, 2u8, 3u8, 4u8], // non-minimal 16-bit len=4
+            7u8 => [0x88u8, 0x02u8, 0x03u8, 0xedu8],       // Close code 1005 (0x03ed, forbidden on wire)
+            _ => [0x81u8, 0x02u8, 0xffu8, 0xfeu8],         // invalid UTF-8 in unfragmented TEXT
+        }
+        let decoded = http.ws_decode_frame(wire.view_of(), 8u64)
+        let verdict: u8 = match move decoded {
+            .Frame { frame, consumed } => {
+                if sut.case_id == 0u8
+                    && frame.fin
+                    && frame.opcode == http.WS_OPCODE_TEXT
+                    && frame.masked
+                    && consumed == wire.len()
+                    && std.bytes.eq(frame.payload.view_of(), "hi")
+                {
+                    0u8
+                } else {
+                    4u8
+                }
+            }
+            .Incomplete => 1u8,
+            .TooLarge { .. } => 2u8,
+            .Malformed => 3u8,
+        }
+        WsDecState { case_id: sut.case_id, verdict }
+    }
+}
+
+test "formal/verify: WsFrameDecoderModel verifies live Blood http.ws_decode_frame + mutation kills" {
+    let sp = verify.spec<WsFrameDecoderModel, WsDecState, WsDecAct>(WsFrameDecoderModel {})
+    let space = sp.explore(.{ name: "ws_frame_decoder", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 9u64
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "valid_frame")
+    rt.expect(.Sometimes, "incomplete_frame")
+    rt.expect(.Sometimes, "too_large_frame")
+    rt.expect(.Sometimes, "malformed_frame")
+    for idx in 0u64..space.states_len() {
+        if space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("valid_frame", st.verdict == 0u8)
+            let _ = rt.sometimes("incomplete_frame", st.verdict == 1u8)
+            let _ = rt.sometimes("too_large_frame", st.verdict == 2u8)
+            let _ = rt.sometimes("malformed_frame", st.verdict == 3u8)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = WsDecSut { case_id: 0u8 }
+    sp.conform(space, mut sut, .{ name: "ws_frame_decoder_live" })
+
+    let m_len = verify.spec<WsFrameDecoderModel, WsDecState, WsDecAct>(
+        WsFrameDecoderModel { bug_accept_non_minimal_len: true }
+    ).try_explore(.{ name: "mutant_ws_len", deadlock: true }).verdict
+    let sp_len_live = verify.spec<WsFrameDecoderModel, WsDecState, WsDecAct>(
+        WsFrameDecoderModel { bug_accept_non_minimal_len: true, skip_invariant_for_conform_kill: true }
+    )
+    let len_live_space = sp_len_live.explore(.{ name: "mutant_ws_len_space", deadlock: true })
+    let sut_len = WsDecSut { case_id: 0u8 }
+    let v_len_live = sp_len_live.try_conform(len_live_space, mut sut_len, .{ name: "mutant_ws_len_live" })
+
+    let m_close = verify.spec<WsFrameDecoderModel, WsDecState, WsDecAct>(
+        WsFrameDecoderModel { bug_accept_close_1005: true }
+    ).try_explore(.{ name: "mutant_ws_close", deadlock: true }).verdict
+    let sp_close_live = verify.spec<WsFrameDecoderModel, WsDecState, WsDecAct>(
+        WsFrameDecoderModel { bug_accept_close_1005: true, skip_invariant_for_conform_kill: true }
+    )
+    let close_live_space = sp_close_live.explore(.{ name: "mutant_ws_close_space", deadlock: true })
+    let sut_close = WsDecSut { case_id: 0u8 }
+    let v_close_live = sp_close_live.try_conform(close_live_space, mut sut_close, .{ name: "mutant_ws_close_live" })
+
+    verify.assert_all_break([
+        verify.breaks("non_minimal_len_rejected_model", m_len, .{ op: .Some("rfc6455_invalid_must_be_malformed") }),
+        verify.breaks("non_minimal_len_rejected_live", v_len_live, .{}),
+        verify.breaks("close_1005_rejected_model", m_close, .{ op: .Some("rfc6455_invalid_must_be_malformed") }),
+        verify.breaks("close_1005_rejected_live", v_close_live, .{}),
+    ])
+}

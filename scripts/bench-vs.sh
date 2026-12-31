@@ -24,9 +24,12 @@ if ! command -v taskset >/dev/null 2>&1; then
     echo "error: taskset is required for CPU-pinned benchmarks (install util-linux)" >&2
     exit 2
 fi
-PIN_CPU="taskset -c 2"
-PIN_SRV="taskset -c 3"
-PIN_PAR8="taskset -c 0-7"
+SINGLE_CPU="${BENCH_CPU:-2}"
+SRV_CPU="${BENCH_SRV_CPU:-3}"
+PAR8_CPUS="${BENCH_PAR8_CPUS:-0-7}"
+PIN_CPU="taskset -c $SINGLE_CPU"
+PIN_SRV="taskset -c $SRV_CPU"
+PIN_PAR8="taskset -c $PAR8_CPUS"
 
 ONLY="${ONLY:-}"
 want() {
@@ -91,13 +94,25 @@ if want par8; then
 fi
 
 if want compress || want zstd || want lz4 || want gzip || want xz || want json; then
-    echo "==> Running C/Rust compression + serde_json (single-core, pinned)"
+    echo "==> Running C/Rust compression (libzstd/liblz4/zlib-rs/liblzma) + serde_json (single-core, pinned)"
     $PIN_CPU ./target/compress-rs --bench-single "$FIX_DIR/payload-64k.bin" "$FIX_DIR/payload-8k.json" \
         > "$RAW_DIR/compress-rs-single.json"
 fi
 
+RS_PARSERS_ONLY=""
+for w in json toml yaml url md; do
+    if want "$w"; then
+        if [ -z "$RS_PARSERS_ONLY" ]; then RS_PARSERS_ONLY="$w"; else RS_PARSERS_ONLY="$RS_PARSERS_ONLY,$w"; fi
+    fi
+done
+if [ -n "$RS_PARSERS_ONLY" ]; then
+    echo "==> Running SOTA Rust parsers (sonic-rs, toml, yaml-rust2, Servo url, comrak, pinned)"
+    $PIN_CPU ./target/compress-rs --bench-parsers "$FIX_DIR" "$ROOT/oracles/commonmark-go/spec.json" "$RS_PARSERS_ONLY" \
+        > "$RAW_DIR/rust-parsers-single.json"
+fi
+
 if want par8; then
-    echo "==> Running C/Rust 8-core parallel benchmarks (pinned 0-7)"
+    echo "==> Running C/Rust 8-core parallel benchmarks (pinned $PAR8_CPUS)"
     $PIN_PAR8 ./target/compress-rs --bench-par8 "$FIX_DIR/payload-64k.bin" "$FIX_DIR/payload-8k.json" \
         > "$RAW_DIR/compress-rs-par8.json"
 fi
@@ -129,7 +144,7 @@ if want json; then
 fi
 
 if want par8; then
-    echo "==> Running Go encoding/json 8-worker persistent pool benchmark (pinned 0-7)"
+    echo "==> Running Go encoding/json 8-worker persistent pool benchmark (pinned $PAR8_CPUS)"
     $PIN_PAR8 ./target/json-suite-oracle --bench "$FIX_DIR/payload-8k.json" --bench-mode par8 > "$RAW_DIR/json-go-par8.json"
 fi
 
@@ -274,7 +289,7 @@ done
 
 CPU_MODEL=$(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null || uname -m)
 CORES=$(nproc 2>/dev/null || echo 1)
-HOST_INFO="$CPU_MODEL ($CORES vCPU, $(uname -s) $(uname -r))"
+HOST_INFO="$CPU_MODEL ($CORES vCPU, $(uname -s) $(uname -r); pin: single=c${SINGLE_CPU}, srv=c${SRV_CPU}, par8=c${PAR8_CPUS})"
 
 OUT_MD="$ROOT/benchmarks/BENCHMARK_REPORT.md"
 OUT_JSON="$ROOT/benchmarks/results.json"

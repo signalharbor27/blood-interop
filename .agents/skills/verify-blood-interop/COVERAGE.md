@@ -1,23 +1,36 @@
 # Formal Verification Coverage Map
 
-Last confirmed true to the code at commit `bee21ba`.
+Last confirmed true to the code against Blood `0.0.27` (`pkg/verify`, uncached native + `BLOOD_RT_SCRUB=1`).
 
-## Stateful and protocol `pkg/verify` models (13 models)
+## Blood-package production models (7 models)
 
-| Package | Covered production code | Formal check and engines | Bounds and assumptions |
+These models drive `anomalyco/blood`'s own standard/package implementations via live `verify.Sut` bindings.
+
+| Package | Covered Blood production code | Formal check and engines | Bounds and assumptions |
+|---|---|---|---|
+| `pkg/grpc_interop` | Blood `grpc.Deframer` + `grpc.frame_message` (`pkg/grpc`) | `GrpcDeframerModel` (`explore`, `Snapshot` + `refine_out`, `@derive(verify.Statechart)`, `ReachTracker`, 2 `breaks`) | Up to 2 messages (1B raw / 3B gzip chunk splits), 16 B recv cap, partial header, bad flag `0x02`, sticky poison |
+| `pkg/h2_interop` | Blood Sans-I/O `http.H2Conn` (`pkg/http`) | `H2SansIoModel` (`explore`, live client↔server `conform`, `ReachTracker`, `breaks`) | Up to 2 concurrent streams, request/respond, `RST_STREAM` cancel, `GOAWAY` drain |
+| `pkg/h2_interop` | Blood `http.ws_decode_frame` + `http.ws_encode_frame` (`pkg/http`) | `WsFrameDecoderModel` (`explore`, live `conform`, `ReachTracker`, 4 `breaks`) | 9 RFC 6455 cases: valid masked TEXT, truncated prefix, oversize (>8 B), RSV1, reserved opcode, fragmented PING, non-minimal 16-bit length, Close `1005`, invalid UTF-8 |
+| `pkg/redis_interop` | Blood `redis.Decoder` (`pkg/redis`) | `RedisDecModel` (`explore`, `Snapshot` + `refine_out`, `@derive(verify.Statechart)`, `ReachTracker`, `breaks`) + exhaustive 1..=32 B split unit test | Up to 3 frames, 1–4 B chunks, `max_bulk_len=16` |
+| `pkg/compress_interop` | Blood `std.compress.{zstd,gzip}`, `pkg/{lz4,xz}` | `CompressScratchReuseMatrixModel` (5×5 `conform`, `breaks`), `verify.property`, 2 `@budget(0)` | 5×5 cross-payload scratch reuse pairs |
+| `pkg/yaml_interop` | Blood `yaml.ParseScratch` + `yaml.Doc` (`pkg/yaml`) | `YamlScratchReuseMatrixModel` (6×6 `explore`, `conform`, `breaks`), 2 `verify.property` | 6×6 cross-doc reuse matrix |
+| `pkg/md_interop` | Blood `md.Renderer` (`pkg/md`) | `MdRendererReuseMatrixModel` (6×6 `explore`, `conform`, `breaks`), 2 `verify.property` | 6×6 cross-doc reuse matrix |
+
+## Harness-gate models (9 models)
+
+These models verify `blood-interop`'s own reporting, redaction, worker framing, and scoring gates.
+
+| Package | Covered harness code | Formal check and engines | Bounds and assumptions |
 |---|---|---|---|
 | `pkg/interop` | `SuiteReport.redact_for_public`, `exit_code`, `to_markdown`, `to_json`, `push_escaped_md_cell`, `push_json_str`, `MultiSuiteScoreboard.redact_for_public` | `DisclosureGateModel` (`explore` 144 states, `conform`, `Snapshot` + `refine_out`, `ReachTracker`, 3 `breaks`), `ScoreboardGateModel` (`explore` 20 states, `conform`, `breaks`), `ensures` contracts, 2 `@budget(0, 0)`, `verify.compare` | 2 case slots × 6 outcomes × 2-bit clear mask; 2 duplicate-ID oracles |
 | `pkg/h2_interop` | `classify_h2spec_case` | `H2ClassifyModel` (`explore` 15 states, `conform`, `ReachTracker`, 2 `breaks`) | 3 case classes × 5 evidence classes |
 | `pkg/parquet_interop` | `decode_worker_reply_line`, `interop.merge_min_trial_index`, `OracleWorker` protocol, shrink/cold-confirm | `LiveFrameModel` (`explore`, `Snapshot` + `refine_out`, `@derive(verify.Statechart)`, `breaks`), `ParallelShardConfluenceModel` (`conform` live `merge_min_trial_index`, `breaks`), `OracleWorkerProtocolModel` & `ShrinkColdConfirmModel` (`Temporal` liveness + 7 `breaks`), `verify.property` (`plan_fuzz_shards`), `verify.compare` | Up to 3 workers; 2 valid replies before cap; 3 RPCs / 2 shrink steps |
-| `pkg/redis_interop` | `redis.Decoder` (`decode_value`, `Limits`) | `RedisDecModel` (`explore`, `Snapshot` + `refine_out`, `@derive(verify.Statechart)`, `ReachTracker`, `breaks`) + exhaustive 1..=32 B split unit test | Up to 3 frames, 1–4 B chunks, `max_bulk_len=16` |
-| `pkg/compress_interop` | `classify_mutant_outcome`, `std.compress.{zstd,gzip}`, `pkg/{lz4,xz}` | `CompressMutantVerdictModel` (`explore` 12 states, `conform`, 3 `breaks`), `CompressScratchReuseMatrixModel` (5×5 `conform`, `breaks`), `verify.property`, 2 `@budget(0)` | 3 C-status × 2 Blood-status × 2 byte-eq; 5×5 reuse pairs |
-| `pkg/yaml_interop` | `yaml.ParseScratch` + `yaml.Doc` | `YamlScratchReuseMatrixModel` (6×6 `explore`, `conform`, `breaks`), 2 `verify.property` | 6×6 cross-doc reuse matrix |
-| `pkg/md_interop` | `md.Renderer` reuse | `MdRendererReuseMatrixModel` (6×6 `explore`, `conform`, `breaks`), 2 `verify.property` | 6×6 cross-doc reuse matrix |
+| `pkg/compress_interop` | `classify_mutant_outcome` | `CompressMutantVerdictModel` (`explore` 12 states, `conform`, 3 `breaks`) | 3 C-status × 2 Blood-status × 2 byte-eq |
 | `pkg/bench_vs` | `build_comparison_report`, `summarize_samples`, `BenchTimer`, `fnv1a64` | `BenchGateModel` (`explore` 8 states, `conform`, 2 `breaks`), `Clock.Test` + `MemFs` live `BenchTimer` lifecycle test, `ensures` contract, `@budget(0, 0)` | 2-row comparison pair × `(ck_eq, b_noisy, e_noisy)` + 0-pair gate; unpaired `ok=false` checked by unit test |
 
 ## Property, contract, and unit coverage (remaining packages)
 
-| Package | Covered production code | Verification method |
+| Package | Covered code | Verification method |
 |---|---|---|
 | `pkg/grpc_interop` | `EchoRequest` protobuf3 bytes, `expected_fnv1a_checksum`, `classify_edge_space_result` | Independent hand-computed wire vectors + full 9-case waiver table |
 | `pkg/spanner_interop` | `wire.blood` (`pb_u64`, `pb_bytes`, `pb_str`, `encode_*`, `decode_*`) | `verify.property` (200 trials, 0..64 B arbitrary bytes), `@budget(0)` varint proof, roundtrip/truncation vectors |

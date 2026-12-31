@@ -7,8 +7,8 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 | Path | Role | Capabilities |
 |---|---|---|
 | `pkg/interop/` | `Outcome`, `CaseResult`, `SuiteReport`, `MultiSuiteScoreboard`, fail-closed redaction, shared `FuzzShard` planner (`shards.blood`), `@budget(0)` Markdown escaper, `DisclosureGateModel`, `ScoreboardGateModel` | `caps: []` |
-| `pkg/grpc_interop/` | Generated `bproto --grpc` stubs (`proto/interop/v1/interop.proto`), `h2c` client scenarios, `ServerConnection` target, unary bench helper | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `pkg/h2_interop/` | Concurrent `h2c` server pool over `http.H2Socket`, narrow RFC 7540 vs 9113 classifier for 5-shard `h2spec`, `H2ClassifyModel` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `pkg/grpc_interop/` | Generated `bproto --grpc` stubs (`proto/interop/v1/interop.proto`), `h2c` client scenarios, `ServerConnection` target, unary bench helper, `GrpcDeframerModel` (live Blood `grpc.Deframer` proof) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `pkg/h2_interop/` | Concurrent `h2c` server pool over `http.H2Socket`, narrow RFC 7540 vs 9113 classifier for 5-shard `h2spec`, `H2ClassifyModel`, `H2SansIoModel` (live Blood `http.H2Conn`), `WsFrameDecoderModel` (live Blood `http.ws_decode_frame`) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `pkg/spanner_interop/` | Blood gRPC `h2c` client vs Google C++ `grpc++` Cloud Spanner Emulator (6 cases) + `@budget(0)` varint proof | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `pkg/{toml,md,yaml,json,url}_interop/` | Pure conformance adapters, `benches.blood`, and `pkg/verify` reuse/non-trap proofs for TOML, CommonMark, YAML, JSON, and WHATWG URL | `caps: []` |
 | `pkg/compress_interop/` | Bidirectional & adversarial-mutant `std.Tape` fuzzer (`zstd`, `gzip`, `lz4`, `xz`) vs C reference codecs | `Process`, `Scheduler` |
@@ -18,10 +18,11 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 | `apps/blood-interop/` | CLI (`main.blood`, `bench_cli.blood`), modular runners (`runners.blood`, `suites_net.blood`, `suites_data.blood` with `--only`), NDJSON workers (`workers.blood`) | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `oracles/benchutil/` | Shared Go timing, RSS, FNV-1a, and `Row` JSON library | Go 1.26+ |
 | `oracles/workerpool/` | Shared Go NDJSON batch subprocess pool with mid-batch crash isolation and respawn | Go 1.26+ |
-| `oracles/*-go/` | 8 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.26+ |
-| `oracles/*-rs/` | 3 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.88+ |
+| `oracles/*-go/` | 8 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.27.3+ |
+| `oracles/*-rs/` | 3 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.89+ |
 | `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (`ONLY=` writes `target/bench-filtered.*`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
-| `docs/ADDING_A_TARGET.md` | Plug-in guide for adding a conformance suite or head-to-head benchmark | docs |
+| `docs/` | `ADDING_A_TARGET.md` (plug-in guide) and `CONFORMANCE.md` (full 15-suite matrix) | docs |
+| `.github/workflows/ci.yml` | GitHub Actions CI verifying SHA-256 Blood release, `check.sh`, `blood lint --dead`, `run-all.sh`, and `prove-empirical.sh` | CI |
 | `.agents/skills/verify-blood-interop/SKILL.md` | Use when editing covered Blood packages or triaging `pkg/verify` / `ensures` failures (see sibling `COVERAGE.md` for model map and bounds) | skill |
 
 ## Invariants

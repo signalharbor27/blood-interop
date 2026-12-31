@@ -1,4 +1,5 @@
 mod bench;
+mod bench_parsers;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -178,8 +179,22 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flag = args.get(1).map(|s| s.as_str());
     if flag == Some("--help") || flag == Some("-h") {
-        println!("compress-rs: C/Rust compression & serde_json differential oracle and benchmark");
-        println!("usage: compress-rs [--bench|--bench-single|--bench-par8 <payload-64k.bin> <payload-8k.json>]");
+        println!("compress-rs: C/Rust compression & SOTA parser differential oracle and benchmark");
+        println!("usage: compress-rs [--bench|--bench-single|--bench-par8 <payload-64k.bin> <payload-8k.json> | --bench-parsers <fix_dir> <cm_spec_json> [only]]");
+        return;
+    }
+    if flag == Some("--bench-parsers") {
+        let fix_dir = args.get(2).map(|s| s.as_str()).unwrap_or("");
+        let cm_spec = args.get(3).map(|s| s.as_str()).unwrap_or("");
+        let only = args.get(4).map(|s| s.as_str()).unwrap_or("");
+        if fix_dir.is_empty() || cm_spec.is_empty() {
+            eprintln!("usage: compress-rs --bench-parsers <fix_dir> <cm_spec_json> [only]");
+            std::process::exit(2);
+        }
+        if let Err(e) = bench_parsers::run_parser_benches(fix_dir, cm_spec, only) {
+            eprintln!("bench-parsers error: {e}");
+            std::process::exit(2);
+        }
         return;
     }
     if matches!(flag, Some("--bench" | "--bench-single" | "--bench-par8")) {

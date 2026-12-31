@@ -445,7 +445,7 @@ pub fn build_comparison_report_with_footprints(
     md.push_str("- **Blood toolchain:** `blood ${blood_version}` (`BLOOD_CPU=native --release --opt 3`)\n")
     md.push_str("- **External builds:** Rust/C `RUSTFLAGS=\"-C target-cpu=native\" cargo build --locked --release`; Go `GOAMD64=v3 go build`\n")
     md.push_str("- **Host:** ${host_info}\n")
-    md.push_str("- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), `taskset -c 2` single-core and `taskset -c 0-7` 8-core pinning across all engines, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, compressed sizes shown side-by-side.\n")
+    md.push_str("- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), pinned single-core (`taskset`) and 8-core (`taskset`) affinity across all engines, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, compressed sizes shown side-by-side.\n")
     let ck_status = if comparisons.len() == 0u64 {
         "FAIL (0 COMPARISON PAIRS)"
     } else if all_ok {
@@ -468,10 +468,10 @@ pub fn build_comparison_report_with_footprints(
     }
 
     md.push_str("\n## Comparison Notes\n\n")
-    md.push_str("- `rust-flate2-1.2.0` uses its default pure-Rust `miniz_oxide` backend (reusable `Compress`/`Decompress` state, not `zlib-ng`/`zlib-rs`).\n")
+    md.push_str("- `rust-flate2-zlib-rs-1.2.0` uses the SIMD-accelerated `zlib-rs` backend with reusable `Compress`/`Decompress` state.\n")
     md.push_str("- `blood-pkg-xz` produces larger compressed output than `c-liblzma` L1 (see Out Bytes column) and both allocate fresh encoder/decoder state per iteration.\n")
-    md.push_str("- `json-8k-parse` uses the same `f64` numeric checksum across all three engines; Blood parses number strings during the timed checksum walk and stores objects as flat key/value arrays, while Rust uses `BTreeMap` and Go uses `map[string]any`. `json-8k-typed` compares `@derive(std.Json)` against `serde_derive` and Go struct unmarshaling.\n")
-    md.push_str("- `yaml-4k-parse` allocates fresh `ParseScratch`/`Doc` per iteration on Blood (zero-copy scalar slices) vs fresh `yaml.Node` on Go (`gopkg.in/yaml.v3`).\n")
+    md.push_str("- `json-8k-parse` uses the same `f64` numeric checksum across all engines; Blood stores objects as flat key/value arrays (`serde_json` uses `BTreeMap`, `sonic-rs` uses SIMD lazy/flat values, Go uses `map[string]any`). `json-8k-typed` compares `@derive(std.Json)` against `sonic-rs` SIMD, `serde_json`, and Go struct unmarshaling.\n")
+    md.push_str("- `yaml-4k-parse` allocates fresh docs per iteration on every engine (`ParseScratch`/`Doc` zero-copy scalar slices in Blood vs `yaml-rust2` DOM in Rust and `yaml.Node` in Go).\n")
     md.push_str("- `grpc-server-*` and `http1-keepalive-4000` run clean echo-only servers with no inspection middleware and are timed from the client process (Peak RSS shown as `n/a`). Sequential single-process workloads share process `VmHWM`.\n")
 
     if footprints.len() > 0u64 {
