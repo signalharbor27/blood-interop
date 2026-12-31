@@ -7,7 +7,8 @@
 1. Create `pkg/<name>_interop/` with `caps: []` in `package.blood` (put `verify` in `test_deps`). Add the adapter, `handle_ndjson_line(...) -> str`, and `<name>_interop_tests.blood`. Register the package in `workspace.blood` and `apps/blood-interop/package.blood`.
 2. Add an oracle under `oracles/<name>-go/` (or `-rs/`) pinned by SHA-256 or lockfile, with self-tests passing under `go test -race` or `cargo test --locked`. Emit `OracleClientPayload` JSON (`{ oracle_version, cases: [{ id, outcome, detail, oracle_ref }] }`) on stdout.
 3. Add a worker loop in `apps/blood-interop/workers.blood`, one `CorpusSpec` arm in `corpus_spec_for` (`apps/blood-interop/suites_data.blood`), one dispatch arm in `main.blood`, and one `fork` entry calling `run_corpus_timed` in `runners.blood`.
-4. Run `BLOOD_CC=clang-18 sh scripts/check.sh` and `./target/blood-interop all --only <name>`.
+4. For non-corpus targets that compile Blood release artifacts (`staticlib`/`cdylib`/standalone binaries) instead of reading NDJSON stdin, follow `apps/native_fixture/` + `oracles/native-go/`: register the fixture in `workspace.blood` (not `apps/blood-interop/package.blood`), prepare its release kit in `scripts/check.sh`, add its `main` entry to `blood lint --dead`, and call `exec_external_json_suite` from `suites_data.blood`. Keep tracked upstream gaps inside the oracle with exact defect signatures (`upstream-tracked:` -> `upstream-resolved:`) so `canary.yml` highlights fixes and `ci.yml` blocks stale trackers on version bumps.
+5. Run `BLOOD_CC=clang-18 sh scripts/check.sh` and `./target/blood-interop all --only <name>`.
 
 ## New Head-to-Head Benchmark
 

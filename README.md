@@ -12,24 +12,24 @@
 
 </div>
 
-`blood-interop` tests Blood `0.0.28` packages against pinned Go, Rust, and C reference implementations and official test suites (`4,097/4,104` passing across 25 suites in ~0.37 s, with 7 known spec ambiguities withheld by default). Parallel `std.Tape` fuzzers emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes. Raw outputs write to gitignored `results/private/`; public stdout fails closed until cases are cleared by `<suite>:<oracle>:<case_id>`. A daily [Release Canary](.github/workflows/canary.yml) workflow checks the latest `anomalyco/blood` release tag and posts the scoreboard to the workflow summary without filing issues automatically.
+`blood-interop` tests Blood `0.0.28` packages and release native-host artifacts against pinned Go, Rust, C, CPython, Node.js, and Bun reference implementations and official test suites (`4,123/4,139` passing across 26 suites in ~2.6 s, with 9 non-goals and 7 known spec ambiguities withheld by default). Parallel `std.Tape` fuzzers emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes. Raw outputs write to gitignored `results/private/`; public stdout fails closed until cases are cleared by `<suite>:<oracle>:<case_id>`. A daily [Release Canary](.github/workflows/canary.yml) workflow checks the latest `anomalyco/blood` release tag, surfaces newly resolved tracked upstream issues, and posts the scoreboard to the workflow summary without filing issues automatically.
 
 ## Get started
 
-Requires Blood `0.0.28`, Clang 16+ (`BLOOD_CC`), Go 1.27.3+, and Rust 1.89+. `redis-server` 7.4+ and the Linux Cloud Spanner Emulator are optional and skipped as documented non-goals when absent.
+Requires Blood `0.0.28`, Clang 16+ (`BLOOD_CC`), Go 1.27.3+, Rust 1.89+, Python 3 with headers (`python3-dev`), Node.js 22+, and Bun 1.4+. `redis-server` 7.4+, the Linux Cloud Spanner Emulator, and `gperftools` (`libprofiler`) are optional locally and skipped as documented non-goals when absent (CI installs `libgoogle-perftools-dev` and sets `NATIVE_REQUIRE_PROFILER=1`).
 
 ```sh
-BLOOD_CC=clang-18 sh scripts/check.sh          # build, lint, self-test oracles, formal checks
-sh scripts/run-all.sh                          # run all 25 conformance suites
+BLOOD_CC=clang-18 sh scripts/check.sh          # build, lint, dead-def check, self-test oracles, formal checks, prepare native kit
+sh scripts/run-all.sh                          # run all 26 conformance suites
 BLOOD_CC=clang-18 sh scripts/bench-vs.sh       # head-to-head benchmarks (use ONLY=bsqlite,crypto to filter)
 sh scripts/prove-empirical.sh                  # fault-injection, SIGINT-reap, and 3x determinism proofs
 ```
 
-Targeted runs: `./target/blood-interop all --only bsqlite,tls,x509`, `./target/blood-interop bsqlite --trials 200`, `./target/blood-interop parquet --replay bt1_...`, `./target/blood-interop bench-diff --diff-base base.json --diff-head head.json`. See [docs/ADDING_A_TARGET.md](docs/ADDING_A_TARGET.md) to plug in a new suite or benchmark.
+Targeted runs: `./target/blood-interop all --only native,bsqlite,tls`, `./target/blood-interop native --json`, `./target/blood-interop bsqlite --trials 200`, `./target/blood-interop parquet --replay bt1_...`, `./target/blood-interop bench-diff --diff-base base.json --diff-head head.json`. See [docs/ADDING_A_TARGET.md](docs/ADDING_A_TARGET.md) to plug in a new suite or benchmark.
 
 ## Highlights
 
-- **Conformance ([docs/CONFORMANCE.md](docs/CONFORMANCE.md)):** 25 suites covering pure-Blood `pkg/bsqlite` vs bundled C `libsqlite3 3.51.1` (bidirectional B-tree/WAL/FTS5/freelist/alternating handoff + `std.Tape` SQL fuzz), live TLS 1.3 (`tls.Unaudited` + `tls.awslc.Live` client/server vs Go `crypto/tls` + Rust `rustls 0.23.49`), RFC 5280 X.509 (`go-x509`, 18/18 incl. `GHSA-xgp8-3hg3-c2mh` and EKU), gRPC (`grpc-go` + Rust `tonic` + Blood server), HTTP/2 (`h2spec`), HTTP/1.1 framing (Go `net/http` + Rust `hyper`), Redis (`redis-server`), Cloud Spanner (`grpc++` emulator), TOML (`toml-test`), CommonMark 0.31.2, YAML (`yaml-test-suite`), JSON (`JSONTestSuite`), WHATWG URL (`WPT`), compression (`libzstd`/`liblz4`/`liblzma`/`zlib-rs`), Parquet (`parquet-rs`), and Arrow IPC (`arrow-rs`).
+- **Conformance ([docs/CONFORMANCE.md](docs/CONFORMANCE.md)):** 26 suites covering native-host embedding and Day-2 observability (`native-embed-obs`: release `staticlib`/`cdylib` in C, CPython, Node.js, and Bun; ELF symbol visibility and dynamic TLS; Build-ID/DWARF crash traces; `gperftools` CPU sampling; and tracked upstream gaps), pure-Blood `pkg/bsqlite` vs bundled C `libsqlite3 3.51.1` (bidirectional B-tree/WAL/FTS5/freelist/alternating handoff + `std.Tape` SQL fuzz), live TLS 1.3 (`tls.Unaudited` + `tls.awslc.Live` client/server vs Go `crypto/tls` + Rust `rustls 0.23.49`), RFC 5280 X.509 (`go-x509`, 18/18 incl. `GHSA-xgp8-3hg3-c2mh` and EKU), gRPC (`grpc-go` + Rust `tonic` + Blood server), HTTP/2 (`h2spec`), HTTP/1.1 framing (Go `net/http` + Rust `hyper`), Redis (`redis-server`), Cloud Spanner (`grpc++` emulator), TOML (`toml-test`), CommonMark 0.31.2, YAML (`yaml-test-suite`), JSON (`JSONTestSuite`), WHATWG URL (`WPT`), compression (`libzstd`/`liblz4`/`liblzma`/`zlib-rs`), Parquet (`parquet-rs`), and Arrow IPC (`arrow-rs`).
 - **Benchmarks ([benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md)):** 58 checksum-verified pairs across 30 workloads on AMD EPYC 9354P (`BLOOD_CPU=native --release --opt 3`, `RUSTFLAGS="-C target-cpu=native"`, `CFLAGS="-O3 -march=native"` for bundled C `libsqlite3`, `GOAMD64=v3`, `taskset`-pinned `single=c28, srv=c29, par8=c16-23`, 120 ms warmup, 9 × 180 ms samples). Selected non-noisy (`CV <= 5.0%`) pairs below; the full report includes Go, `bsqlite-point-lookup-1000`, `bsqlite-range-agg-10k`, `url`/`commonmark`, 8-core `par8`, `zstd`, `argon2id-4m`, gRPC, HTTP/1.1, TLS 1.3, footprint (`15.1 MiB` binary incl. AWS-LC and `bsqlite`, `673.0 us` cold-start), setup disclosures, and every `NOISY` (`CV > 5.0%`) flag (`30/58` pairs on shared host load):
 
 | Workload | Blood | Reference opponent | Ratio | CV% (B / E) |
@@ -55,7 +55,7 @@ Targeted runs: `./target/blood-interop all --only bsqlite,tls,x509`, `./target/b
 - **9 models verify Blood packages directly:** `bsqlite.Database` (transactions, savepoints, `ROLLBACK TO`/`RELEASE`/`COMMIT`/`ROLLBACK` atomicity), `grpc.Deframer` (envelope framing, chunk splits, sticky poison), `http.H2Conn` (Sans-I/O RFC 9113 client/server streams, cancel, drain), `http.ws_decode_frame` (RFC 6455 framing/rejection), `tls.Tls` (TLS 1.3 record layer, `KeyUpdate`, post-update send, `close_notify`, sticky tamper fail-closed), `redis.Decoder` (chunk-split RESP3), and scratch/renderer reuse on `std.compress`, `pkg/yaml`, and `pkg/md`.
 - **9 models verify `blood-interop` harness gates:** fail-closed redaction, scoreboard clearance scoping, `h2spec` RFC 9113 waiver classifier, NDJSON worker framing, parallel shard merge, worker/shrink liveness, compression mutant classification, and benchmark parity/noise gating.
 
-`scripts/prove-empirical.sh` tests the compiled binaries against 8 injected faults and bad-replay/dead-oracle checks, `SIGINT` process-group reaping, 3x consecutive determinism across all 25 suites, and zero leaked oracle processes across all 16 binaries.
+`scripts/prove-empirical.sh` tests the compiled binaries against 11 injected faults, bad-replay, and dead-oracle checks (including relinked native symbol leaks and wrong checksums), `SIGINT` process-group and fork-grandchild reaping, 3x consecutive determinism across all 26 suites, and zero leaked oracle processes across all 17 binaries.
 
 ## Disclosure
 

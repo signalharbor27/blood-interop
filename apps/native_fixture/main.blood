@@ -1,0 +1,60 @@
+/// Standalone observability executable (`native_fixture.main`) for symbolized vs stripped
+/// crash backtraces (`#2852`, `#12264`) and standalone `PoolTasks` trap containment (`#9085`).
+namespace native_fixture
+
+@overflow(wrap)
+priv fn crash_leaf(seed: u64, denom: u64) -> u64 {
+    let scaled = (seed * 0x9e3779b97f4a7c15u64) ^ 0x55aa55aau64
+    scaled / denom
+}
+
+@overflow(wrap)
+priv fn crash_caller(argc: u64) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < argc + 4u64 {
+        acc = (acc + i * 17u64) ^ 0x1234u64
+        i += 1u64
+    }
+    let denom = if argc == 1u64 { 0u64 } else { argc }
+    crash_leaf(acc, denom)
+}
+
+priv fn run_task_mode(poison: u64) -> u64
+    needs { std.tasks.Tasks }
+{
+    let buf: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    par_checksum_work(buf.view_of(), poison)
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio }
+{
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.write_out("ok\n") catch { std.sys.IoError { .. } => return 2u8 }
+        return 0u8
+    }
+    let mode = args[0]
+    if mode == "ok" {
+        std.sys.Stdio.write_out("ok\n") catch { std.sys.IoError { .. } => return 2u8 }
+        return 0u8
+    }
+    if mode == "crash" {
+        let v = crash_caller(args.len())
+        std.sys.Stdio.write_out("unexpected ${v}\n") catch { std.sys.IoError { .. } => return 2u8 }
+        return 0u8
+    }
+    if mode == "task-ok" {
+        let sum = provide { std.tasks.PoolTasks } { run_task_mode(0u64) }
+        std.sys.Stdio.write_out("task-ok ${sum}\n") catch { std.sys.IoError { .. } => return 2u8 }
+        return 0u8
+    }
+    if mode == "task-trap" {
+        let sum = provide { std.tasks.PoolTasks } { run_task_mode(2u64) }
+        std.sys.Stdio.write_out("survived ${sum}\n") catch { std.sys.IoError { .. } => return 2u8 }
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("unknown mode: ${mode}")
+    2u8
+}

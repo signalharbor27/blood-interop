@@ -26,13 +26,24 @@ jobs:
     env:
       BLOOD_VERSION: ${{ inputs.blood_version || '0.0.28' }}
       BLOOD_CC: clang-18
+      NATIVE_REQUIRE_PROFILER: "1"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system packages (Clang 18, Redis, jq)
+      - name: Install system packages (Clang 18, Redis, jq, Python dev, gperftools)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-18 lld-18 redis-server jq
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 redis-server jq python3-dev libgoogle-perftools-dev binutils
+
+      - name: Set up Node.js 22.23.4
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.4"
+
+      - name: Set up Bun 1.4.4
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
 
       - name: Set up Go 1.27.3
         uses: actions/setup-go@v5
@@ -98,13 +109,14 @@ jobs:
       - name: Build, lint, self-test oracles, and run formal pkg/verify checks
         run: sh scripts/check.sh
 
-      - name: Check zero dead hand-written Blood definitions
+      - name: Run conformance suites (fail-closed public output) & stale-waiver gate
         run: |
-          BLOOD_FILES=$(find apps pkg -name '*.blood' ! -name '*_tests.blood' ! -name 'benches.blood' ! -path '*/gen/*' | sort)
-          blood lint --dead --entry blood_interop.main $BLOOD_FILES
-
-      - name: Run conformance suites (fail-closed public output)
-        run: TRIALS=50 sh scripts/run-all.sh
+          TRIALS=50 sh scripts/run-all.sh --blood-version "$BLOOD_VERSION"
+          resolved="$(jq -r '[.suites[].cases[] | select(.oracle_ref | startswith("upstream-resolved:")) | "\(.id) (\(.oracle_ref))"] | join(", ")' results/private/all.json)"
+          if [ -n "$resolved" ]; then
+            echo "error: pinned Blood ${BLOOD_VERSION} resolved tracked gap(s): ${resolved} — promote them to mandatory tests in oracles/native-go/probes.go" >&2
+            exit 1
+          fi
 
       - name: Run empirical fault-injection, SIGINT-reap, and determinism proofs
         run: sh scripts/prove-empirical.sh

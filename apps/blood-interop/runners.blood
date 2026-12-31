@@ -262,6 +262,12 @@ pub fn run_all(args: Args) -> u8
                 timed_report(exec_parquet_or_arrow(args, true), "arrow-ipc", "arrow-rs", args.blood_version, t0)
             }
         }
+        let t_native: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "native") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_native(args), "native-embed-obs", "native-go", args.blood_version, t0)
+            }
+        }
         let t_bsqlite: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
             if !only_matches(only, "bsqlite") { no_report() } else {
                 let t0 = std.perf.now_ns()
@@ -286,7 +292,7 @@ pub fn run_all(args: Args) -> u8
             timed_report(exec_spanner(args), "grpc-spanner-cpp", "cloud-spanner-emulator", args.blood_version, t0)
         }
         let out: Vec<interop.SuiteReport> = []
-        let joined: [Option<interop.SuiteReport>; 25] = [
+        let joined: [Option<interop.SuiteReport>; 26] = [
             std.tasks.Task.join_ok(move t_go),
             std.tasks.Task.join_ok(move t_tonic),
             std.tasks.Task.join_ok(move t_srv),
@@ -312,6 +318,7 @@ pub fn run_all(args: Args) -> u8
             std.tasks.Task.join_ok(move t_comp),
             std.tasks.Task.join_ok(move t_pq),
             std.tasks.Task.join_ok(move t_ar),
+            std.tasks.Task.join_ok(move t_native),
         ]
         for item in move joined {
             if item is .Some(rep) {

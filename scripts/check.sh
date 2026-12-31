@@ -50,6 +50,9 @@ if [ "$lint_out" != "ok: 0 lint findings" ]; then
     echo "error: expected strictly 0 lint findings (no warnings, no advice)" >&2
     exit 1
 fi
+dead_targets=$(find apps pkg -name '*.blood' ! -name '*_tests.blood' ! -name 'benches.blood' ! -path '*/gen/*' | sort)
+# shellcheck disable=SC2086
+blood lint --dead --entry blood_interop.main --entry native_fixture.main $dead_targets
 
 echo "==> Blood unit, @budget(0), & formal pkg/verify tests (uncached native + BLOOD_RT_SCRUB=1)"
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
@@ -82,5 +85,9 @@ done
 
 echo "==> Build blood-interop CLI binary (BLOOD_CPU=native --release --opt 3)"
 BLOOD_CPU="${BLOOD_CPU:-native}" blood build --release --opt 3 blood_interop.main -o target/blood-interop
+
+echo "==> Prepare release native-host kit & smoke native suite via CLI"
+./target/native-oracle --prepare target/native --root .
+./target/blood-interop native --json >/dev/null
 
 echo "ok: blood-interop check gate passed"

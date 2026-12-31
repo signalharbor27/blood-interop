@@ -1,0 +1,34 @@
+/// Independent-oracle unit tests for `native_fixture` (hand-computed FNV-1a 64-bit vectors).
+namespace native_fixture
+
+test "fnv1a matches RFC/standard 64-bit vectors" {
+    let empty: [u8; 0] = []
+    assert nf_checksum(empty) == 0xcbf29ce484222325u64
+
+    let abc: [u8; 3] = ['a', 'b', 'c']
+    assert nf_checksum(abc) == 0xe71fa2190541574bu64
+
+    let foobar: [u8; 6] = ['f', 'o', 'o', 'b', 'a', 'r']
+    assert nf_checksum(foobar) == 0x85944171f73967e8u64
+}
+
+test "xor_inplace mutates in place and status inverts bytes" {
+    let buf: [u8; 3] = [0x61u8, 0x62u8, 0x63u8]
+    let after = nf_xor_inplace(mut buf, 0x5au8)
+    assert buf[0] == 0x3bu8 && buf[1] == 0x38u8 && buf[2] == 0x39u8
+    assert after == 0x9bec5e1849157c2du64
+
+    let src: [u8; 4] = [0x00u8, 0x0fu8, 0xf0u8, 0xffu8]
+    let dst: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert nf_status(src, mut dst) == 0i32
+    assert dst[0] == 0xffu8 && dst[1] == 0xf0u8 && dst[2] == 0x0fu8 && dst[3] == 0x00u8
+}
+
+test "div, alloc_trap, par_checksum, and spin succeed on clean inputs" {
+    assert nf_div(42i64, 7i64) == 6i64
+    let v = nf_alloc_trap(256u64, 4i64)
+    assert v != 0u64
+    let data: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    assert nf_par_checksum(data, 0u64) == 0xce9766570c0beb95u64
+    assert nf_spin(data, 4u64) == 0x9b550727a7b60b13u64
+}

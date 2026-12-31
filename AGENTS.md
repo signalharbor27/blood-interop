@@ -18,13 +18,14 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 | `pkg/bsqlite_interop/` | Bidirectional pure-Blood `pkg/bsqlite` vs bundled C `libsqlite3` (`sqlite-rs`) conformance suite (11 cases incl. WAL/FTS5/freelist/alternating handoff/corrupt fail-closed/`std.Tape` SQL fuzz + `--replay`) and `BsqliteTxModel` (`pkg/verify` transaction/savepoint Statechart + `refine_out`) | `Clock`, `Fs`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `pkg/bench_vs/` | `BenchTimer` (`Clock.Test`-verified), deterministic shared fixtures, FNV-1a/DOM/typed/columnar/parallel (`par8`)/crypto/`bsqlite` workloads, CV noise flagger, `BenchGateModel`, footprint/report renderer, and `bench-diff` release regression gate (`diff.blood`) | `Clock`, `Fs`, `Scheduler` |
 | `apps/blood-interop/` | CLI (`main.blood`, `bench_cli.blood` incl. `bench-diff`) with root `tls.awslc`/`crypto.awslc` wiring, modular runners (`runners.blood`, `suites_net.blood`, `suites_tls.blood`, `suites_data.blood` with `--only`), NDJSON workers (`workers.blood`), RFC crypto vector tests (`awslc_tests.blood`) | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio`, FFI (`tls.awslc`, `crypto.awslc`) |
+| `apps/native_fixture/` | Release-built C-ABI fixture (`@export("nf_*")`) and standalone observability executable (`native_fixture.main`) exercised by `oracles/native-go` (not imported by `apps/blood-interop`) | `Env`, `Scheduler`, `Stdio`, FFI (`nf_*`) |
 | `oracles/benchutil/` | Shared Go timing, RSS, FNV-1a, and `Row` JSON library | Go 1.26+ |
 | `oracles/workerpool/` | Shared Go NDJSON batch subprocess pool with mid-batch crash isolation and respawn | Go 1.26+ |
-| `oracles/*-go/` | 9 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `tls-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.27.3+ |
+| `oracles/*-go/` | 10 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `tls-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`, `native-go`) | Go 1.27.3+ |
 | `oracles/*-rs/` | 5 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `tls-rustls-rs` + `aws-lc-rs 1.20` + `argon2`, `sqlite-rs` bundling C `libsqlite3 3.51.1`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.89+ |
-| `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (enforces `GOAMD64=v3` + native sentinel on `SKIP_BUILD=1`; `ONLY=` writes `target/bench-filtered.*`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
-| `docs/` | `ADDING_A_TARGET.md` (plug-in guide) and `CONFORMANCE.md` (full 25-suite matrix) | docs |
-| `.github/workflows/` | `ci.yml` (pinned Blood release SHA-256 verify, `check.sh`, `blood lint --dead`, `run-all.sh`, `prove-empirical.sh`) and `canary.yml` (daily/dispatch canary against latest `anomalyco/blood` release; posts summary, never auto-files issues) | CI |
+| `scripts/` | Auto-discovering `check.sh` (incl. `blood lint --dead` and `native-oracle --prepare`), `bench-vs.sh` (enforces `GOAMD64=v3` + native sentinel on `SKIP_BUILD=1`; `ONLY=` writes `target/bench-filtered.*`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
+| `docs/` | `ADDING_A_TARGET.md` (plug-in guide) and `CONFORMANCE.md` (full 26-suite matrix) | docs |
+| `.github/workflows/` | `ci.yml` (pinned Blood release SHA-256 verify, `check.sh`, `run-all.sh` + stale-waiver gate, `prove-empirical.sh`) and `canary.yml` (daily/dispatch canary against latest `anomalyco/blood` release; surfaces newly resolved tracked upstream issues; never auto-files issues) | CI |
 | `.agents/skills/verify-blood-interop/SKILL.md` | Use when editing covered Blood packages or triaging `pkg/verify` / `ensures` failures (see sibling `COVERAGE.md` for model map and bounds) | skill |
 
 ## Invariants

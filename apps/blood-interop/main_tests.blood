@@ -35,6 +35,16 @@ test "only_matches enforces exact trimmed tokens without substring leaks" {
     assert only_matches(" md , yaml ", "md")
     assert only_matches(" md , yaml ", "yaml")
     assert !only_matches(" md , yaml ", "json")
+    assert only_matches("native", "native")
+    assert !only_matches("native", "native-extra")
+}
+
+test "cli.parse handles native suite and kit flags" {
+    let parsed = cli.parse<Args>(["native", "--native-bin", "/tmp/nat", "--native-dir", "/tmp/kit", "--json"])?
+    assert parsed.suite == "native"
+    assert parsed.native_bin == "/tmp/nat"
+    assert parsed.native_dir == "/tmp/kit"
+    assert parsed.json
 }
 
 test "formal/verify: parse_ready_line enforces valid u16 port bounds" {

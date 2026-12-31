@@ -1,6 +1,6 @@
 # Conformance Matrix
 
-Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`4,097/4,104` passing across 25 suites in ~0.37 s, 0 divergences, 0 oracle bugs).
+Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`4,123/4,139` passing across 26 suites in ~2.6 s, 0 divergences, 0 oracle bugs; 27/35 pass on `native-embed-obs` in CI with `libprofiler` installed).
 
 | Suite | Blood target | External oracle | Result | Scope |
 |---|---|---|---:|---|
@@ -29,6 +29,20 @@ Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`4,097/4,104` passing acr
 | `compress` | `std.compress.{zstd,gzip}`, `pkg/{lz4,xz}` | C `libzstd`, `liblz4`, `liblzma`, `flate2/zlib-rs` | 8/8 | Bidirectional corpus, bomb/truncation guards, parallel `std.Tape` mutant fuzzing |
 | `parquet` | `pkg/parquet` writer & reader | Apache `parquet-rs 60.3.0` | 10/10 | 4 codecs, PLAIN/dict/multi-page, Thrift CRC-32, 24 types, reader stats parity, 3-RG pruning, fuzz + `--replay` |
 | `arrow` | `pkg/arrow` IPC Stream & File | Apache `arrow-rs 60.3.0` | 8/8 | Stream & Feather v2, `None`/`Lz4Frame`/`Zstd`, 8/64 alignment, nested/dict, slicing, fuzz + `--replay` |
+| `native` | `apps/native_fixture` (`staticlib`, `cdylib`, `--rt-prefix`, `--symbols`) | C, CPython, Node.js, Bun, ELF/`gperftools` (`native-go`) | 26/35 (27/35 CI) | Zero-copy slices, `Py_buffer` + GIL release, shared N-API `.node` sync/async/`worker_threads`, `fork()`, `dlclose`, symbol/TLS hygiene, Build-ID/DWARF crash traces, CPU profile attribution, and 8 tracked upstream gap signatures |
+
+## Tracked upstream gaps (`native-embed-obs`, 8 cases)
+
+`oracles/native-go` distinguishes mandatory passes, exact upstream-tracked defect signatures (`DocumentedNonGoal` with `upstream-tracked: anomalyco/blood#<N>`), and regressions (`Divergence`, withheld). On Blood `0.0.28`:
+
+- **`anomalyco/blood#7593` (`c/trap-zero-sentinel`):** trapped C-ABI status calls return `0`, requiring callers to check `blood_last_trap_code()`.
+- **`anomalyco/blood#950` (`c/alloc-cleanup-static`, `c/alloc-cleanup-cdylib`):** trapped calls retain live heap allocations (~100% of allocated bytes per trap, measured via glibc `mallinfo`/`mallinfo2` with positive retained and normal controls).
+- **`anomalyco/blood#13310` (`c/dlclose-live-thread-plugin`, `c/dlclose-live-thread-cdylib`):** unloading an unretained shared object before an allocating worker thread exits triggers `SIGSEGV` during TLS teardown (`-Wl,-z,nodelete` and joined-worker controls pass).
+- **`anomalyco/blood#2852` (`obs/stripped-offline-symbolization`):** stripped Linux PIE crash output prints ASLR absolute PCs without a load base or module-relative offsets.
+- **`anomalyco/blood#12264` (`obs/structured-crash-record`):** release crash output omits the binary GNU Build-ID and structured crash metadata.
+- **`anomalyco/blood#9085` (`obs/standalone-task-trap`):** standalone Blood executables exit `101` when a forked `PoolTasks` task traps (embedded C-ABI calls already contain it and pass).
+
+When a newer Blood release fixes a tracked gap, `native-go` emits `pass` with `oracle_ref: "upstream-resolved: anomalyco/blood#<N>"`. `canary.yml` reports those fixes in the workflow summary, and `ci.yml` fails if a pinned release keeps a resolved tracker in `oracles/native-go/probes.go`. `profiler/gperftools-cpu` skips cleanly as `optional-host-dep: libprofiler` on local machines without `gperftools` and is required in CI via `NATIVE_REQUIRE_PROFILER=1`.
 
 ## Withheld cases (7)
 
