@@ -102,7 +102,7 @@ test "build_comparison_report verifies checksum parity, speedup math, and NOISY 
         rss_kib: 10_240u64,
         note: "level=3",
     }
-    let (md1, json1, ok1) = build_comparison_report([b_ok.clone(), e_ok], "test-host", "0.0.27")
+    let (md1, json1, ok1) = build_comparison_report([b_ok.clone(), e_ok], "test-host", "0.0.28")
     assert ok1
     assert md1.contains("**2.00x Blood**")
     assert md1.contains("NOISY")
@@ -123,7 +123,7 @@ test "build_comparison_report verifies checksum parity, speedup math, and NOISY 
         rss_kib: 10_240u64,
         note: "level=3",
     }
-    let (md2, _, ok2) = build_comparison_report([b_ok, e_bad], "test-host", "0.0.27")
+    let (md2, _, ok2) = build_comparison_report([b_ok, e_bad], "test-host", "0.0.28")
     assert !ok2
     assert md2.contains("CHECKSUM MISMATCH")
 
@@ -159,7 +159,7 @@ test "build_comparison_report verifies checksum parity, speedup math, and NOISY 
         rss_kib: 10_240u64,
         note: "level=3",
     }
-    let (md3, _, ok3) = build_comparison_report([b_fail, e_zero], "test-host", "0.0.27")
+    let (md3, _, ok3) = build_comparison_report([b_fail, e_zero], "test-host", "0.0.28")
     assert !ok3
     assert md3.contains("CHECKSUM MISMATCH")
 
@@ -210,7 +210,7 @@ test "build_comparison_report verifies checksum parity, speedup math, and NOISY 
         rss_kib: 10_240u64,
         note: "level=3",
     }
-    let (_, _, ok4) = build_comparison_report([b_ok2, e_ok2, unpaired_fail], "test-host", "0.0.27")
+    let (_, _, ok4) = build_comparison_report([b_ok2, e_ok2, unpaired_fail], "test-host", "0.0.28")
     assert !ok4
 }
 

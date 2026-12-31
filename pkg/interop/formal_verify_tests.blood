@@ -204,7 +204,7 @@ impl verify.Sut<GateState, GateAct> for DisclosureGateSut {
         // Record per-step production outputs for Spec.refine_out verification.
         let meta = SuiteMeta {
             suite: "formal-gate",
-            blood_version: "0.0.27",
+            blood_version: "0.0.28",
             oracle_name: "formal-oracle",
             oracle_version: "1.0",
         }
@@ -224,7 +224,7 @@ impl verify.Sut<GateState, GateAct> for DisclosureGateSut {
     fn observe(sut: Self) -> GateState {
         let meta = SuiteMeta {
             suite: "formal-gate",
-            blood_version: "0.0.27",
+            blood_version: "0.0.28",
             oracle_name: "formal-oracle",
             oracle_version: "1.0",
         }
@@ -458,8 +458,8 @@ impl verify.Sut<BoardState, BoardAct> for ScoreboardGateSut {
     }
 
     fn observe(sut: Self) -> BoardState {
-        let m_go = SuiteMeta { suite: "grpc", blood_version: "0.0.27\"q", oracle_name: "go", oracle_version: "1" }
-        let m_rs = SuiteMeta { suite: "grpc", blood_version: "0.0.27\"q", oracle_name: "rs", oracle_version: "1" }
+        let m_go = SuiteMeta { suite: "grpc", blood_version: "0.0.28\"q", oracle_name: "go", oracle_version: "1" }
+        let m_rs = SuiteMeta { suite: "grpc", blood_version: "0.0.28\"q", oracle_name: "rs", oracle_version: "1" }
         let c_go = if sut.go_div {
             CaseResult.divergence("dup", "GO_SECRET", "GO_REF")
         } else {
@@ -470,7 +470,7 @@ impl verify.Sut<BoardState, BoardAct> for ScoreboardGateSut {
         } else {
             CaseResult.pass("dup", "ok", "RS_OK")
         }
-        let raw = MultiSuiteScoreboard.new("0.0.27\"q", [
+        let raw = MultiSuiteScoreboard.new("0.0.28\"q", [
             SuiteReport.from_cases(m_go, [move c_go]),
             SuiteReport.from_cases(m_rs, [move c_rs]),
         ])

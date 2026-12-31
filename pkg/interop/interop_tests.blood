@@ -11,7 +11,7 @@ test "from_cases tallies every Outcome variant accurately" {
         CaseResult.oracle_bug("oracle-crash", "exit 2", "grpc-go"),
         CaseResult.withheld("hpack-trap-secret", "bounds_check at hpack.blood", "private"),
     ]
-    let meta = SuiteMeta { suite: "grpc-h2c", blood_version: "0.0.27", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
+    let meta = SuiteMeta { suite: "grpc-h2c", blood_version: "0.0.28", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
     let report = SuiteReport.from_cases(meta, move cases)
     assert report.schema_version == 1
     assert !report.redacted
@@ -36,7 +36,7 @@ test "redact_for_public fails closed on uncleared diagnostics and preserves only
         CaseResult.divergence("uncleared-parser-bug", "unexpected trap in decoder", "grpc-go"),
         CaseResult.spec_ambiguous("cleared-edge-space", "RFC 9113 vs gRPC edge 0x20", "grpc-go"),
     ]
-    let meta = SuiteMeta { suite: "grpc-h2c", blood_version: "0.0.27", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
+    let meta = SuiteMeta { suite: "grpc-h2c", blood_version: "0.0.28", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
     let raw = SuiteReport.from_cases(meta, move cases)
 
     // With empty cleared_ids, BOTH withheld AND uncleared divergence/ambiguity are redacted.
@@ -74,7 +74,7 @@ test "redact_for_public fails closed on uncleared diagnostics and preserves only
 }
 
 test "exit_code maps clean pass, divergence, withheld, empty suite, and oracle error" {
-    let meta = SuiteMeta { suite: "s", blood_version: "0.0.27", oracle_name: "o", oracle_version: "1" }
+    let meta = SuiteMeta { suite: "s", blood_version: "0.0.28", oracle_name: "o", oracle_version: "1" }
     let clean: Vec<CaseResult> = [
         CaseResult.pass("a", "ok", "ref"),
         CaseResult.documented_non_goal("b", "skip", "ref"),

@@ -1,6 +1,6 @@
 # Conformance Matrix
 
-Results on Blood `0.0.27` via `sh scripts/run-all.sh` (`3,980/3,987` passing in ~0.35 s, 0 divergences, 0 oracle bugs).
+Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`3,980/3,987` passing in ~0.36 s, 0 divergences, 0 oracle bugs).
 
 | Suite | Blood target | External oracle | Result | Scope |
 |---|---|---|---:|---|

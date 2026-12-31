@@ -7,7 +7,7 @@ test "memfs: private-json preserves raw secret diagnostics while public output f
         std.sys.Fs.make_dir_all("/mem/private")?
         let meta = interop.SuiteMeta {
             suite: "memfs-suite",
-            blood_version: "0.0.27",
+            blood_version: "0.0.28",
             oracle_name: "memfs-oracle",
             oracle_version: "1.0",
         }

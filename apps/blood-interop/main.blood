@@ -36,7 +36,7 @@ pub struct Args {
     pub rs_oracle_bin: str,
     @cli.Command(long: "oracle-name", default: "grpc-go", help: "Oracle label recorded in gRPC reports")
     pub oracle_name: str,
-    @cli.Command(long: "blood-version", default: "0.0.27", help: "Blood toolchain version recorded in reports")
+    @cli.Command(long: "blood-version", default: "0.0.28", help: "Blood toolchain version recorded in reports")
     pub blood_version: str,
     @cli.Command(long: "seed", default: "42", help: "Base seed for std.Tape differential fuzzing")
     pub seed: u64,

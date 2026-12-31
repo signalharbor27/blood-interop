@@ -4,7 +4,7 @@ namespace interop
 pub fn bench_redact_and_json_16_cases(mut b: std.perf.Bencher) -> u64 {
     let meta = SuiteMeta {
         suite: "grpc-h2c-client",
-        blood_version: "0.0.27",
+        blood_version: "0.0.28",
         oracle_name: "grpc-go",
         oracle_version: "v1.86.0",
     }
@@ -29,7 +29,7 @@ pub fn bench_scoreboard_redact_8_suites(mut b: std.perf.Bencher) -> u64 {
     for si in 0u64..8u64 {
         let meta = SuiteMeta {
             suite: "suite-${si}",
-            blood_version: "0.0.27",
+            blood_version: "0.0.28",
             oracle_name: "oracle-${si}",
             oracle_version: "v1.0.0",
         }
@@ -39,7 +39,7 @@ pub fn bench_scoreboard_redact_8_suites(mut b: std.perf.Bencher) -> u64 {
         ]
         suites.push(SuiteReport.from_cases(meta, move cases))
     }
-    let board = MultiSuiteScoreboard.new("0.0.27", move suites)
+    let board = MultiSuiteScoreboard.new("0.0.28", move suites)
     let cleared: Vec<str> = ["suite-0:oracle-0:amb"]
     let acc: u64 = 0u64
     while b.step() {

@@ -5,18 +5,18 @@
 **External-oracle conformance suites, differential fuzzers, and head-to-head benchmarks for [`anomalyco/blood`](https://github.com/anomalyco/blood).**
 
 [![CI](https://github.com/signalharbor27/blood-interop/actions/workflows/ci.yml/badge.svg)](https://github.com/signalharbor27/blood-interop/actions/workflows/ci.yml)
-![Blood 0.0.27](https://img.shields.io/badge/blood-0.0.27-black)
+![Blood 0.0.28](https://img.shields.io/badge/blood-0.0.28-black)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [Get started](#get-started) · [Conformance](docs/CONFORMANCE.md) · [Benchmarks](benchmarks/BENCHMARK_REPORT.md) · [Verification](#verification) · [Disclosure](#disclosure)
 
 </div>
 
-`blood-interop` tests Blood `0.0.27` packages against pinned Go, Rust, and C reference implementations and official test suites (`3,980/3,987` passing across 15 suites in ~0.35 s, with 7 known spec ambiguities withheld by default). Parallel `std.Tape` fuzzers emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes. Raw outputs write to gitignored `results/private/`; public stdout fails closed until cases are cleared by `<suite>:<oracle>:<case_id>`.
+`blood-interop` tests Blood `0.0.28` packages against pinned Go, Rust, and C reference implementations and official test suites (`3,980/3,987` passing across 15 suites in ~0.36 s, with 7 known spec ambiguities withheld by default). Parallel `std.Tape` fuzzers emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes. Raw outputs write to gitignored `results/private/`; public stdout fails closed until cases are cleared by `<suite>:<oracle>:<case_id>`.
 
 ## Get started
 
-Requires Blood `0.0.27`, Clang 16+ (`BLOOD_CC`), Go 1.27.3+, and Rust 1.89+. `redis-server` 7.4+ and the Linux Cloud Spanner Emulator are optional and skipped as documented non-goals when absent.
+Requires Blood `0.0.28`, Clang 16+ (`BLOOD_CC`), Go 1.27.3+, and Rust 1.89+. `redis-server` 7.4+ and the Linux Cloud Spanner Emulator are optional and skipped as documented non-goals when absent.
 
 ```sh
 BLOOD_CC=clang-18 sh scripts/check.sh          # build, lint, self-test oracles, formal checks
@@ -30,18 +30,18 @@ Targeted runs: `./target/blood-interop all --only md,yaml`, `./target/blood-inte
 ## Highlights
 
 - **Conformance ([docs/CONFORMANCE.md](docs/CONFORMANCE.md)):** 15 suites covering gRPC (`grpc-go` + Rust `tonic` + Blood server), HTTP/2 (`h2spec`), HTTP/1.1 framing (Go `net/http` + Rust `hyper`), Redis (`redis-server`), Cloud Spanner (`grpc++` emulator), TOML (`toml-test`), CommonMark 0.31.2, YAML (`yaml-test-suite`), JSON (`JSONTestSuite`), WHATWG URL (`WPT`), compression (`libzstd`/`liblz4`/`liblzma`/`zlib-rs`), Parquet (`parquet-rs`), and Arrow IPC (`arrow-rs`).
-- **Benchmarks ([benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md)):** 34 checksum-verified pairs on AMD EPYC 9354P (`BLOOD_CPU=native --release --opt 3`, `RUSTFLAGS="-C target-cpu=native"`, `GOAMD64=v3`, `taskset`-pinned `single=c26, srv=c27, par8=c8-15`, 120 ms warmup, 9 × 180 ms samples). Selected non-noisy (`CV <= 5.0%`) C/Rust pairs below; the full report includes Go, 8-core, `flate2/zlib-rs`, `comrak`, gRPC, HTTP/1.1, footprint (`6.0 MiB` binary, `548.0 us` cold-start), and every `NOISY` (`CV > 5.0%`) flag (`19/34` pairs on shared host load):
+- **Benchmarks ([benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md)):** 34 checksum-verified pairs on AMD EPYC 9354P (`BLOOD_CPU=native --release --opt 3`, `RUSTFLAGS="-C target-cpu=native"`, `GOAMD64=v3`, `taskset`-pinned `single=c26, srv=c27, par8=c8-15`, 120 ms warmup, 9 × 180 ms samples). Selected non-noisy (`CV <= 5.0%`) C/Rust pairs below; the full report includes Go, 8-core, `flate2/zlib-rs`, `comrak`, gRPC, HTTP/1.1, footprint (`6.0 MiB` binary, `516.0 us` cold-start), and every `NOISY` (`CV > 5.0%`) flag (`12/34` multi-thread/network pairs on shared host load):
 
 | Workload | Blood | SOTA C / Rust opponent | Ratio | CV% (B / E) |
 |---|---|---|---|---|
-| `json-8k-typed` | 6.2 us | Rust `sonic-rs` SIMD: 19.5 us / `serde_json`: 27.2 us | 3.16x / 4.42x Blood | 2.7% / 1.8%, 2.2% |
-| `json-8k-parse` (DOM) | 18.0 us | Rust `sonic-rs` SIMD: 12.3 us / `serde_json`: 64.3 us | 1.47x Ext / 3.56x Blood | 2.1% / 4.8%, 2.3% |
-| `toml-3k-parse` | 11.2 us | Rust `toml` 1.2: 87.1 us | 7.80x Blood | 3.4% / 1.4% |
-| `yaml-4k-parse` | 11.7 us | Rust `yaml-rust2` 0.13: 175.6 us | 14.99x Blood | 3.1% / 1.1% |
-| `lz4-frame-64k-roundtrip` | 128.7 us | C `liblz4` 1.10.0: 134.1 us | 1.04x Blood | 0.6% / 0.8% |
-| `zstd-64k-roundtrip` | 205.7 us | C `libzstd` 1.6.0 L3: 170.9 us | 1.20x Ext | 2.0% / 2.2% |
-| `parquet-64k-filter-sum` | 116.8 us | Rust `parquet-rs` 60.3.0: 111.7 us | 1.04x Ext | 4.0% / 1.2% |
-| `arrow-ipc-4096-lz4` | 95.2 us | Rust `arrow-rs` 60.3.0: 196.7 us | 2.07x Blood | 2.0% / 0.9% |
+| `json-8k-typed` | 7.2 us | Rust `sonic-rs` SIMD: 22.4 us / `serde_json`: 30.9 us | 3.09x / 4.27x Blood | 2.1% / 2.0%, 2.3% |
+| `json-8k-parse` (DOM) | 21.0 us | Rust `sonic-rs` SIMD: 14.7 us / `serde_json`: 70.7 us | 1.43x Ext / 3.37x Blood | 2.1% / 1.7%, 2.4% |
+| `toml-3k-parse` | 12.9 us | Rust `toml` 1.2: 97.4 us | 7.53x Blood | 2.3% / 1.3% |
+| `yaml-4k-parse` | 13.4 us | Rust `yaml-rust2` 0.13: 198.2 us | 14.80x Blood | 2.0% / 1.9% |
+| `lz4-frame-64k-roundtrip` | 132.5 us | C `liblz4` 1.10.0: 137.8 us | 1.04x Blood | 0.8% / 0.4% |
+| `zstd-64k-roundtrip` | 223.0 us | C `libzstd` 1.6.0 L3: 182.9 us | 1.22x Ext | 0.9% / 0.9% |
+| `parquet-64k-filter-sum` | 120.8 us | Rust `parquet-rs` 60.3.0: 122.1 us | 1.01x Blood | 1.3% / 1.7% |
+| `arrow-ipc-4096-lz4` | 101.8 us | Rust `arrow-rs` 60.3.0: 208.3 us | 2.05x Blood | 0.8% / 1.4% |
 
 ## Verification
 
