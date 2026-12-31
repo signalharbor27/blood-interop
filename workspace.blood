@@ -18,6 +18,7 @@ Workspace {
         "pkg/bsqlite_interop",
         "pkg/bench_vs",
         "apps/blood-interop",
+        "apps/native_fixture",
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

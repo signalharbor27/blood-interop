@@ -1,0 +1,12 @@
+/// Release-built C-ABI fixture library and standalone observability executable
+/// exercised by `oracles/native-go` across C, CPython, Node.js, and Bun hosts.
+Package {
+    name: "native_fixture"
+    src: "."
+    entry: "native_fixture.main"
+    caps: [.Env, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["nf_*"]
+    }
+    deps: []
+}

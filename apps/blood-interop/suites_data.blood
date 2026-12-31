@@ -149,6 +149,17 @@ pub fn exec_toml(args: Args) -> Result<interop.SuiteReport, str>
     )
 }
 
+pub fn exec_native(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let argv: [str; 4] = ["--kit-dir", args.native_dir.clone(), "--root", "."]
+    exec_external_json_suite(
+        args.native_bin,
+        argv,
+        ReportSpec { suite: "native-embed-obs", oracle_name: "native-go", blood_version: args.blood_version.clone() },
+    )
+}
+
 pub fn exec_compress(args: Args) -> Result<interop.SuiteReport, str>
     needs { std.sys.Process, std.tasks.Tasks }
 {

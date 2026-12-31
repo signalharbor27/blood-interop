@@ -1,0 +1,137 @@
+/// Exported C-ABI functions for native-host embedding, trap containment, and profiling probes.
+namespace native_fixture
+
+/// Computes the 64-bit FNV-1a digest of `data` without copying.
+@overflow(wrap)
+pub fn fnv1a_bytes(data: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for b in data {
+        hash = (hash ^ b.to_u64()) * 0x100000001b3u64
+    }
+    hash
+}
+
+/// Exported zero-copy FNV-1a 64-bit checksum over a borrowed byte slice.
+@export("nf_checksum")
+pub fn nf_checksum(data: [u8]) -> u64 {
+    fnv1a_bytes(data)
+}
+
+/// Exported in-place XOR over a mutable byte slice; returns FNV-1a of the mutated bytes.
+@overflow(wrap)
+@export("nf_xor_inplace")
+pub fn nf_xor_inplace(mut data: [u8], key: u8) -> u64 {
+    for i in 0u64..data.len {
+        data[i] = data[i] ^ key
+    }
+    fnv1a_bytes(data)
+}
+
+/// Copies `src` into `dst` inverted (`^ 0xff`), returning 0 on success.
+/// Traps on short destination, overlapping slices, or NULL with non-zero length.
+@export("nf_status")
+pub fn nf_status(src: [u8], mut dst: [u8]) -> i32 {
+    assert dst.len >= src.len
+    for i in 0u64..src.len {
+        dst[i] = src[i] ^ 0xffu8
+    }
+    0i32
+}
+
+/// Performs checked integer division; traps with `division_by_zero` when `b == 0`.
+@export("nf_div")
+pub fn nf_div(a: i64, b: i64) -> i64 {
+    a / b
+}
+
+/// Allocates and touches `size` heap bytes kept live across division by `divisor`.
+/// Used to verify normal allocation release vs trapped-call retention (`anomalyco/blood#950`).
+@overflow(wrap)
+@export("nf_alloc_trap")
+pub fn nf_alloc_trap(size: u64, divisor: i64) -> u64 {
+    let buf: Vec<u8> = Vec.with_capacity(size)
+    let i: u64 = 0u64
+    while i < size {
+        buf.push(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+        i += 1u64
+    }
+    let factor = (1000i64 / divisor).to_u64()
+    let acc: u64 = factor
+    let step: u64 = 64u64
+    let j: u64 = 0u64
+    while j < buf.len() {
+        acc = (acc ^ buf[j].to_u64()) * 0x100000001b3u64
+        j += step
+    }
+    if buf.len() > 0u64 {
+        acc = acc ^ buf[buf.len() - 1u64].to_u64()
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn mix_shard(data: [u8], shard_idx: u64, shard_count: u64, poison_shard: u64) -> u64 {
+    if poison_shard > 0u64 && shard_idx + 1u64 == poison_shard {
+        let zero: u64 = poison_shard - (shard_idx + 1u64)
+        return 1u64 / zero
+    }
+    let hash: u64 = 0xcbf29ce484222325u64 ^ (shard_idx * 0x9e3779b97f4a7c15u64)
+    let i: u64 = shard_idx
+    while i < data.len {
+        hash = (hash ^ data[i].to_u64()) * 0x100000001b3u64
+        i += shard_count
+    }
+    hash
+}
+
+@overflow(wrap)
+pub fn par_checksum_work(data: [u8], poison_shard: u64) -> u64
+    needs { std.tasks.Tasks }
+{
+    let owned: Vec<u8> = Vec.with_capacity(data.len)
+    for b in data {
+        owned.push(b)
+    }
+    let owned_b = owned.clone()
+    scope {
+        let t0: std.tasks.Task<u64, std.tasks.NoError> = fork {
+            mix_shard(owned.view_of(), 0u64, 2u64, poison_shard)
+        }
+        let t1: std.tasks.Task<u64, std.tasks.NoError> = fork {
+            mix_shard(owned_b.view_of(), 1u64, 2u64, poison_shard)
+        }
+        let a = std.tasks.Task.join_ok(move t0)
+        let b = std.tasks.Task.join_ok(move t1)
+        a ^ (b * 0x9e3779b97f4a7c15u64)
+    }
+}
+
+/// Runs bounded `PoolTasks` parallel work over `data`; when `poison_shard` is in `1..=2`,
+/// that forked task triggers a division trap to test pool trap containment (`#9085`) and
+/// thread-pool `dlclose` teardown (`#13310`).
+@export("nf_par_checksum")
+pub fn nf_par_checksum(data: [u8], poison_shard: u64) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        par_checksum_work(data, poison_shard)
+    }
+}
+
+@overflow(wrap)
+pub fn spin_work(data: [u8], rounds: u64) -> u64 {
+    let acc: u64 = 0xcbf29ce484222325u64
+    let r: u64 = 0u64
+    while r < rounds {
+        for b in data {
+            acc = (acc ^ b.to_u64() ^ r) * 0x100000001b3u64
+            acc = acc ^ (acc >> 33u64)
+        }
+        r += 1u64
+    }
+    acc
+}
+
+/// Deterministic CPU-intensive loop for live `gperftools` CPU-profiler sample attribution.
+@export("nf_spin")
+pub fn nf_spin(data: [u8], rounds: u64) -> u64 {
+    spin_work(data, rounds)
+}
