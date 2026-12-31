@@ -1,0 +1,355 @@
+/// Live TLS 1.3 client conformance matrix (run identically against Go `crypto/tls` and Rust
+/// `rustls`, under both `tls.Unaudited` and `tls.awslc.Live`) plus RFC 5280 X.509 NDJSON worker.
+namespace tls_interop
+
+priv const PKI_NOW_RFC3339: str = "2026-06-01T00:00:00Z"
+
+priv fn make_payload(n: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let s: u64 = seed.to_u64()
+    for i in 0u64..n {
+        out.push(((i * 131u64 + s * 17u64 + 29u64) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn run_echo_case(
+    id: str,
+    port: u16,
+    server_name: tls.ServerName,
+    roots: std.sync.Shared<tls.TrustStore>,
+    alpn: [str],
+    want_alpn: str,
+    payload_len: u64,
+    seed: u8,
+    do_key_update: bool,
+    now: std.time.Timestamp,
+    oracle_ref: str,
+) -> interop.CaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let sess = match dial_tls(port, server_name, roots, alpn, now) {
+        .Ok(s) => s,
+        .Err(e) => return interop.CaseResult.divergence(id, e.describe(), oracle_ref),
+    }
+    let neg_alpn = match sess.peer_alpn {
+        .Some(a) => a.clone(),
+        .None => "",
+    }
+    if want_alpn.len() > 0u64 && neg_alpn != want_alpn {
+        sess.abort()
+        return interop.CaseResult.divergence(id, "ALPN='${neg_alpn}', want '${want_alpn}'", oracle_ref)
+    }
+    let msg = make_payload(payload_len, seed)
+    if sess.send_frame(msg.view_of()) is .Err(e) {
+        sess.abort()
+        return interop.CaseResult.divergence(id, "send frame 1: ${e}", oracle_ref)
+    }
+    match sess.recv_frame() {
+        .Ok(.Some(got)) => {
+            if !std.bytes.eq(got.view_of(), msg.view_of()) {
+                sess.abort()
+                return interop.CaseResult.divergence(id, "frame 1 mismatch (${got.len()} vs ${msg.len()} bytes)", oracle_ref)
+            }
+        }
+        .Ok(.None) => {
+            sess.abort()
+            return interop.CaseResult.divergence(id, "peer closed before echoing frame 1", oracle_ref)
+        }
+        .Err(e) => {
+            sess.abort()
+            return interop.CaseResult.divergence(id, "recv frame 1: ${e}", oracle_ref)
+        }
+    }
+    if do_key_update {
+        if sess.request_key_update() is .Err(e) {
+            sess.abort()
+            return interop.CaseResult.divergence(id, "KeyUpdate failed: ${e}", oracle_ref)
+        }
+        let msg2 = make_payload(1024u64, seed + 1u8)
+        if sess.send_frame(msg2.view_of()) is .Err(e) {
+            sess.abort()
+            return interop.CaseResult.divergence(id, "post-KeyUpdate send failed: ${e}", oracle_ref)
+        }
+        match sess.recv_frame() {
+            .Ok(.Some(got2)) => {
+                if !std.bytes.eq(got2.view_of(), msg2.view_of()) {
+                    sess.abort()
+                    return interop.CaseResult.divergence(id, "post-KeyUpdate payload mismatch", oracle_ref)
+                }
+            }
+            .Ok(.None) => {
+                sess.abort()
+                return interop.CaseResult.divergence(id, "peer closed during post-KeyUpdate echo", oracle_ref)
+            }
+            .Err(e) => {
+                sess.abort()
+                return interop.CaseResult.divergence(id, "post-KeyUpdate recv failed: ${e}", oracle_ref)
+            }
+        }
+    }
+    if sess.close_clean() is .Err(e) {
+        return interop.CaseResult.divergence(id, "close_notify failed: ${e}", oracle_ref)
+    }
+    let ku_note = if do_key_update { " + KeyUpdate(requested)" } else { "" }
+    interop.CaseResult.pass(id, "TLS 1.3 alpn='${neg_alpn}' echoed ${payload_len}B${ku_note} + clean close_notify", oracle_ref)
+}
+
+priv fn run_reject_case(
+    id: str,
+    port: u16,
+    sni: str,
+    roots: std.sync.Shared<tls.TrustStore>,
+    now: std.time.Timestamp,
+    oracle_ref: str,
+) -> interop.CaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    match dial_tls(port, tls.ServerName.Dns { name: sni.clone() }, roots, ["h2"], now) {
+        .Ok(sess) => {
+            sess.abort()
+            interop.CaseResult.divergence(id, "client accepted invalid server cert for '${sni}'", oracle_ref)
+        }
+        .Err(.Handshake { err: tls.Error.Cert { fault, depth } }) =>
+            interop.CaseResult.pass(id, "rejected invalid cert for '${sni}': Cert(${fault}, depth=${depth})", oracle_ref),
+        .Err(.Handshake { err }) =>
+            interop.CaseResult.divergence(id, "expected Cert rejection for '${sni}', got TLS error: ${err}", oracle_ref),
+        .Err(.Transport { detail }) =>
+            interop.CaseResult.oracle_bug(id, "transport failure before cert verification for '${sni}': ${detail}", oracle_ref),
+    }
+}
+
+/// Runs the 12-case live TLS 1.3 client suite against a peer server at `127.0.0.1:port`.
+pub fn run_client_suite(
+    port: u16,
+    ca_pem: [u8],
+    meta: interop.SuiteMeta,
+) -> interop.SuiteReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let oracle_ref = "${meta.oracle_name}@${meta.oracle_version} (RFC 8446)"
+    let store = tls.TrustStore.from_pem(ca_pem) catch {
+        err => {
+            return interop.SuiteReport.from_cases(meta, [
+                interop.CaseResult.oracle_bug("load-ca-pem", "TrustStore.from_pem failed: ${err}", oracle_ref),
+            ])
+        }
+    }
+    let now = std.time.parse_rfc3339(PKI_NOW_RFC3339) catch {
+        err => {
+            return interop.SuiteReport.from_cases(meta, [
+                interop.CaseResult.oracle_bug("parse-now", "parse_rfc3339 failed: ${err}", oracle_ref),
+            ])
+        }
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    let ip_v4 = tls.ServerName.parse("127.0.0.1") catch {
+        err => {
+            std.sync.Shared.release<tls.TrustStore>(move roots)
+            return interop.SuiteReport.from_cases(meta, [
+                interop.CaseResult.oracle_bug("parse-ip", "ServerName.parse(127.0.0.1) failed: ${err}", oracle_ref),
+            ])
+        }
+    }
+    let cases: Vec<interop.CaseResult> = [
+        run_echo_case("sni-p256-alpn-h2", port, tls.ServerName.Dns { name: "example.test" }, roots, ["h2", "http/1.1"], "h2", 256u64, 1u8, false, now, oracle_ref),
+        run_echo_case("sni-wildcard-alpn-http1", port, tls.ServerName.Dns { name: "a.wild.test" }, roots, ["http/1.1"], "http/1.1", 512u64, 2u8, false, now, oracle_ref),
+        run_echo_case("sni-ed25519-cert", port, tls.ServerName.Dns { name: "ed25519.test" }, roots, ["h2"], "h2", 128u64, 3u8, false, now, oracle_ref),
+        run_echo_case("sni-p384-cert", port, tls.ServerName.Dns { name: "p384.test" }, roots, ["h2"], "h2", 128u64, 4u8, false, now, oracle_ref),
+        run_echo_case("sni-rsa-pss-cert", port, tls.ServerName.Dns { name: "rsa.test" }, roots, ["h2"], "h2", 128u64, 5u8, false, now, oracle_ref),
+        run_echo_case("ip-san-127-0-0-1", port, ip_v4, roots, ["h2"], "h2", 256u64, 6u8, false, now, oracle_ref),
+        run_echo_case("multi-record-64k-echo", port, tls.ServerName.Dns { name: "example.test" }, roots, ["h2"], "h2", 65536u64, 7u8, false, now, oracle_ref),
+        run_echo_case("key-update-requested", port, tls.ServerName.Dns { name: "example.test" }, roots, ["h2"], "h2", 256u64, 8u8, true, now, oracle_ref),
+        run_reject_case("neg-reject-expired-cert", port, "expired.test", roots, now, oracle_ref),
+        run_reject_case("neg-reject-wrong-san", port, "wrongsan.test", roots, now, oracle_ref),
+        run_reject_case("neg-reject-ca-as-leaf", port, "caleaf.test", roots, now, oracle_ref),
+        run_reject_case("neg-reject-untrusted-ca", port, "untrusted.test", roots, now, oracle_ref),
+    ]
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+    interop.SuiteReport.from_cases(meta, move cases)
+}
+
+@derive(std.Json)
+priv struct X509WorkerReq {
+    pub root_b64: str,
+    pub chain_b64: Vec<str>,
+    pub server_name: str,
+    pub is_ip: bool,
+    pub now_rfc3339: str,
+}
+
+@derive(std.Json)
+priv struct X509WorkerResp {
+    pub ok: bool,
+    pub error: str,
+}
+
+priv fn x509_resp_json(ok: bool, err: str) -> str {
+    std.json.encode(X509WorkerResp { ok, error: err.clone() })
+}
+
+/// Persistent NDJSON worker handler verifying one X.509 server certificate chain via Blood's
+/// `tls.verify_server_chain` against Go `crypto/x509`.
+pub fn handle_x509_ndjson_line(line: str) -> str {
+    let req = std.json.decode<X509WorkerReq>(line.trim()) catch {
+        err => return x509_resp_json(false, "bad request json: ${err}"),
+    }
+    let root_b64_bytes: [u8] = req.root_b64
+    let root_der = std.enc.base64_decode_vec(root_b64_bytes, .Standard) catch {
+        err => return x509_resp_json(false, "bad root_b64: ${err}"),
+    }
+    let now = std.time.parse_rfc3339(req.now_rfc3339) catch {
+        err => return x509_resp_json(false, "bad now_rfc3339: ${err}"),
+    }
+    let sname: tls.ServerName = if req.is_ip {
+        tls.ServerName.parse(req.server_name) catch {
+            err => return x509_resp_json(false, "bad ip '${req.server_name}': ${err}"),
+        }
+    } else {
+        tls.ServerName.Dns { name: req.server_name.clone() }
+    }
+    let roots = tls.TrustStore.from_source(std.sys.RootSource.Der {
+        certs: [move root_der],
+        ca_only: true,
+        denied: [],
+    }) catch {
+        err => return x509_resp_json(false, "TrustStore.from_source failed: ${err}"),
+    }
+    let blob: Vec<u8> = []
+    let spans: Vec<std.bytes.Span> = []
+    for cert_b64 in req.chain_b64 {
+        let cert_b64_bytes: [u8] = cert_b64
+        let der = std.enc.base64_decode_vec(cert_b64_bytes, .Standard) catch {
+            err => return x509_resp_json(false, "bad chain cert_b64: ${err}"),
+        }
+        let off = blob.len().to_u32()
+        let len = der.len().to_u32()
+        blob.append_copy(der)
+        spans.push(std.bytes.Span { off, len })
+    }
+    let verified: Result<tls.Verified, tls.CertRejected> = try tls.verify_server_chain(
+        roots,
+        blob.view_of(),
+        spans,
+        sname,
+        now,
+    )
+    match move verified {
+        .Ok(_) => x509_resp_json(true, ""),
+        .Err(rej) => x509_resp_json(false, "${rej.fault} at depth ${rej.depth}"),
+    }
+}
+
+pub struct TlsBenchStats {
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub checksum: u64,
+    pub iters_per_sample: u64,
+    pub sample_ns: Vec<u64>,
+}
+
+@overflow(wrap)
+priv fn fnv1a64_bytes(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for c in b {
+        h = (h ^ c.to_u64()) * 0x0100000001b3u64
+    }
+    h
+}
+
+/// Runs the timed 100 x 16 KiB live loopback TLS 1.3 echo benchmark against `127.0.0.1:port`
+/// using whichever `tls.Tls` backend is provided (`tls.Unaudited` or `tls.awslc.Live`).
+@overflow(wrap)
+pub fn run_tls_echo_bench(port: u16, ca_pem: [u8]) -> Result<TlsBenchStats, str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
+{
+    let store = tls.TrustStore.from_pem(ca_pem) catch {
+        err => return .Err("TrustStore.from_pem failed: ${err}"),
+    }
+    let now = std.time.parse_rfc3339(PKI_NOW_RFC3339) catch {
+        err => return .Err("parse_rfc3339 failed: ${err}"),
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    let sess = match dial_tls(port, tls.ServerName.Dns { name: "example.test" }, roots, ["h2"], now) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sync.Shared.release<tls.TrustStore>(move roots)
+            return .Err(e.describe())
+        }
+    }
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let frames: u64 = 100u64
+    let frame_bytes: u64 = 16384u64
+    let total_bytes: u64 = frames * frame_bytes
+    let msg = make_payload(frame_bytes, 42u8)
+
+    let w0: u64 = std.sys.Clock.now()
+    let w_iters: u64 = 0u64
+    let has_ck: bool = false
+    let last_ck: u64 = 0u64
+    while (std.sys.Clock.now() - w0 < 120_000_000u64) || w_iters < 2u64 {
+        let h: u64 = 0xcbf29ce484222325u64
+        for _ in 0u64..frames {
+            if sess.send_frame(msg.view_of()) is .Err(e) {
+                sess.abort()
+                return .Err("warmup send: ${e}")
+            }
+            match sess.recv_frame() {
+                .Ok(.Some(got)) => {
+                    if got.len() != frame_bytes {
+                        sess.abort()
+                        return .Err("warmup short echo ${got.len()}")
+                    }
+                    h = (h ^ fnv1a64_bytes(got.view_of())) * 0x0100000001b3u64
+                }
+                .Ok(.None) => { sess.abort(); return .Err("warmup peer closed") }
+                .Err(e) => { sess.abort(); return .Err("warmup recv: ${e}") }
+            }
+        }
+        if has_ck && h != last_ck {
+            sess.abort()
+            return .Err("inconsistent warmup tls echo checksum")
+        }
+        has_ck = true
+        last_ck = h
+        w_iters += 1u64
+    }
+    let avg_ns: u64 = (std.sys.Clock.now() - w0) / w_iters
+    let iters: u64 = if avg_ns > 0u64 {
+        let raw = 180_000_000u64 / avg_ns
+        if raw < 1u64 { 1u64 } else { raw }
+    } else { 1u64 }
+
+    let sample_ns: Vec<u64> = Vec.with_capacity(9u64)
+    for _ in 0u64..9u64 {
+        let t0: u64 = std.sys.Clock.now()
+        for _ in 0u64..iters {
+            let h: u64 = 0xcbf29ce484222325u64
+            for _ in 0u64..frames {
+                if sess.send_frame(msg.view_of()) is .Err(e) {
+                    sess.abort()
+                    return .Err("sample send: ${e}")
+                }
+                match sess.recv_frame() {
+                    .Ok(.Some(got)) => {
+                        if got.len() != frame_bytes {
+                            sess.abort()
+                            return .Err("sample short echo ${got.len()}")
+                        }
+                        h = (h ^ fnv1a64_bytes(got.view_of())) * 0x0100000001b3u64
+                    }
+                    .Ok(.None) => { sess.abort(); return .Err("sample peer closed") }
+                    .Err(e) => { sess.abort(); return .Err("sample recv: ${e}") }
+                }
+            }
+            if h != last_ck {
+                sess.abort()
+                return .Err("inconsistent tls echo checksum")
+            }
+        }
+        sample_ns.push((std.sys.Clock.now() - t0) / iters)
+    }
+    let _ = sess.close_clean()
+    .Ok(TlsBenchStats {
+        input_bytes: total_bytes,
+        output_bytes: total_bytes,
+        checksum: last_ck,
+        iters_per_sample: iters,
+        sample_ns: move sample_ns,
+    })
+}

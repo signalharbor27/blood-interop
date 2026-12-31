@@ -14,11 +14,11 @@ Workspace {
         "pkg/compress_interop",
         "pkg/parquet_interop",
         "pkg/redis_interop",
+        "pkg/tls_interop",
         "pkg/bench_vs",
         "apps/blood-interop",
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

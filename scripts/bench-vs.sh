@@ -51,9 +51,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+BENCH_BUILD_STAMP="$ROOT/target/.bench-native-built"
+GO_BENCH_BINS="grpc-go-oracle commonmark-oracle toml-test-oracle json-suite-oracle yaml-test-oracle wpt-url-oracle http1-oracle tls-oracle"
+ALL_BENCH_BINS="target/blood-interop target/grpc-go-oracle target/commonmark-oracle target/toml-test-oracle target/json-suite-oracle target/yaml-test-oracle target/wpt-url-oracle target/http1-oracle target/tls-oracle target/compress-rs target/parquet-arrow-rs target/grpc-tonic-rs target/tls-rustls-rs"
+
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Building all engines with native CPU tuning"
-    BLOOD_CPU="${BLOOD_CPU:-native}" blood build --release --opt 3 blood_interop.main -o target/blood-interop
+    BLOOD_CPU_EFF="${BLOOD_CPU:-native}"
+    echo "==> Building all engines with native CPU tuning (BLOOD_CPU=$BLOOD_CPU_EFF)"
+    rm -f "$BENCH_BUILD_STAMP"
+    BLOOD_CPU="$BLOOD_CPU_EFF" blood build --release --opt 3 blood_interop.main -o target/blood-interop
     (cd oracles/grpc-go && GOAMD64=v3 go build -o ../../target/grpc-go-oracle .)
     (cd oracles/commonmark-go && GOAMD64=v3 go build -o ../../target/commonmark-oracle .)
     (cd oracles/toml-test-go && GOAMD64=v3 go build -o ../../target/toml-test-oracle .)
@@ -61,17 +67,44 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd oracles/yaml-test-go && GOAMD64=v3 go build -o ../../target/yaml-test-oracle .)
     (cd oracles/wpt-url-go && GOAMD64=v3 go build -o ../../target/wpt-url-oracle .)
     (cd oracles/http1-go && GOAMD64=v3 go build -o ../../target/http1-oracle .)
+    (cd oracles/tls-go && GOAMD64=v3 go build -o ../../target/tls-oracle .)
     (cd oracles/compress-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/compress-rs ../../target/compress-rs)
     (cd oracles/parquet-arrow-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
     (cd oracles/grpc-tonic-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)
+    (cd oracles/tls-rustls-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/tls-rustls-rs ../../target/tls-rustls-rs)
+    if [ "$BLOOD_CPU_EFF" = "native" ]; then
+        {
+            printf '# BLOOD_CPU=native GOAMD64=v3 RUSTFLAGS=-C target-cpu=native\n'
+            sha256sum $ALL_BENCH_BINS
+        } > "$BENCH_BUILD_STAMP"
+    fi
+else
+    if [ ! -f "$BENCH_BUILD_STAMP" ]; then
+        echo "error: SKIP_BUILD=1 requires native-tuned binaries built by bench-vs.sh (missing $BENCH_BUILD_STAMP; rerun without SKIP_BUILD=1)" >&2
+        exit 2
+    fi
+    if [ "${BLOOD_CPU:-native}" != "native" ]; then
+        echo "error: SKIP_BUILD=1 requires BLOOD_CPU=native (got '${BLOOD_CPU}')" >&2
+        exit 2
+    fi
+    if ! grep -v '^#' "$BENCH_BUILD_STAMP" | sha256sum -c --status -; then
+        echo "error: SKIP_BUILD=1 binary checksum mismatch against $BENCH_BUILD_STAMP (rerun without SKIP_BUILD=1)" >&2
+        exit 2
+    fi
+    for b in $GO_BENCH_BINS; do
+        if ! go version -m "$ROOT/target/$b" | grep -q 'GOAMD64=v3'; then
+            echo "error: SKIP_BUILD=1 target/$b was not built with GOAMD64=v3 (rerun without SKIP_BUILD=1)" >&2
+            exit 2
+        fi
+    done
 fi
 
 echo "==> Generating deterministic shared fixtures in $FIX_DIR"
 ./target/blood-interop bench-fixtures --bench-dir "$FIX_DIR"
 
-echo "==> Running Blood pure-native benchmarks (single-core)"
+echo "==> Running Blood pure-native + awslc benchmarks (single-core)"
 BLOOD_SINGLE_ONLY=""
-for w in compress zstd lz4 gzip xz json toml yaml url md parquet arrow; do
+for w in compress zstd lz4 gzip xz json toml yaml url md parquet arrow crypto; do
     if want "$w"; then
         if [ -z "$BLOOD_SINGLE_ONLY" ]; then BLOOD_SINGLE_ONLY="$w"; else BLOOD_SINGLE_ONLY="$BLOOD_SINGLE_ONLY,$w"; fi
     fi
@@ -151,6 +184,12 @@ fi
 if want url; then
     echo "==> Running Go net/url 256-URL corpus benchmark"
     $PIN_CPU ./target/wpt-url-oracle --bench "$FIX_DIR/urls-256.txt" > "$RAW_DIR/url-go.json"
+fi
+
+if want crypto; then
+    echo "==> Running Go stdlib & Rust aws-lc-rs/argon2 crypto benchmarks (single-core pinned)"
+    $PIN_CPU ./target/tls-oracle --bench-crypto --bench-dir "$FIX_DIR" > "$RAW_DIR/crypto-go.json"
+    $PIN_CPU ./target/tls-rustls-rs --bench-crypto --bench-dir "$FIX_DIR" > "$RAW_DIR/crypto-rust.json"
 fi
 
 SRV_PORT=""
@@ -271,6 +310,62 @@ if want http1; then
         --engine rust-hyper-1.13-server --lang "Rust (hyper 1.13)" \
         --note "8 keep-alive conns x 500 GET /bench (256B) served by Rust hyper" \
         > "$RAW_DIR/http1-srv-rust.json"
+    stop_server
+fi
+
+if want tls; then
+    echo "==> Running live TLS 1.3 client & server shootouts (100 x 16KiB warm loopback echo)"
+    TLS_PKI="$FIX_DIR/tls-pki"
+    rm -rf "$TLS_PKI"
+    ./target/tls-oracle --dump-fixtures "$TLS_PKI"
+
+    # Client shootout: Blood (pure), Blood (tls.awslc), Go (crypto/tls), Rust (rustls 0.23) vs Go server
+    start_server "$RAW_DIR/tls-go.ready" ./target/tls-oracle --server --addr 127.0.0.1:0 --fixtures "$TLS_PKI"
+    TLS_GO_PORT="$SRV_PORT"
+    $PIN_CPU ./target/blood-interop bench-tls-blood --tls-target "127.0.0.1:$TLS_GO_PORT" \
+        --tls-fixtures "$TLS_PKI" --bench-workload tls13-echo-100x16k \
+        > "$RAW_DIR/tls-client-blood-pure.json"
+    $PIN_CPU ./target/blood-interop bench-tls-blood --tls-awslc --tls-target "127.0.0.1:$TLS_GO_PORT" \
+        --tls-fixtures "$TLS_PKI" --bench-workload tls13-echo-100x16k \
+        > "$RAW_DIR/tls-client-blood-awslc.json"
+    $PIN_CPU ./target/tls-oracle --bench-tls --target "127.0.0.1:$TLS_GO_PORT" \
+        --ca "$TLS_PKI/ca.pem" --workload tls13-echo-100x16k \
+        > "$RAW_DIR/tls-client-go.json"
+    $PIN_CPU ./target/tls-rustls-rs --bench-tls --target "127.0.0.1:$TLS_GO_PORT" \
+        --ca "$TLS_PKI/ca.pem" --workload tls13-echo-100x16k \
+        > "$RAW_DIR/tls-client-rust.json"
+    # Server shootout: Go server leg
+    $PIN_CPU ./target/tls-oracle --bench-tls --target "127.0.0.1:$TLS_GO_PORT" \
+        --ca "$TLS_PKI/ca.pem" --workload tls13-server-echo-100x16k \
+        --engine go-crypto-tls-server --lang "Go (crypto/tls server)" \
+        > "$RAW_DIR/tls-srv-go.json"
+    stop_server
+
+    # Server shootout: Rust rustls server leg
+    start_server "$RAW_DIR/tls-rust.ready" ./target/tls-rustls-rs --server --addr 127.0.0.1:0 --fixtures "$TLS_PKI"
+    TLS_RS_PORT="$SRV_PORT"
+    $PIN_CPU ./target/tls-oracle --bench-tls --target "127.0.0.1:$TLS_RS_PORT" \
+        --ca "$TLS_PKI/ca.pem" --workload tls13-server-echo-100x16k \
+        --engine rust-rustls-0.23-server --lang "Rust (rustls 0.23 server)" \
+        > "$RAW_DIR/tls-srv-rust.json"
+    stop_server
+
+    # Server shootout: Blood pure (tls.Unaudited) server leg
+    start_server "$RAW_DIR/tls-blood-pure.ready" ./target/blood-interop tls-serve-bench --tls-fixtures "$TLS_PKI" --trials 2
+    TLS_BP_PORT="$SRV_PORT"
+    $PIN_CPU ./target/tls-oracle --bench-tls --target "127.0.0.1:$TLS_BP_PORT" \
+        --ca "$TLS_PKI/ca.pem" --workload tls13-server-echo-100x16k \
+        --engine blood-tls-pure-server --lang "Blood (pure)" \
+        > "$RAW_DIR/tls-srv-blood-pure.json"
+    stop_server
+
+    # Server shootout: Blood AWS-LC (tls.awslc.Live) server leg
+    start_server "$RAW_DIR/tls-blood-awslc.ready" ./target/blood-interop tls-serve-bench --tls-awslc --tls-fixtures "$TLS_PKI" --trials 2
+    TLS_BA_PORT="$SRV_PORT"
+    $PIN_CPU ./target/tls-oracle --bench-tls --target "127.0.0.1:$TLS_BA_PORT" \
+        --ca "$TLS_PKI/ca.pem" --workload tls13-server-echo-100x16k \
+        --engine blood-tls-awslc-server --lang "Blood (tls.awslc)" \
+        > "$RAW_DIR/tls-srv-blood-awslc.json"
     stop_server
 fi
 

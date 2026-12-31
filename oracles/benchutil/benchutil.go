@@ -4,6 +4,7 @@ package benchutil
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"sort"
@@ -70,37 +71,66 @@ func RunTimed(
 	minWarmup uint64,
 	fn func() (uint64, uint64, error),
 ) (Row, error) {
+	return runTimed(workload, engine, lang, inputBytes, note, minWarmup, WarmupDur, SampleNs, Samples, fn)
+}
+
+func runTimed(
+	workload, engine, lang string,
+	inputBytes uint64,
+	note string,
+	minWarmup uint64,
+	warmupDur time.Duration,
+	sampleNs uint64,
+	samples int,
+	fn func() (uint64, uint64, error),
+) (Row, error) {
 	if minWarmup == 0 {
 		minWarmup = 3
 	}
+	if samples < 1 {
+		samples = Samples
+	}
 	w0 := time.Now()
-	var wIters, lastOut, lastCk uint64
-	for time.Since(w0) < WarmupDur || wIters < minWarmup {
+	var wIters, lastOut, firstChecksum uint64
+	var hasChecksum bool
+	for time.Since(w0) < warmupDur || wIters < minWarmup {
 		ob, ck, err := fn()
 		if err != nil {
 			return Row{}, err
 		}
-		lastOut, lastCk = ob, ck
+		if !hasChecksum {
+			firstChecksum = ck
+			hasChecksum = true
+		} else if ck != firstChecksum {
+			return Row{}, fmt.Errorf("benchmark %s (%s) checksum drift during warmup iter %d: got 0x%x, want 0x%x", workload, engine, wIters, ck, firstChecksum)
+		}
+		lastOut = ob
 		wIters++
 	}
 	avgNs := uint64(time.Since(w0).Nanoseconds()) / wIters
 	if avgNs == 0 {
 		avgNs = 1
 	}
-	iters := SampleNs / avgNs
+	iters := sampleNs / avgNs
 	if iters < 1 {
 		iters = 1
 	}
 
-	perIter := make([]uint64, Samples)
-	for s := 0; s < Samples; s++ {
+	perIter := make([]uint64, samples)
+	for s := 0; s < samples; s++ {
 		t0 := time.Now()
 		for i := uint64(0); i < iters; i++ {
 			ob, ck, err := fn()
 			if err != nil {
 				return Row{}, err
 			}
-			lastOut, lastCk = ob, ck
+			if !hasChecksum {
+				firstChecksum = ck
+				hasChecksum = true
+			} else if ck != firstChecksum {
+				return Row{}, fmt.Errorf("benchmark %s (%s) checksum drift at sample %d iter %d: got 0x%x, want 0x%x", workload, engine, s, i, ck, firstChecksum)
+			}
+			lastOut = ob
 		}
 		perIter[s] = uint64(time.Since(t0).Nanoseconds()) / iters
 	}
@@ -109,7 +139,7 @@ func RunTimed(
 	for _, x := range perIter {
 		sum += float64(x)
 	}
-	mean := sum / float64(Samples)
+	mean := sum / float64(samples)
 	var vsum float64
 	for _, x := range perIter {
 		d := float64(x) - mean
@@ -117,7 +147,7 @@ func RunTimed(
 	}
 	cvX10 := uint64(0)
 	if mean > 0 {
-		cvX10 = uint64(math.Round((math.Sqrt(vsum/float64(Samples)) / mean) * 1000.0))
+		cvX10 = uint64(math.Round((math.Sqrt(vsum/float64(samples)) / mean) * 1000.0))
 	}
 	return Row{
 		Workload:       workload,
@@ -125,11 +155,11 @@ func RunTimed(
 		Lang:           lang,
 		InputBytes:     inputBytes,
 		OutputBytes:    lastOut,
-		Checksum:       lastCk,
-		Samples:        Samples,
+		Checksum:       firstChecksum,
+		Samples:        uint64(samples),
 		ItersPerSample: iters,
-		MedianNs:       perIter[Samples/2],
-		P95Ns:          perIter[Samples-1],
+		MedianNs:       perIter[samples/2],
+		P95Ns:          perIter[samples-1],
 		CvPctX10:       cvX10,
 		RssKiB:         ReadVmHWMKiB(),
 		Note:           note,

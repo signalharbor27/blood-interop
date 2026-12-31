@@ -14,14 +14,15 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 | `pkg/compress_interop/` | Bidirectional & adversarial-mutant `std.Tape` fuzzer (`zstd`, `gzip`, `lz4`, `xz`) vs C reference codecs | `Process`, `Scheduler` |
 | `pkg/parquet_interop/` | Parquet writer/reader + Arrow IPC conformance, pruning matrix, parallel `std.Tape` fuzzers (`parquet_diff_fuzz.blood`, `arrow_diff_fuzz.blood`), `--replay`, `LiveFrameModel`, `OracleWorkerProtocolModel`, `ShrinkColdConfirmModel` | `Process` (pure core `caps: []`) |
 | `pkg/redis_interop/` | Live Redis 7.4+ RESP2/RESP3 conformance suite (10 cases) + `RedisDecModel` chunk-split `Decoder` proof | `Clock`, `Fs`, `Net`, `Random` |
-| `pkg/bench_vs/` | `BenchTimer` (`Clock.Test`-verified), deterministic shared fixtures, FNV-1a/DOM/typed/columnar/parallel (`par8`) workloads, CV noise flagger, `BenchGateModel`, footprint & report renderer | `Clock`, `Fs`, `Scheduler` |
-| `apps/blood-interop/` | CLI (`main.blood`, `bench_cli.blood`), modular runners (`runners.blood`, `suites_net.blood`, `suites_data.blood` with `--only`), NDJSON workers (`workers.blood`) | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
+| `pkg/tls_interop/` | Pure-Blood TLS 1.3 client/server transport & 12-case matrix (`tls.Tls`-parameterized for `tls.Unaudited` + `tls.awslc.Live`), X.509 NDJSON worker, `TlsRecModel` (`pkg/verify` record/`KeyUpdate`/tamper fail-closed proof) | `Clock`, `Fs`, `Net`, `Random` |
+| `pkg/bench_vs/` | `BenchTimer` (`Clock.Test`-verified), deterministic shared fixtures, FNV-1a/DOM/typed/columnar/parallel (`par8`)/crypto workloads, CV noise flagger, `BenchGateModel`, footprint & report renderer | `Clock`, `Fs`, `Scheduler` |
+| `apps/blood-interop/` | CLI (`main.blood`, `bench_cli.blood`) with root `tls.awslc`/`crypto.awslc` wiring, modular runners (`runners.blood`, `suites_net.blood`, `suites_tls.blood`, `suites_data.blood` with `--only`), NDJSON workers (`workers.blood`), RFC crypto vector tests (`awslc_tests.blood`) | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio`, FFI (`tls.awslc`, `crypto.awslc`) |
 | `oracles/benchutil/` | Shared Go timing, RSS, FNV-1a, and `Row` JSON library | Go 1.26+ |
 | `oracles/workerpool/` | Shared Go NDJSON batch subprocess pool with mid-batch crash isolation and respawn | Go 1.26+ |
-| `oracles/*-go/` | 8 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.27.3+ |
-| `oracles/*-rs/` | 3 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.89+ |
-| `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (`ONLY=` writes `target/bench-filtered.*`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
-| `docs/` | `ADDING_A_TARGET.md` (plug-in guide) and `CONFORMANCE.md` (full 15-suite matrix) | docs |
+| `oracles/*-go/` | 9 pinned Go `-race` oracles (`grpc-go`, `h2spec-go`, `http1-go`, `tls-go`, `toml-test-go`, `commonmark-go`, `yaml-test-go`, `json-suite-go`, `wpt-url-go`) | Go 1.27.3+ |
+| `oracles/*-rs/` | 4 pinned Rust `--locked` oracles (`grpc-tonic-rs` + `hyper 1.13`, `tls-rustls-rs` + `aws-lc-rs 1.20` + `argon2`, `compress-rs`, `parquet-arrow-rs`) | Rust 1.89+ |
+| `scripts/` | Auto-discovering `check.sh`, `bench-vs.sh` (enforces `GOAMD64=v3` + native sentinel on `SKIP_BUILD=1`; `ONLY=` writes `target/bench-filtered.*`), `run-all.sh`, `prove-empirical.sh` | POSIX `sh` |
+| `docs/` | `ADDING_A_TARGET.md` (plug-in guide) and `CONFORMANCE.md` (full 24-suite matrix) | docs |
 | `.github/workflows/ci.yml` | GitHub Actions CI verifying SHA-256 Blood release, `check.sh`, `blood lint --dead`, `run-all.sh`, and `prove-empirical.sh` | CI |
 | `.agents/skills/verify-blood-interop/SKILL.md` | Use when editing covered Blood packages or triaging `pkg/verify` / `ensures` failures (see sibling `COVERAGE.md` for model map and bounds) | skill |
 

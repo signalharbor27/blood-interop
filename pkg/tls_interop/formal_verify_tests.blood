@@ -1,0 +1,391 @@
+/// Formal verification (`pkg/verify`) model of Blood's `tls.Tls` record, KeyUpdate, close_notify,
+/// and tamper fail-closed contract. Replays each explored trace against a real in-memory TLS 1.3
+/// client/server pair and kills a broken mutant expecting tampered ciphertext to succeed.
+namespace tls_interop
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv enum TlsRecPhase {
+    @verify.Statechart(initial: true, to: "Open, Closed, Poisoned", via: "op")
+    Open,
+    @verify.Statechart(terminal: true)
+    Closed,
+    @verify.Statechart(terminal: true)
+    Poisoned,
+}
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv struct TlsRecState {
+    pub phase: TlsRecPhase,
+    pub sent: u8,
+    pub key_updates: u8,
+    pub sent_after_ku: bool,
+}
+
+@derive(Copy, Eq)
+priv enum TlsRecAct {
+    SendEcho,
+    KeyUpdate,
+    TamperRecord,
+    CloseNotify,
+    Done,
+}
+
+@derive(Copy)
+priv struct TlsRecModel {
+    pub bug_accept_tamper: bool = false,
+}
+
+impl verify.Model<TlsRecState, TlsRecAct> for TlsRecModel {
+    fn init(_m: Self, mut out: Vec<TlsRecState>) {
+        out.push(TlsRecState { phase: .Open, sent: 0u8, key_updates: 0u8, sent_after_ku: false })
+    }
+
+    fn actions(_m: Self, s: TlsRecState, mut out: Vec<TlsRecAct>) {
+        if !(s.phase is .Open) {
+            out.push(.Done)
+            return
+        }
+        if s.sent < 2u8 { out.push(.SendEcho) }
+        if s.key_updates < 1u8 { out.push(.KeyUpdate) }
+        out.push(.TamperRecord)
+        out.push(.CloseNotify)
+    }
+
+    fn step(m: Self, s: TlsRecState, a: TlsRecAct) -> Option<TlsRecState> {
+        if !(s.phase is .Open) {
+            return match a { .Done => .Some(s), _ => .None }
+        }
+        match a {
+            .Done => .None,
+            .SendEcho => if s.sent < 2u8 {
+                .Some(TlsRecState {
+                    phase: .Open,
+                    sent: s.sent + 1u8,
+                    key_updates: s.key_updates,
+                    sent_after_ku: s.sent_after_ku || s.key_updates > 0u8,
+                })
+            } else { .None },
+            .KeyUpdate => if s.key_updates < 1u8 {
+                .Some(TlsRecState { phase: .Open, sent: s.sent, key_updates: s.key_updates + 1u8, sent_after_ku: s.sent_after_ku })
+            } else { .None },
+            .TamperRecord => if m.bug_accept_tamper {
+                .Some(TlsRecState { phase: .Open, sent: s.sent, key_updates: s.key_updates, sent_after_ku: s.sent_after_ku })
+            } else {
+                .Some(TlsRecState { phase: .Poisoned, sent: s.sent, key_updates: s.key_updates, sent_after_ku: s.sent_after_ku })
+            },
+            .CloseNotify => .Some(TlsRecState { phase: .Closed, sent: s.sent, key_updates: s.key_updates, sent_after_ku: s.sent_after_ku }),
+        }
+    }
+
+    fn check(_m: Self, s: TlsRecState, mut broken: Vec<verify.FailureId>) {
+        if s.sent > 2u8 || s.key_updates > 1u8 {
+            broken.push(verify.FailureId.invariant("tls_bounds", .Custom("exceeded")))
+        }
+    }
+}
+
+impl verify.Named<TlsRecAct> for TlsRecModel {
+    fn action_name(_m: Self, a: TlsRecAct) -> str {
+        match a {
+            .SendEcho => "send_echo",
+            .KeyUpdate => "key_update",
+            .TamperRecord => "tamper_record",
+            .CloseNotify => "close_notify",
+            .Done => "done",
+        }
+    }
+}
+
+/// Evaluates an entire trace against a fresh in-memory TLS 1.3 client/server pair on whichever
+/// `tls.Tls` backend is provided (`tls.Unaudited` or `tls.awslc.Live`), returning the observed
+/// `(phase, sent, key_updates, sent_after_ku, last_matched)` and verifying sticky fail-closed after tamper.
+pub fn replay_tls_trace(trace: [u8]) -> (u8, u8, u8, bool, bool) needs { tls.Tls } {
+    let .Ok(now) = try std.time.parse_rfc3339("2026-06-01T00:00:00Z") else { return (2u8, 0u8, 0u8, false, false) }
+    let .Ok(nb) = try std.time.parse_rfc3339("2025-01-01T00:00:00Z") else { return (2u8, 0u8, 0u8, false, false) }
+    let .Ok(na) = try std.time.parse_rfc3339("2028-01-01T00:00:00Z") else { return (2u8, 0u8, 0u8, false, false) }
+    let val = tls.CertValidity { not_before: nb, not_after: na }
+    let ca_key: [u8; 32] = [0x11u8; 32]
+    let leaf_key: [u8; 32] = [0x22u8; 32]
+    let .Ok(ca_der) = try tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "verify-root",
+        key: ca_key,
+        serial: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+        validity: val,
+    }) else { return (2u8, 0u8, 0u8, false, false) }
+    let .Ok(leaf_der) = try tls.cert_leaf_p256(
+        "verify.test",
+        val,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8],
+    ) else { return (2u8, 0u8, 0u8, false, false) }
+    let .Ok(skey) = try tls.ServerKey.p256(leaf_key) else { return (2u8, 0u8, 0u8, false, false) }
+    let srv_cfg = tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [move leaf_der], key: move skey, names: ["verify.test"] }],
+        fallback: .Some(0u64),
+        alpn: ["h2"],
+        suites: [],
+        groups: [],
+    }
+    let srv_opt: Option<tls.Server> = try tls.Tls.open_server(move srv_cfg)
+    let .Some(srv) = move srv_opt else { return (2u8, 0u8, 0u8, false, false) }
+    let .Ok(roots_store) = try tls.TrustStore.from_source(std.sys.RootSource.Der {
+        certs: [move ca_der],
+        ca_only: true,
+        denied: [],
+    }) else {
+        tls.Tls.close_server(move srv)
+        return (2u8, 0u8, 0u8, false, false)
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move roots_store)
+    let .Ok(cli) = try tls.Tls.open_client(
+        tls.ServerName.Dns { name: "verify.test" },
+        roots,
+        ["h2"],
+        [],
+        [0x33u8; 32],
+        now,
+    ) else {
+        std.sync.Shared.release<tls.TrustStore>(move roots)
+        tls.Tls.close_server(move srv)
+        return (2u8, 0u8, 0u8, false, false)
+    }
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+    let .Ok(sc) = try tls.Tls.accept(srv, [0x44u8; 32]) else {
+        tls.Tls.close(move cli)
+        tls.Tls.close_server(move srv)
+        return (2u8, 0u8, 0u8, false, false)
+    }
+    let c2s: Vec<u8> = []
+    let s2c: Vec<u8> = []
+    let c_done = false
+    let s_done = false
+    for _ in 0u64..16u64 {
+        if !c_done {
+            let .Ok(cs) = try tls.Tls.step(cli, mut s2c, mut c2s) else {
+                tls.Tls.close(move cli)
+                tls.Tls.close(move sc)
+                tls.Tls.close_server(move srv)
+                return (2u8, 0u8, 0u8, false, false)
+            }
+            if cs is .Established { .. } { c_done = true }
+        }
+        if !s_done {
+            let .Ok(ss) = try tls.Tls.step(sc, mut c2s, mut s2c) else {
+                tls.Tls.close(move cli)
+                tls.Tls.close(move sc)
+                tls.Tls.close_server(move srv)
+                return (2u8, 0u8, 0u8, false, false)
+            }
+            if ss is .ServerEstablished { .. } { s_done = true }
+        }
+        if c_done && s_done { break }
+    }
+    if !(c_done && s_done) {
+        tls.Tls.close(move cli)
+        tls.Tls.close(move sc)
+        tls.Tls.close_server(move srv)
+        return (2u8, 0u8, 0u8, false, false)
+    }
+
+    let phase: u8 = 0u8
+    let sent: u8 = 0u8
+    let key_updates: u8 = 0u8
+    let sent_after_ku: bool = false
+    let last_matched: bool = true
+    for code in trace {
+        if code == 0u8 {
+            // SendEcho
+            let wire: Vec<u8> = []
+            let plain: Vec<u8> = []
+            let reply: Vec<u8> = []
+            let r: Result<bool, tls.Error> = try {
+                tls.Tls.seal_pair(cli, std.bytes.of_str("ping"), std.bytes.of_str("!"), mut wire)?
+                let o = tls.Tls.open_record(sc, mut wire, mut plain, mut reply)?
+                o is .Data && std.bytes.eq(plain.view_of(), std.bytes.of_str("ping!"))
+            }
+            if r is .Ok(true) {
+                sent += 1u8
+                if key_updates > 0u8 { sent_after_ku = true }
+                last_matched = true
+            } else {
+                phase = 2u8
+                last_matched = false
+            }
+        } else if code == 1u8 {
+            // KeyUpdate
+            let wire: Vec<u8> = []
+            let reply: Vec<u8> = []
+            let plain: Vec<u8> = []
+            let r: Result<bool, tls.Error> = try {
+                tls.Tls.update_keys(cli, .Requested, mut wire)?
+                let o1 = tls.Tls.open_record(sc, mut wire, mut plain, mut reply)?
+                let o2 = tls.Tls.open_record(cli, mut reply, mut plain, mut wire)?
+                (o1 is .Handled) && (o2 is .Handled)
+            }
+            if r is .Ok(true) { key_updates += 1u8; last_matched = true } else { phase = 2u8; last_matched = false }
+        } else if code == 2u8 {
+            // TamperRecord: flip final tag byte; server must reject BadRecordMac AND stay fail-closed on a valid sealed follow-up
+            let wire: Vec<u8> = []
+            let plain: Vec<u8> = []
+            let reply: Vec<u8> = []
+            let seal_r: Result<(), tls.Error> = try tls.Tls.seal_pair(cli, std.bytes.of_str("secret"), [], mut wire)
+            if !(seal_r is .Ok(())) || wire.len() < 10u64 { phase = 2u8; last_matched = false; break }
+            let flip = wire.len() - 1u64
+            wire[flip] = wire[flip] ^ 0xffu8
+            let r1: Result<tls.Opened, tls.Error> = try tls.Tls.open_record(sc, mut wire, mut plain, mut reply)
+            if r1 is .Err(tls.Error.Protocol { rule: .BadRecordMac, .. }) {
+                // Verify sticky fail-closed: seal a valid follow-up record (must succeed), then server open must still fail.
+                let w2: Vec<u8> = []
+                let p2: Vec<u8> = []
+                let rep2: Vec<u8> = []
+                let seal2: Result<(), tls.Error> = try tls.Tls.seal_pair(cli, std.bytes.of_str("after"), [], mut w2)
+                if seal2 is .Ok(()) && w2.len() > 0u64 {
+                    let r2: Result<tls.Opened, tls.Error> = try tls.Tls.open_record(sc, mut w2, mut p2, mut rep2)
+                    phase = 2u8
+                    last_matched = r2 is .Err(tls.Error.Protocol { .. })
+                } else {
+                    phase = 2u8
+                    last_matched = false
+                }
+            } else {
+                last_matched = false
+            }
+        } else if code == 3u8 {
+            // CloseNotify (terminal op)
+            let wire: Vec<u8> = []
+            let plain: Vec<u8> = []
+            let reply: Vec<u8> = []
+            let emitted = tls.Tls.close_notify(move cli, mut wire)
+            let r: Result<bool, tls.Error> = try {
+                let o = tls.Tls.open_record(sc, mut wire, mut plain, mut reply)?
+                o is .PeerClosed
+            }
+            tls.Tls.close(move sc)
+            tls.Tls.close_server(move srv)
+            return (1u8, sent, key_updates, sent_after_ku, emitted && (r is .Ok(true)))
+        }
+    }
+    tls.Tls.close(move cli)
+    tls.Tls.close(move sc)
+    tls.Tls.close_server(move srv)
+    (phase, sent, key_updates, sent_after_ku, last_matched)
+}
+
+@derive(Eq, Hash)
+priv struct TlsRecSnap {
+    pub trace: Vec<u8>,
+}
+
+priv struct TlsUnauditedSut {
+    pub trace: Vec<u8>,
+    pub phase: TlsRecPhase,
+    pub sent: u8,
+    pub key_updates: u8,
+    pub sent_after_ku: bool,
+    pub last_matched: bool,
+}
+
+priv fn phase_from_u8(v: u8) -> TlsRecPhase {
+    if v == 0u8 { .Open } else if v == 1u8 { .Closed } else { .Poisoned }
+}
+
+priv fn TlsUnauditedSut.eval_trace(mut sut: TlsUnauditedSut) {
+    let (ph, sn, ku, after_ku, ok) = provide { tls.Unaudited } {
+        replay_tls_trace(sut.trace.view_of())
+    }
+    sut.phase = phase_from_u8(ph)
+    sut.sent = sn
+    sut.key_updates = ku
+    sut.sent_after_ku = after_ku
+    sut.last_matched = ok
+}
+
+impl verify.Snapshot<TlsRecSnap> for TlsUnauditedSut {
+    fn save(sut: Self) -> TlsRecSnap {
+        TlsRecSnap { trace: sut.trace.clone() }
+    }
+
+    fn restore(mut sut: Self, move snap: TlsRecSnap) {
+        sut.trace = snap.trace.clone()
+        sut.eval_trace()
+    }
+}
+
+impl verify.Sut<TlsRecState, TlsRecAct> for TlsUnauditedSut {
+    fn reset(mut sut: Self) {
+        sut.trace.clear()
+        sut.phase = .Open
+        sut.sent = 0u8
+        sut.key_updates = 0u8
+        sut.sent_after_ku = false
+        sut.last_matched = true
+    }
+
+    fn apply(mut sut: Self, a: TlsRecAct) fails { verify.Refused } {
+        if !(sut.phase is .Open) {
+            match a { .Done => { sut.last_matched = true; return }, _ => fail verify.Refused {} }
+        }
+        match a {
+            .Done => fail verify.Refused {},
+            .SendEcho => {
+                if sut.sent >= 2u8 { fail verify.Refused {} }
+                sut.trace.push(0u8)
+                sut.eval_trace()
+            }
+            .KeyUpdate => {
+                if sut.key_updates >= 1u8 { fail verify.Refused {} }
+                sut.trace.push(1u8)
+                sut.eval_trace()
+            }
+            .TamperRecord => { sut.trace.push(2u8); sut.eval_trace() }
+            .CloseNotify => { sut.trace.push(3u8); sut.eval_trace() }
+        }
+    }
+
+    fn observe(sut: Self) -> TlsRecState {
+        TlsRecState { phase: sut.phase, sent: sut.sent, key_updates: sut.key_updates, sent_after_ku: sut.sent_after_ku }
+    }
+}
+
+test "formal/verify: tls.Unaudited Statechart + refine_out + ReachTracker + tamper kill" {
+    let sp = verify.spec<TlsRecModel, TlsRecState, TlsRecAct>(TlsRecModel {})
+    let found = sp.try_explore(.{ name: "tls_unaudited_record", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+
+    let chart = verify.Spec.render_statechart(TlsRecModel {}, "tls_unaudited_record", found)
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("Poisoned")
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "send_after_key_update")
+    rt.expect(.Sometimes, "closed_reached")
+    rt.expect(.Sometimes, "poisoned_reached")
+    for idx in 0u64..found.space.states_len() {
+        if found.space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("send_after_key_update", st.phase is .Open && st.sent_after_ku && st.sent == 2u8 && st.key_updates == 1u8)
+            let _ = rt.sometimes("closed_reached", st.phase is .Closed)
+            let _ = rt.sometimes("poisoned_reached", st.phase is .Poisoned)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = TlsUnauditedSut { trace: [], phase: .Open, sent: 0u8, key_updates: 0u8, sent_after_ku: false, last_matched: true }
+    sp.refine_out(
+        found.space,
+        mut sut,
+        .{ name: "tls_unaudited_refine" },
+        { st: TlsRecState => st },
+        { _prev: TlsRecState, _act: TlsRecAct, code: TlsUnauditedSut => code.last_matched },
+    )
+
+    let mut_sp = verify.spec<TlsRecModel, TlsRecState, TlsRecAct>(TlsRecModel { bug_accept_tamper: true })
+    let mut_space = mut_sp.explore(.{ name: "tls_unaudited_mutant", deadlock: true })
+    let mut_sut = TlsUnauditedSut { trace: [], phase: .Open, sent: 0u8, key_updates: 0u8, sent_after_ku: false, last_matched: true }
+    let mut_v = mut_sp.try_conform(mut_space, mut mut_sut, .{ name: "tls_unaudited_mutant" })
+    verify.assert_all_break([
+        verify.breaks("tls_unaudited_rejects_tamper", mut_v, .{ op: .Some("tamper_record") }),
+    ])
+}

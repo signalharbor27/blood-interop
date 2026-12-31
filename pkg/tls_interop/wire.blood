@@ -1,0 +1,520 @@
+/// Blocking loopback TLS 1.3 transport helpers parameterized over `tls.Tls` so every
+/// conformance scenario and benchmark runs identically on `tls.Unaudited` and `tls.awslc.Live`.
+namespace tls_interop
+
+priv const MAX_FRAME_LEN: u64 = 4_194_304u64
+priv const RECV_CHUNK: u64 = 16_645u64
+priv const IO_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+pub enum DialError {
+    Transport { detail: str },
+    Handshake { err: tls.Error },
+}
+
+pub fn DialError.describe(e: DialError) -> str {
+    match e {
+        .Transport { detail } => detail.clone(),
+        .Handshake { err } => "TLS handshake failed: ${err}",
+    }
+}
+
+pub struct TlsSession {
+    pub fd: std.os.Fd,
+    pub conn: Option<tls.Conn>,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    pub plain: Vec<u8>,
+    pub plain_off: u64,
+    pub peer_alpn: Option<str>,
+}
+
+priv fn wait_fd_ready(fd: std.os.Fd, interest: std.sys.Interest, timeout_ns: u64) -> Result<(), str>
+    needs { std.sys.Poll }
+{
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let poller = std.sys.Poll.open() catch {
+        err => return .Err("poll open failed: ${err}"),
+    }
+    if (try std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, interest)) is .Err(err) {
+        std.sys.Poll.close(mut poller) ?? ()
+        return .Err("poll register failed: ${err}")
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))
+    std.sys.Poll.deregister(mut poller, raw_fd) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    match wait_res {
+        .Ok(n) => if n > 0u64 { .Ok(()) } else { .Err("socket I/O timed out after ${timeout_ns / 1_000_000_000u64}s") },
+        .Err(err) => .Err("poll wait failed: ${err}"),
+    }
+}
+
+priv fn random_seed32() -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let .Ok(raw) = try std.sys.Random.bytes(32u64) else { return seed }
+    let lim = if raw.len() < 32u64 { raw.len() } else { 32u64 }
+    for i in 0u64..lim {
+        seed[i] = raw[i]
+    }
+    seed
+}
+
+priv fn drain_bytes(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    let off: u64 = 0u64
+    let total: u64 = tx.len()
+    while off < total {
+        let send_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, off)
+        match send_res {
+            .Ok(0u64) => {
+                tx.clear()
+                return .Err("socket send returned 0 bytes")
+            }
+            .Ok(n) => off += n,
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if wait_fd_ready(fd, std.sys.Interest.of(.Writable), IO_TIMEOUT_NS) is .Err(e) {
+                        tx.clear()
+                        return .Err(e)
+                    }
+                    continue
+                }
+                tx.clear()
+                return .Err("socket send failed: ${err}")
+            }
+        }
+    }
+    tx.clear()
+    .Ok(())
+}
+
+priv fn recv_some(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0u64..4u64 {
+        let recv_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, RECV_CHUNK)
+        match recv_res {
+            .Ok(n) => return .Ok(n),
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    wait_fd_ready(fd, std.sys.Interest.of(.Readable), IO_TIMEOUT_NS)?
+                    continue
+                }
+                return .Err("socket recv failed: ${err}")
+            }
+        }
+    }
+    .Err("socket recv failed: repeated EAGAIN")
+}
+
+priv fn step_with_bytes(
+    conn: tls.Conn,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+) -> Result<tls.Step, tls.Error> needs { tls.Tls } {
+    rx.with_vec { mut rx_vec =>
+        tx.with_vec { mut tx_vec =>
+            try tls.Tls.step(conn, mut rx_vec, mut tx_vec)
+        }
+    }
+}
+
+priv fn open_with_bytes(
+    conn: tls.Conn,
+    mut rx: std.bytes.Bytes,
+    mut plain: Vec<u8>,
+    mut tx: std.bytes.Bytes,
+) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    rx.with_vec { mut rx_vec =>
+        tx.with_vec { mut tx_vec =>
+            try tls.Tls.open_record(conn, mut rx_vec, mut plain, mut tx_vec)
+        }
+    }
+}
+
+priv fn seal_pair_bytes(
+    conn: tls.Conn,
+    head: [u8],
+    body: [u8],
+    mut tx: std.bytes.Bytes,
+) -> Result<(), tls.Error> needs { tls.Tls } {
+    tx.with_vec { mut tx_vec =>
+        try tls.Tls.seal_pair(conn, head, body, mut tx_vec)
+    }
+}
+
+priv fn update_keys_bytes(
+    conn: tls.Conn,
+    req: tls.UpdateRequest,
+    mut tx: std.bytes.Bytes,
+) -> Result<(), tls.Error> needs { tls.Tls } {
+    tx.with_vec { mut tx_vec =>
+        try tls.Tls.update_keys(conn, req, mut tx_vec)
+    }
+}
+
+priv fn close_notify_bytes(move conn: tls.Conn, mut tx: std.bytes.Bytes) -> bool needs { tls.Tls } {
+    tx.with_vec { mut tx_vec =>
+        tls.Tls.close_notify(move conn, mut tx_vec)
+    }
+}
+
+/// Opens a loopback TCP connection to `127.0.0.1:port` and completes a TLS 1.3 client handshake.
+pub fn dial_tls(
+    port: u16,
+    server_name: tls.ServerName,
+    roots: std.sync.Shared<tls.TrustStore>,
+    alpn: [str],
+    now: std.time.Timestamp,
+) -> Result<TlsSession, DialError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout) catch {
+        err => return .Err(.Transport { detail: "tcp connect 127.0.0.1:${port} failed: ${err}" }),
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
+        std.sys.Net.close(move fd) ?? ()
+        return .Err(.Transport { detail: "set_nonblocking failed: ${err}" })
+    }
+    let seed = random_seed32()
+    let conn_res: Result<tls.Conn, tls.Error> = try tls.Tls.open_client(server_name, roots, alpn, [], seed, now)
+    let conn = match move conn_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Net.close(move fd) ?? ()
+            return .Err(.Handshake { err })
+        }
+    }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    for _ in 0u64..128u64 {
+        let step = match step_with_bytes(conn, mut rx, mut tx) {
+            .Ok(s) => s,
+            .Err(err) => {
+                let _ = drain_bytes(fd, mut tx)
+                tls.Tls.close(move conn)
+                std.sys.Net.close(move fd) ?? ()
+                return .Err(.Handshake { err })
+            }
+        }
+        if tx.len() > 0u64 {
+            if drain_bytes(fd, mut tx) is .Err(detail) {
+                tls.Tls.close(move conn)
+                std.sys.Net.close(move fd) ?? ()
+                return .Err(.Transport { detail })
+            }
+        }
+        match move step {
+            .Established { peer } => {
+                return .Ok(TlsSession {
+                    fd,
+                    conn: .Some(move conn),
+                    rx,
+                    tx,
+                    plain: [],
+                    plain_off: 0u64,
+                    peer_alpn: peer.alpn,
+                })
+            }
+            .ServerEstablished { .. } => {
+                tls.Tls.close(move conn)
+                std.sys.Net.close(move fd) ?? ()
+                return .Err(.Transport { detail: "unexpected ServerEstablished on client" })
+            }
+            .NeedMore => {
+                match recv_some(fd, mut rx) {
+                    .Ok(0u64) => {
+                        tls.Tls.close(move conn)
+                        std.sys.Net.close(move fd) ?? ()
+                        return .Err(.Transport { detail: "peer closed TCP before handshake finished" })
+                    }
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        let msg = e.clone()
+                        tls.Tls.close(move conn)
+                        std.sys.Net.close(move fd) ?? ()
+                        return .Err(.Transport { detail: msg })
+                    }
+                }
+            }
+        }
+    }
+    tls.Tls.close(move conn)
+    std.sys.Net.close(move fd) ?? ()
+    .Err(.Transport { detail: "client handshake exceeded step limit" })
+}
+
+/// Sends one length-prefixed `[u32 be][payload]` application frame over `s`.
+pub fn TlsSession.send_frame(mut s: TlsSession, payload: [u8]) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let .Some(conn) = s.conn else { return .Err("session closed") }
+    let n: u64 = payload.len()
+    let hdr: [u8; 4] = [
+        ((n >> 24u64) & 0xffu64).to_u8(),
+        ((n >> 16u64) & 0xffu64).to_u8(),
+        ((n >> 8u64) & 0xffu64).to_u8(),
+        (n & 0xffu64).to_u8(),
+    ]
+    if seal_pair_bytes(conn, hdr, payload, mut s.tx) is .Err(err) {
+        return .Err("seal_pair failed: ${err}")
+    }
+    drain_bytes(s.fd, mut s.tx)
+}
+
+priv fn compact_plain(mut s: TlsSession) {
+    let rem: u64 = s.plain.len() - s.plain_off
+    if rem == 0u64 {
+        s.plain.clear()
+        s.plain_off = 0u64
+        return
+    }
+    if s.plain_off >= 16384u64 && s.plain_off >= rem {
+        let next: Vec<u8> = Vec.with_capacity(rem)
+        for i in s.plain_off..s.plain.len() {
+            next.push(s.plain[i])
+        }
+        s.plain = next
+        s.plain_off = 0u64
+    }
+}
+
+priv fn fill_plain_until(mut s: TlsSession, want_bytes: u64) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let .Some(conn) = s.conn else { return .Err("session closed") }
+    while s.plain.len() - s.plain_off < want_bytes {
+        let opened = match open_with_bytes(conn, mut s.rx, mut s.plain, mut s.tx) {
+            .Ok(o) => o,
+            .Err(err) => {
+                let _ = drain_bytes(s.fd, mut s.tx)
+                return .Err("open_record failed: ${err}")
+            }
+        }
+        if s.tx.len() > 0u64 {
+            drain_bytes(s.fd, mut s.tx)?
+        }
+        match opened {
+            .Data | .Handled => (),
+            .PeerClosed => return .Ok(false),
+            .NeedMore => {
+                match recv_some(s.fd, mut s.rx)? {
+                    0u64 => return .Err("unexpected TCP EOF without close_notify"),
+                    _ => (),
+                }
+            }
+        }
+    }
+    .Ok(true)
+}
+
+/// Reads one length-prefixed `[u32 be][payload]` application frame. Returns `Ok(None)` on clean `close_notify`.
+pub fn TlsSession.recv_frame(mut s: TlsSession) -> Result<Option<Vec<u8>>, str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !fill_plain_until(mut s, 4u64)? {
+        if s.plain.len() > s.plain_off {
+            return .Err("truncated frame header before close_notify")
+        }
+        return .Ok(.None)
+    }
+    let off = s.plain_off
+    let frame_len: u64 = (s.plain[off].to_u64() << 24u64)
+        | (s.plain[off + 1u64].to_u64() << 16u64)
+        | (s.plain[off + 2u64].to_u64() << 8u64)
+        | s.plain[off + 3u64].to_u64()
+    if frame_len > MAX_FRAME_LEN {
+        return .Err("frame length ${frame_len} exceeds max ${MAX_FRAME_LEN}")
+    }
+    s.plain_off = off + 4u64
+    if !fill_plain_until(mut s, frame_len)? {
+        return .Err("truncated frame body before close_notify")
+    }
+    let out: Vec<u8> = Vec.with_capacity(frame_len)
+    if frame_len > 0u64 {
+        let end_off = s.plain_off + frame_len
+        for i in s.plain_off..end_off {
+            out.push(s.plain[i])
+        }
+        s.plain_off = end_off
+    }
+    compact_plain(mut s)
+    .Ok(.Some(move out))
+}
+
+/// Initiates an RFC 8446 §4.6.3 `KeyUpdate(update_requested)` and flushes it to the peer.
+pub fn TlsSession.request_key_update(mut s: TlsSession) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let .Some(conn) = s.conn else { return .Err("session closed") }
+    if update_keys_bytes(conn, tls.UpdateRequest.Requested, mut s.tx) is .Err(err) {
+        return .Err("update_keys failed: ${err}")
+    }
+    drain_bytes(s.fd, mut s.tx)
+}
+
+/// Sends `close_notify`, verifies it was emitted, drains it, closes the socket, and releases the linear `tls.Conn`.
+pub fn TlsSession.close_clean(move s: TlsSession) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let TlsSession { fd, conn, rx, tx, plain: _, plain_off: _, peer_alpn: _ } = move s
+    let mut_tx = tx
+    let mut_rx = rx
+    let _ = mut_rx.len()
+    let err_out: Result<(), str> = match move conn {
+        .Some(c) => {
+            if !close_notify_bytes(move c, mut mut_tx) {
+                .Err("close_notify did not emit alert")
+            } else {
+                drain_bytes(fd, mut mut_tx)
+            }
+        }
+        .None => .Ok(()),
+    }
+    std.sys.Net.close(move fd) ?? ()
+    err_out
+}
+
+/// Aborts the TLS session immediately without sending `close_notify`.
+pub fn TlsSession.abort(move s: TlsSession) needs { std.sys.Net, tls.Tls } {
+    let TlsSession { fd, conn, rx, tx, plain: _, plain_off: _, peer_alpn: _ } = move s
+    rx.zeroize()
+    tx.zeroize()
+    if move conn is .Some(c) {
+        tls.Tls.close(move c)
+    }
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn load_identity(dir: str, stem: str, move names: Vec<str>) -> Result<tls.ServerIdentity, str> needs { std.sys.Fs } {
+    let cert_pem = std.sys.Fs.read("${dir}/${stem}-cert.pem") catch {
+        err => return .Err("read ${stem}-cert.pem failed: ${err}"),
+    }
+    let key_pem = std.sys.Fs.read("${dir}/${stem}-key.pem") catch {
+        err => return .Err("read ${stem}-key.pem failed: ${err}"),
+    }
+    try {
+        .Ok(tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), move names)?)
+    } catch {
+        err => .Err("ServerIdentity.from_pem(${stem}) failed: ${err}"),
+    }
+}
+
+priv fn wipe_identities(move ids: Vec<tls.ServerIdentity>) {
+    for id in move ids {
+        let tls.ServerIdentity { chain: _, key, names: _ } = move id
+        key.wipe()
+    }
+}
+
+/// Loads `p256`, `ed25519`, `p384`, and `rsa` server identities from `fixtures_dir` and registers
+/// a TLS 1.3 `tls.Server` on the active `tls.Tls` backend.
+pub fn open_test_server(fixtures_dir: str) -> Result<tls.Server, str> needs { std.sys.Fs, tls.Tls } {
+    let ids: Vec<tls.ServerIdentity> = []
+    match load_identity(fixtures_dir, "p256", ["example.test", "p256.test", "*.wild.test"]) {
+        .Ok(id) => ids.push(move id),
+        .Err(e) => { wipe_identities(move ids); return .Err(e) }
+    }
+    match load_identity(fixtures_dir, "ed25519", ["ed25519.test"]) {
+        .Ok(id) => ids.push(move id),
+        .Err(e) => { wipe_identities(move ids); return .Err(e) }
+    }
+    match load_identity(fixtures_dir, "p384", ["p384.test"]) {
+        .Ok(id) => ids.push(move id),
+        .Err(e) => { wipe_identities(move ids); return .Err(e) }
+    }
+    match load_identity(fixtures_dir, "rsa", ["rsa.test"]) {
+        .Ok(id) => ids.push(move id),
+        .Err(e) => { wipe_identities(move ids); return .Err(e) }
+    }
+    let cfg = tls.ServerConfig {
+        identities: move ids,
+        fallback: .Some(0u64),
+        alpn: ["h2", "http/1.1"],
+        suites: [],
+        groups: [],
+    }
+    try {
+        .Ok(tls.Tls.open_server(move cfg)?)
+    } catch {
+        _ => .Err("open_server failed"),
+    }
+}
+
+/// Accepts one TCP peer on `listener`, completes a TLS 1.3 server handshake, echoes frames until
+/// peer `close_notify`, replies with `close_notify`, and closes the socket.
+pub fn serve_one_tls_echo(listener: std.os.Fd, server: tls.Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return false }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close(move fd) ?? ()
+        return false
+    }
+    let seed = random_seed32()
+    let conn = match try tls.Tls.accept(server, seed) {
+        .Ok(c) => c,
+        .Err(_) => {
+            std.sys.Net.close(move fd) ?? ()
+            return false
+        }
+    }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let established = for _ in 0u64..128u64 {
+        let step = match step_with_bytes(conn, mut rx, mut tx) {
+            .Ok(s) => s,
+            .Err(_) => {
+                let _ = drain_bytes(fd, mut tx)
+                tls.Tls.close(move conn)
+                std.sys.Net.close(move fd) ?? ()
+                return true
+            }
+        }
+        if tx.len() > 0u64 {
+            if drain_bytes(fd, mut tx) is .Err(_) {
+                tls.Tls.close(move conn)
+                std.sys.Net.close(move fd) ?? ()
+                return true
+            }
+        }
+        match move step {
+            .ServerEstablished { .. } => break true,
+            .Established { .. } => {
+                tls.Tls.close(move conn)
+                std.sys.Net.close(move fd) ?? ()
+                return true
+            }
+            .NeedMore => {
+                match recv_some(fd, mut rx) {
+                    .Ok(0u64) | .Err(_) => {
+                        tls.Tls.close(move conn)
+                        std.sys.Net.close(move fd) ?? ()
+                        return true
+                    }
+                    .Ok(_) => (),
+                }
+            }
+        }
+    } else {
+        false
+    }
+    if !established {
+        tls.Tls.close(move conn)
+        std.sys.Net.close(move fd) ?? ()
+        return true
+    }
+    let sess = TlsSession {
+        fd,
+        conn: .Some(move conn),
+        rx,
+        tx,
+        plain: [],
+        plain_off: 0u64,
+        peer_alpn: .None,
+    }
+    for _ in 0u64..100_000u64 {
+        match sess.recv_frame() {
+            .Ok(.Some(msg)) => {
+                if sess.send_frame(msg.view_of()) is .Err(_) {
+                    sess.abort()
+                    return true
+                }
+            }
+            .Ok(.None) => {
+                let _ = sess.close_clean()
+                return true
+            }
+            .Err(_) => {
+                sess.abort()
+                return true
+            }
+        }
+    }
+    let _ = sess.close_clean()
+    true
+}
