@@ -1,6 +1,6 @@
 # Conformance Matrix
 
-Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`3,980/3,987` passing in ~0.36 s, 0 divergences, 0 oracle bugs).
+Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`4,086/4,093` passing across 24 suites in ~0.38 s, 0 divergences, 0 oracle bugs).
 
 | Suite | Blood target | External oracle | Result | Scope |
 |---|---|---|---:|---|
@@ -9,6 +9,15 @@ Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`3,980/3,987` passing in 
 | `grpc-server` | `pkg/grpc` `ServerConnection` | `grpc-go v1.86.0` client | 15/15 | Blood as live `h2c` gRPC server (including timeout and cancel reuse) |
 | `h2spec` | `pkg/http` `H2Socket` (`h2c`) | `h2spec v2.2.1` (5 shards) | 143/145 | RFC 7540/9113 HTTP/2 + HPACK cases and same-connection `PRIORITY` probe |
 | `http1-framing` | `pkg/http` `BoundServer` | Go `net/http` + Rust `hyper 1.13` | 32/36 | 3-way RFC 9112 framing and smuggling differential (`CL+TE`, bare LF, `obs-fold`, Host, chunks) |
+| `tls13-client-pure` (Go) | `pkg/tls` (`tls.Unaudited`) | Go `crypto/tls` (`go1.27.3`) | 12/12 | SNI exact/wildcard, Ed25519/P-384/RSA-PSS certs, IP SAN, 64 KiB echo, `KeyUpdate`, 4 negative chain rejects |
+| `tls13-client-pure` (Rust) | `pkg/tls` (`tls.Unaudited`) | Rust `rustls 0.23.49` | 12/12 | Same 12 live client cases against `rustls` + `aws-lc-rs 1.20` |
+| `tls13-client-awslc` (Go) | `pkg/tls.awslc` (`tls.awslc.Live`) | Go `crypto/tls` (`go1.27.3`) | 12/12 | Same 12 live client cases over Blood `0.0.28` AWS-LC backend |
+| `tls13-client-awslc` (Rust) | `pkg/tls.awslc` (`tls.awslc.Live`) | Rust `rustls 0.23.49` | 12/12 | Same 12 live client cases over Blood `0.0.28` AWS-LC backend |
+| `tls13-server-pure` (Go) | `pkg/tls` (`tls.Unaudited`) | Go `crypto/tls` (`go1.27.3`) | 12/12 | SNI, Ed25519/P-384/RSA-PSS, X25519/P-256/P-384 + HRR (`P-521->P-256`), 64 KiB + 16×4 KiB, ALPN mismatch reject |
+| `tls13-server-pure` (Rust) | `pkg/tls` (`tls.Unaudited`) | Rust `rustls 0.23.49` | 8/8 | SNI exact/wildcard, Ed25519/P-384/RSA-PSS, 64 KiB + 16×4 KiB echo, ALPN mismatch reject |
+| `tls13-server-awslc` (Go) | `pkg/tls.awslc` (`tls.awslc.Live`) | Go `crypto/tls` (`go1.27.3`) | 12/12 | Same 12 live server cases over Blood `0.0.28` AWS-LC backend |
+| `tls13-server-awslc` (Rust) | `pkg/tls.awslc` (`tls.awslc.Live`) | Rust `rustls 0.23.49` | 8/8 | Same 8 live server cases over Blood `0.0.28` AWS-LC backend |
+| `x509-rfc5280` | `pkg/tls` `verify_server_chain` | Go `crypto/x509` (`go1.27.3`) | 18/18 | RFC 5280 SANs, wildcard/DNS/IP NameConstraints (incl. `GHSA-xgp8-3hg3-c2mh`), `pathLenConstraint`, EKU (`clientAuth`-only reject), validity |
 | `redis` | `pkg/redis` | `redis-server 7.4.12` | 10/10 | RESP2/RESP3, binary/NUL, collections, 1,000-cmd `RespTape` pipeline, `MULTI`/`EXEC`/`WATCH`, Lua, Pub/Sub, `SCAN` |
 | `spanner` | `pkg/grpc` `Channel` (`h2c`) | Cloud Spanner Emulator (`grpc++`) | 6/6 | DDL, sessions, RW txn + gzip DML, streaming `BatchWrite`, 4-way concurrent SQL, `NotFound` reuse |
 | `toml` | `pkg/toml` | `toml-test v2.2.0` | 1,360/1,360 | Valid and invalid TOML 1.0.0 and 1.1.0 cases |

@@ -155,3 +155,13 @@ priv fn run_url_worker() -> u8
         },
     )?
 }
+
+priv fn run_x509_worker() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    serve_ndjson_stdio(
+        |line: str| -> str { tls_interop.handle_x509_ndjson_line(line) },
+        |err: str| -> str { "{\"ok\":false,\"error\":\"invalid utf-8 x509 worker request: ${err}\"}" },
+    )?
+}

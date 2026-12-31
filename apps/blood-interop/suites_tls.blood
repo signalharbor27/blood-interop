@@ -1,0 +1,317 @@
+/// Live TLS 1.3 (`tls.Unaudited` + `tls.awslc.Live`) and RFC 5280 X.509 suite runners
+/// plus standalone Blood TLS 1.3 benchmark server & client entrypoints.
+///
+/// The ambient `tls.Tls` capability is wired to `tls.awslc.Live` at `main`; pure-Blood runs
+/// locally shadow it with `provide { tls.Unaudited }`.
+namespace blood_interop
+
+priv fn ensure_tls_fixtures(tls_go_bin: str, tag: str) -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Process }
+{
+    let dir = "/tmp/blood-interop-pki-${tag}-${std.sys.Clock.now()}"
+    let cmd = std.sys.command(tls_go_bin)
+    cmd.args.push("--dump-fixtures")
+    cmd.args.push(dir.clone())
+    cmd.timeout_ns = 15_000_000_000u64
+    let res = try {
+        let _ = std.sys.Process.run(cmd)?
+        .Ok(dir)
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to run '${tls_go_bin} --dump-fixtures'"),
+        std.sys.Nonzero { .. } => .Err("'${tls_go_bin} --dump-fixtures' exited nonzero"),
+    }
+    res
+}
+
+priv fn cleanup_tls_dir(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+/// Spawns `server_bin` (Go `crypto/tls` or Rust `rustls`) and runs Blood's 12-case live TLS 1.3
+/// client matrix under either `tls.Unaudited` (`use_awslc = false`) or ambient `tls.awslc.Live`.
+pub fn exec_tls_client(
+    server_bin: str,
+    oracle_name: str,
+    use_awslc: bool,
+    blood_version: str,
+    tls_go_bin: str,
+) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, tls.Tls }
+{
+    let tag = if use_awslc { "cli-awslc-${oracle_name}" } else { "cli-pure-${oracle_name}" }
+    let dir = ensure_tls_fixtures(tls_go_bin, tag)?
+    defer cleanup_tls_dir(dir)
+
+    let ca_pem = std.sys.Fs.read("${dir}/ca.pem") catch {
+        err => return .Err("read ca.pem failed: ${err}"),
+    }
+    let cmd = std.sys.command(server_bin)
+    cmd.args.push("--server")
+    cmd.args.push("--addr")
+    cmd.args.push("127.0.0.1:0")
+    cmd.args.push("--fixtures")
+    cmd.args.push(dir.clone())
+    cmd.args.push("--watch-stdin")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        err => return .Err("failed to spawn TLS server '${server_bin}': ${err}"),
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    let .Some(banner) = wait_for_ready(mut child) else {
+        return .Err("TLS server '${server_bin}' did not emit READY <port> <version>")
+    }
+    let suite_name = if use_awslc { "tls13-client-awslc" } else { "tls13-client-pure" }
+    let meta = interop.SuiteMeta {
+        suite: suite_name,
+        blood_version: blood_version.clone(),
+        oracle_name: oracle_name.clone(),
+        oracle_version: banner.version.clone(),
+    }
+    if use_awslc {
+        .Ok(tls_interop.run_client_suite(banner.port, ca_pem.view_of(), meta))
+    } else {
+        .Ok(provide { tls.Unaudited } {
+            tls_interop.run_client_suite(banner.port, ca_pem.view_of(), meta)
+        })
+    }
+}
+
+priv fn run_tls_server_loop(
+    listener: std.os.Fd,
+    port: u16,
+    dir: str,
+    client_bin: str,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, tls.Tls }
+{
+    let ready: std.sync.Channel<Result<bool, str>> = std.sync.Channel.new(1u64)
+    defer ready.close_drain(|move _r: Result<bool, str>| {})
+    scope {
+        let srv_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+            match tls_interop.open_test_server(dir) {
+                .Ok(server) => {
+                    let _ = ready.try_send(.Ok(true))
+                    for _ in 0u64..16u64 {
+                        if !tls_interop.serve_one_tls_echo(listener, server) { break }
+                    }
+                    tls.Tls.close_server(move server)
+                    true
+                }
+                .Err(e) => {
+                    let _ = ready.try_send(.Err(e))
+                    false
+                }
+            }
+        }
+        let srv_ready: Result<bool, str> = match try ready.recv() {
+            .Ok(r) => r,
+            .Err(_) => .Err("TLS server task closed before ready"),
+        }
+        let out_res: Result<str, str> = match srv_ready {
+            .Err(e) => .Err(e),
+            .Ok(_) => {
+                let cmd = std.sys.command(client_bin)
+                cmd.args.push("--client")
+                cmd.args.push("--target")
+                cmd.args.push("127.0.0.1:${port}")
+                cmd.args.push("--ca")
+                cmd.args.push("${dir}/ca.pem")
+                cmd.timeout_ns = 25_000_000_000u64
+                try {
+                    let out = std.sys.Process.run(cmd)?
+                    .Ok(out.stdout.clone())
+                } catch {
+                    std.sys.IoError { .. } => .Err("TLS client '${client_bin}' io error"),
+                    std.sys.Nonzero { .. } => .Err("TLS client '${client_bin}' exited nonzero"),
+                }
+            }
+        }
+        std.tasks.Task.cancel(move srv_task)
+        out_res
+    }
+}
+
+/// Runs Blood as a live TLS 1.3 server (`tls.Unaudited` or ambient `tls.awslc.Live`) against
+/// `client_bin` (Go `crypto/tls` or Rust `rustls`).
+pub fn exec_tls_server(
+    client_bin: str,
+    oracle_name: str,
+    use_awslc: bool,
+    blood_version: str,
+    tls_go_bin: str,
+) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, tls.Tls }
+{
+    let tag = if use_awslc { "srv-awslc-${oracle_name}" } else { "srv-pure-${oracle_name}" }
+    let dir = ensure_tls_fixtures(tls_go_bin, tag)?
+    defer cleanup_tls_dir(dir)
+
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 }) catch {
+        err => return .Err("listen failed: ${err}"),
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener) catch {
+        err => return .Err("local_port failed: ${err}"),
+    }
+
+    let stdout_text = if use_awslc {
+        run_tls_server_loop(listener, port, dir, client_bin)?
+    } else {
+        provide { tls.Unaudited } {
+            run_tls_server_loop(listener, port, dir, client_bin)?
+        }
+    }
+    let suite_name = if use_awslc { "tls13-server-awslc" } else { "tls13-server-pure" }
+    decode_oracle_payload_report(
+        stdout_text,
+        ReportSpec {
+            suite: suite_name,
+            oracle_name: oracle_name.clone(),
+            blood_version: blood_version.clone(),
+        },
+    )
+}
+
+/// Runs the 17-case RFC 5280 X.509 differential suite comparing Go `crypto/x509` against Blood's
+/// `tls.verify_server_chain` via `blood-interop x509-worker`.
+pub fn exec_x509(args: Args) -> Result<interop.SuiteReport, str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command(args.tls_go_bin)
+    cmd.args.push("--x509-diff")
+    cmd.args.push("--self-bin")
+    cmd.args.push(args.self_bin.clone())
+    cmd.args.push("--worker-cmd")
+    cmd.args.push("x509-worker")
+    cmd.timeout_ns = 30_000_000_000u64
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Err("failed to run '${args.tls_go_bin} --x509-diff'"),
+        std.sys.Nonzero { .. } => return .Err("'${args.tls_go_bin} --x509-diff' exited nonzero"),
+    }
+    decode_oracle_payload_report(
+        out.stdout,
+        ReportSpec {
+            suite: "x509-rfc5280",
+            oracle_name: "go-x509",
+            blood_version: args.blood_version.clone(),
+        },
+    )
+}
+
+priv fn serve_tls_bench_loop(
+    listener: std.os.Fd,
+    port: u16,
+    fixtures: str,
+    banner_tag: str,
+    max_conns: u64,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls }
+{
+    match tls_interop.open_test_server(fixtures) {
+        .Ok(server) => {
+            let wrote = try {
+                std.sys.Stdio.write_out("READY ${port} ${banner_tag}\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if wrote {
+                for _ in 0u64..max_conns {
+                    if !tls_interop.serve_one_tls_echo(listener, server) { break }
+                }
+            }
+            tls.Tls.close_server(move server)
+            wrote
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e}")
+            false
+        }
+    }
+}
+
+/// Standalone Blood TLS 1.3 echo server for head-to-head live TLS benchmarks.
+pub fn run_tls_serve_bench(args: Args) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls }
+{
+    if args.tls_fixtures.len() == 0u64 {
+        std.sys.Stdio.eprintln("error: tls-serve-bench requires --tls-fixtures <dir>")
+        return 2u8
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 }) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: listen failed: ${err}")
+            return 2u8
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: local_port failed: ${err}")
+            return 2u8
+        }
+    }
+    let max_conns: u64 = if args.trials > 0u64 { args.trials } else { 8u64 }
+    let ok = if args.tls_awslc {
+        serve_tls_bench_loop(listener, port, args.tls_fixtures, "blood-tls-awslc-${args.blood_version}", max_conns)
+    } else {
+        provide { tls.Unaudited } {
+            serve_tls_bench_loop(listener, port, args.tls_fixtures, "blood-tls-pure-${args.blood_version}", max_conns)
+        }
+    }
+    if ok { 0u8 } else { 2u8 }
+}
+
+/// Runs Blood's live 100 x 16 KiB TLS 1.3 echo client benchmark (`tls.Unaudited` or `tls.awslc.Live`).
+pub fn run_bench_tls_blood(args: Args) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls }
+    fails { std.sys.IoError }
+{
+    let .Some((_host, port)) = parse_host_port(args.tls_target) else {
+        std.sys.Stdio.eprintln("error: --tls-target must be host:port (got '${args.tls_target}')")
+        return 2u8
+    }
+    let ca_pem = std.sys.Fs.read("${args.tls_fixtures}/ca.pem")?
+    let res = if args.tls_awslc {
+        tls_interop.run_tls_echo_bench(port, ca_pem.view_of())
+    } else {
+        provide { tls.Unaudited } {
+            tls_interop.run_tls_echo_bench(port, ca_pem.view_of())
+        }
+    }
+    let stats = match move res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: bench-tls-blood failed: ${e}")
+            return 2u8
+        }
+    }
+    let sum = bench_vs.summarize_samples(stats.sample_ns.view_of())
+    let engine = if args.tls_awslc { "blood-tls-awslc" } else { "blood-tls-pure" }
+    let lang = if args.tls_awslc { "Blood (tls.awslc)" } else { "Blood (pure)" }
+    let note = if args.tls_awslc {
+        "100 x 16KiB framed echo over warm loopback TLS 1.3 (tls.awslc.Live)"
+    } else {
+        "100 x 16KiB framed echo over warm loopback TLS 1.3 (tls.Unaudited)"
+    }
+    let row = bench_vs.BenchRow {
+        workload: args.bench_workload.clone(),
+        engine,
+        lang,
+        input_bytes: stats.input_bytes,
+        output_bytes: stats.output_bytes,
+        checksum: stats.checksum,
+        samples: stats.sample_ns.len(),
+        iters_per_sample: stats.iters_per_sample,
+        median_ns: sum.median_ns,
+        p95_ns: sum.p95_ns,
+        cv_pct_x10: sum.cv_pct_x10,
+        rss_kib: bench_vs.read_vm_hwm_kib(),
+        note,
+        ok: true,
+    }
+    let rows: Vec<bench_vs.BenchRow> = [move row]
+    std.sys.Stdio.write_out(std.json.encode(rows))?
+    std.sys.Stdio.write_out("\n")?
+    0u8
+}

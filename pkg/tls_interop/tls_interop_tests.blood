@@ -1,0 +1,30 @@
+/// Smoke test confirming `tls.Unaudited` links cleanly in pure-Blood `tls_interop`.
+namespace tls_interop
+
+test "tls.Unaudited opens client conn cleanly" {
+    let .Ok(now) = try std.time.parse_rfc3339("2026-06-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    let ok = provide { tls.Unaudited } {
+        let roots = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new())
+        let seed: [u8; 32] = [7u8; 32]
+        let r: Result<tls.Conn, tls.Error> = try tls.Tls.open_client(
+            tls.ServerName.Dns { name: "example.test" },
+            roots,
+            [],
+            [],
+            seed,
+            now,
+        )
+        std.sync.Shared.release<tls.TrustStore>(move roots)
+        match move r {
+            .Ok(c) => {
+                tls.Tls.close(move c)
+                true
+            }
+            .Err(_) => false,
+        }
+    }
+    assert ok
+}

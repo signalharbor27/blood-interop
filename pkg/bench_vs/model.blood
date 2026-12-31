@@ -348,6 +348,10 @@ priv fn fmt_throughput(workload: str, input_bytes: u64, ns: u64) -> str {
         let rpcs_per_sec: u64 = 1_600_000_000_000u64 / ns
         return "${rpcs_per_sec} RPC/s"
     }
+    if workload.starts_with("ed25519-") || workload.starts_with("argon2id-") {
+        let ops_per_sec: u64 = 1_000_000_000u64 / ns
+        return "${ops_per_sec} op/s"
+    }
     if workload == "http1-keepalive-4000" {
         let rps: u64 = 4_000_000_000_000u64 / ns
         return "${rps} req/s"
@@ -472,7 +476,8 @@ pub fn build_comparison_report_with_footprints(
     md.push_str("- `blood-pkg-xz` produces larger compressed output than `c-liblzma` L1 (see Out Bytes column) and both allocate fresh encoder/decoder state per iteration.\n")
     md.push_str("- `json-8k-parse` uses the same `f64` numeric checksum across all engines; Blood stores objects as flat key/value arrays (`serde_json` uses `BTreeMap`, `sonic-rs` uses SIMD lazy/flat values, Go uses `map[string]any`). `json-8k-typed` compares `@derive(std.Json)` against `sonic-rs` SIMD, `serde_json`, and Go struct unmarshaling.\n")
     md.push_str("- `yaml-4k-parse` allocates fresh docs per iteration on every engine (`ParseScratch`/`Doc` zero-copy scalar slices in Blood vs `yaml-rust2` DOM in Rust and `yaml.Node` in Go).\n")
-    md.push_str("- `grpc-server-*` and `http1-keepalive-4000` run clean echo-only servers with no inspection middleware and are timed from the client process (Peak RSS shown as `n/a`). Sequential single-process workloads share process `VmHWM`.\n")
+    md.push_str("- `grpc-server-*`, `http1-keepalive-4000`, and `tls13-server-*` run clean echo-only servers with no inspection middleware and are timed from the client process (Peak RSS shown as `n/a`). Sequential single-process workloads share process `VmHWM`.\n")
+    md.push_str("- `aes256-gcm-64k` and `ed25519-sign-verify` invoke Blood's stateless `crypto.Crypto` service (per-call AES context init / Ed25519 seed expansion), whereas Go and Rust prepare reusable cipher/keypair handles outside the timed loop.\n")
 
     if footprints.len() > 0u64 {
         md.push_str("\n## Footprint & Cold-Start (Native Binaries)\n\n")

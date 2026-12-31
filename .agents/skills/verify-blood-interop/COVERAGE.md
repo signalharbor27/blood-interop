@@ -2,7 +2,7 @@
 
 Last confirmed true to the code against Blood `0.0.28` (`pkg/verify`, uncached native + `BLOOD_RT_SCRUB=1`).
 
-## Blood-package production models (7 models)
+## Blood-package production models (8 models)
 
 These models drive `anomalyco/blood`'s own standard/package implementations via live `verify.Sut` bindings.
 
@@ -11,6 +11,7 @@ These models drive `anomalyco/blood`'s own standard/package implementations via 
 | `pkg/grpc_interop` | Blood `grpc.Deframer` + `grpc.frame_message` (`pkg/grpc`) | `GrpcDeframerModel` (`explore`, `Snapshot` + `refine_out`, `@derive(verify.Statechart)`, `ReachTracker`, 2 `breaks`) | Up to 2 messages (1B raw / 3B gzip chunk splits), 16 B recv cap, partial header, bad flag `0x02`, sticky poison |
 | `pkg/h2_interop` | Blood Sans-I/O `http.H2Conn` (`pkg/http`) | `H2SansIoModel` (`explore`, live client↔server `conform`, `ReachTracker`, `breaks`) | Up to 2 concurrent streams, request/respond, `RST_STREAM` cancel, `GOAWAY` drain |
 | `pkg/h2_interop` | Blood `http.ws_decode_frame` + `http.ws_encode_frame` (`pkg/http`) | `WsFrameDecoderModel` (`explore`, live `conform`, `ReachTracker`, 4 `breaks`) | 9 RFC 6455 cases: valid masked TEXT, truncated prefix, oversize (>8 B), RSV1, reserved opcode, fragmented PING, non-minimal 16-bit length, Close `1005`, invalid UTF-8 |
+| `pkg/tls_interop` | Blood `tls.Tls` (`tls.Unaudited` record layer, `KeyUpdate`, `close_notify`, tamper fail-closed) | `TlsRecModel` (`explore`, `Snapshot` + `refine_out`, `@derive(verify.Statechart)`, `ReachTracker`, `breaks`) | In-memory P-256 TLS 1.3 handshake; up to 2 app records, 1 `KeyUpdate(.Requested)`, post-update send (`sent_after_ku`), `BadRecordMac` tamper + valid-sealed follow-up sticky `Protocol` rejection, `close_notify` alert emission |
 | `pkg/redis_interop` | Blood `redis.Decoder` (`pkg/redis`) | `RedisDecModel` (`explore`, `Snapshot` + `refine_out`, `@derive(verify.Statechart)`, `ReachTracker`, `breaks`) + exhaustive 1..=32 B split unit test | Up to 3 frames, 1–4 B chunks, `max_bulk_len=16` |
 | `pkg/compress_interop` | Blood `std.compress.{zstd,gzip}`, `pkg/{lz4,xz}` | `CompressScratchReuseMatrixModel` (5×5 `conform`, `breaks`), `verify.property`, 2 `@budget(0)` | 5×5 cross-payload scratch reuse pairs |
 | `pkg/yaml_interop` | Blood `yaml.ParseScratch` + `yaml.Doc` (`pkg/yaml`) | `YamlScratchReuseMatrixModel` (6×6 `explore`, `conform`, `breaks`), 2 `verify.property` | 6×6 cross-doc reuse matrix |
@@ -37,7 +38,7 @@ These models verify `blood-interop`'s own reporting, redaction, worker framing, 
 | `pkg/toml_interop` | `decode_toml_tagged`, `handle_ndjson_line` | `verify.property` (200 trials V1.0/V1.1 non-trap) + 1.0/1.1/bad-b64/bad-JSON worker vectors |
 | `pkg/json_interop` | `parse_json_bytes`, `handle_ndjson_line` | `verify.property` (250 trials non-trap) + RFC 8259, depth-513, invalid-UTF8 worker vectors |
 | `pkg/url_interop` | `eval_url`, `handle_ndjson_line` | `verify.property` (250 trials non-trap) + WHATWG component & WPT vectors |
-| `apps/blood-interop` | `only_matches`, `parse_ready_line`, `parse_cleared_ids`, private-JSON/redaction path | `verify.property` (200 trials, port `0..70000`), exact-token filter tests, `std.sys.MemFs` redaction test |
+| `apps/blood-interop` | `only_matches`, `parse_ready_line`, `parse_cleared_ids`, private-JSON/redaction path, `crypto.awslc.Live` / `tls.awslc.Live` wiring | `verify.property` (200 trials, port `0..70000`), exact-token filter tests, `std.sys.MemFs` redaction test, independent RFC 4231 / RFC 8032 / NIST SP 800-38D / RFC 9106 vectors and `crypto.Unaudited` vs `crypto.awslc.Live` parity |
 
 ## Scope limits
 

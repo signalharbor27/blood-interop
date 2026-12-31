@@ -2,7 +2,7 @@
 # Empirical end-to-end proof harness for blood-interop:
 # 1. Fault-injection mutation kills against REAL compiled binaries (proves suites catch bugs & fail closed).
 # 2. Bounded non-hanging startup failure & SIGINT process-group reaping (zero orphan processes).
-# 3. 3x consecutive full 15-suite cross-run determinism & wall-time proof.
+# 3. 3x consecutive full 24-suite cross-run determinism & wall-time proof.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -34,6 +34,12 @@ cat <<'EOF' > "$TMP_DIR/lie-url-worker.sh"
 #!/bin/sh
 while IFS= read -r _; do
     printf '{"ok":true,"href":"http://wrong.invalid/","origin":"http://wrong.invalid","protocol":"http:","username":"","password":"","host":"wrong.invalid","hostname":"wrong.invalid","port":"","pathname":"/","search":"","hash":"","error":""}\n'
+done
+EOF
+cat <<'EOF' > "$TMP_DIR/lie-x509-worker.sh"
+#!/bin/sh
+while IFS= read -r _; do
+    printf '{"ok":true,"error":""}\n'
 done
 EOF
 chmod +x "$TMP_DIR"/lie-*.sh
@@ -69,6 +75,7 @@ check_fault_kill "json-lie" ./target/blood-interop json --self-bin "$TMP_DIR/lie
 check_fault_kill "md-lie" ./target/blood-interop md --self-bin "$TMP_DIR/lie-md-worker.sh"
 check_fault_kill "yaml-lie" ./target/blood-interop yaml --self-bin "$TMP_DIR/lie-yaml-worker.sh"
 check_fault_kill "url-lie" ./target/blood-interop url --self-bin "$TMP_DIR/lie-url-worker.sh"
+check_fault_kill "x509-lie" ./target/blood-interop x509 --self-bin "$TMP_DIR/lie-x509-worker.sh"
 
 # Prove malformed & zero-draw replay tokens are rejected cleanly.
 set +e
@@ -143,7 +150,7 @@ snapshot_pids() {
     fi
 }
 
-echo "==> [Empirical 3/4] 3x consecutive full 15-suite cross-run determinism & wall-time proof"
+echo "==> [Empirical 3/4] 3x consecutive full 24-suite cross-run determinism & wall-time proof"
 mkdir -p results/private
 PRE_EMUL_FILE="$TMP_DIR/pre_emul.pids"
 PRE_REDIS_FILE="$TMP_DIR/pre_redis.pids"
@@ -167,8 +174,8 @@ for run in 1 2 3; do
 done
 echo "  PASS 3x-determinism: identical per-suite counts across all 3 runs"
 
-echo "==> [Empirical 4/4] Zero leaked oracle processes across all 13 binaries (full-argv match, >15-char safe)"
-for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs; do
+echo "==> [Empirical 4/4] Zero leaked oracle processes across all 15 binaries (full-argv match, >15-char safe)"
+for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle tls-oracle tls-rustls-rs parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs; do
     if pgrep -u "$(id -u)" -f "^([^ ]*/)?target/$proc([[:space:]]|\$)" >/dev/null 2>&1; then
         echo "FAIL: leaked oracle process '$proc'!" >&2
         exit 1

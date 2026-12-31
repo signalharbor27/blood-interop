@@ -27,7 +27,7 @@ pub fn run_bench_fixtures(args: Args) -> u8
 }
 
 pub fn run_bench_blood(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let p64 = std.sys.Fs.read("${args.bench_dir}/payload-64k.bin")?
@@ -84,6 +84,46 @@ pub fn run_bench_blood(args: Args) -> u8
         rows.push(bench_vs.bench_par8_json_typed(p8j.view_of()))
         rows.push(bench_vs.bench_par8_zstd_64k(p64.view_of()))
     }
+    if only_matches(only, "crypto") {
+        provide { crypto.Unaudited } {
+            rows.push(bench_vs.bench_aes256_gcm_64k(
+                p64.view_of(),
+                "blood-crypto-pure-aes256gcm",
+                "Blood (pure)",
+                "64KiB crypto.Unaudited AES-256-GCM seal+open (per-call stateless key schedule)",
+            ))
+            rows.push(bench_vs.bench_ed25519_sign_verify(
+                p64.view_of(),
+                "blood-crypto-pure-ed25519",
+                "Blood (pure)",
+                "1KiB crypto.Unaudited Ed25519 sign+verify (per-call seed expansion)",
+            ))
+            rows.push(bench_vs.bench_argon2id_4m(
+                "blood-crypto-pure-argon2id",
+                "Blood (pure)",
+                "Argon2id v0x13 m=4096KiB t=1 p=1 (crypto.Unaudited)",
+            ))
+        }
+        rows.push(bench_vs.bench_aes256_gcm_64k(
+            p64.view_of(),
+            "blood-crypto-awslc-aes256gcm",
+            "Blood (crypto.awslc)",
+            "64KiB crypto.awslc.Live AES-256-GCM seal+open (per-call stateless EVP_AEAD_CTX)",
+        ))
+        rows.push(bench_vs.bench_ed25519_sign_verify(
+            p64.view_of(),
+            "blood-crypto-awslc-ed25519",
+            "Blood (crypto.awslc)",
+            "1KiB crypto.awslc.Live Ed25519 sign+verify (per-call seed expansion)",
+        ))
+        rows.push(bench_vs.bench_argon2id_4m(
+            "blood-crypto-awslc-argon2id",
+            "Blood (crypto.awslc)",
+            "Argon2id v0x13 m=4096KiB t=1 p=1 (crypto.awslc.Live)",
+        ))
+        rows.push(bench_vs.bench_chacha20_64k(p64.view_of()))
+        rows.push(bench_vs.bench_sha256_64k(p64.view_of()))
+    }
 
     std.sys.Stdio.write_out(std.json.encode(rows))?
     std.sys.Stdio.write_out("\n")?
@@ -134,15 +174,17 @@ pub fn run_bench_footprint() -> u8
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let specs: [(str, str, str, str); 6] = [
-        ("./target/blood-interop", "Blood (pure)", "--help", "15 conformance suites + 20 head-to-head workloads"),
+    let specs: [(str, str, str, str); 8] = [
+        ("./target/blood-interop", "Blood (pure + awslc)", "--help", "24 conformance suites + 27 head-to-head workloads"),
         ("./target/grpc-go-oracle", "Go (grpc-go)", "-h", "gRPC server/client oracle + Spanner supervisor"),
+        ("./target/tls-oracle", "Go (crypto/tls + x509)", "-h", "TLS 1.3 + RFC 5280 X.509 + crypto oracle"),
+        ("./target/tls-rustls-rs", "Rust (rustls 0.23 + aws-lc-rs)", "--help", "rustls TLS 1.3 + aws-lc-rs/argon2 crypto oracle"),
         ("./target/commonmark-oracle", "Go (goldmark)", "-h", "CommonMark 0.31.2 spec oracle + goldmark"),
         ("./target/yaml-test-oracle", "Go (yaml.v3)", "-h", "YAML 1.2.2 test-suite oracle + yaml.v3"),
         ("./target/compress-rs", "Rust/C (libzstd/zlib-rs/SOTA parsers)", "--help", "C compression + sonic-rs/comrak/toml/url/yaml-rust2 oracle"),
         ("./target/parquet-arrow-rs", "Rust (parquet-rs/arrow-rs)", "--help", "Apache Parquet + Arrow IPC oracle"),
     ]
-    let out: Vec<bench_vs.FootprintRow> = Vec.with_capacity(6u64)
+    let out: Vec<bench_vs.FootprintRow> = Vec.with_capacity(8u64)
     for (bin_path, lang, arg_flag, note) in specs {
         let raw_bin = std.sys.Fs.read(bin_path) catch {
             std.sys.IoError { .. } => continue,
@@ -185,8 +227,10 @@ priv fn fill_footprint_rss(mut fps: Vec<bench_vs.FootprintRow>, rows: [bench_vs.
         let max_rss: u64 = 0u64
         for r in rows {
             let matched = match fps[i].engine {
-                "blood-interop" => (r.engine.starts_with("blood-std") || r.engine.starts_with("blood-pkg")) && !r.engine.ends_with("-server"),
+                "blood-interop" => (r.engine.starts_with("blood-std") || r.engine.starts_with("blood-pkg") || r.engine.starts_with("blood-crypto") || r.engine.starts_with("blood-tls")) && !r.engine.ends_with("-server"),
                 "grpc-go-oracle" => r.engine.starts_with("go-grpc-go"),
+                "tls-oracle" => r.engine.starts_with("go-crypto-"),
+                "tls-rustls-rs" => r.engine.starts_with("rust-rustls") || r.engine.starts_with("rust-awslc") || r.engine.starts_with("rust-argon2"),
                 "commonmark-oracle" => r.engine.starts_with("go-goldmark"),
                 "yaml-test-oracle" => r.engine.starts_with("go-yaml"),
                 "compress-rs" => r.engine.starts_with("c-lib") || r.engine.starts_with("rust-flate2") || r.engine.starts_with("rust-serde_json"),

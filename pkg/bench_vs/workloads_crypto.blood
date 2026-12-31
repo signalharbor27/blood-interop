@@ -1,0 +1,158 @@
+/// Crypto head-to-head benchmark workloads (`aes256-gcm-64k`, `chacha20-poly1305-64k`,
+/// `sha256-64k`, `ed25519-sign-verify`, `argon2id-4m`), parameterized over `crypto.Crypto` so the
+/// exact same workloads benchmark both `crypto.Unaudited` (pure Blood) and `crypto.awslc.Live`.
+namespace bench_vs
+
+priv fn bench_crypto_key32() -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        k[i] = ((i * 7u64 + 3u64) & 255u64).to_u8()
+    }
+    k
+}
+
+priv fn bench_crypto_nonce12() -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 {
+        n[i] = ((i * 11u64 + 5u64) & 255u64).to_u8()
+    }
+    n
+}
+
+priv fn cap64k(raw: [u8]) -> [u8] from { raw } {
+    if raw.len() > 65536u64 { raw[0u64..65536u64] } else { raw }
+}
+
+pub fn bench_aes256_gcm_64k(raw: [u8], engine: str, lang: str, note: str) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs, crypto.Crypto }
+{
+    let data = cap64k(raw)
+    let key = bench_crypto_key32()
+    let nonce = bench_crypto_nonce12()
+    let aad = std.bytes.of_str("blood-interop-aes256-gcm-aad")
+    let ct: Vec<u8> = Vec.with_capacity(data.len() + 16u64)
+    let pt: Vec<u8> = Vec.with_capacity(data.len())
+    let t = BenchTimer.start("aes256-gcm-64k", engine, data.len(), note, 500_000u64)
+    while t.step() {
+        ct.clear()
+        pt.clear()
+        let res: Result<(), crypto.Error> = try {
+            crypto.Crypto.aes_gcm_seal_into(key, nonce, aad, data, mut ct)?
+            crypto.Crypto.aes_gcm_open_into(key, nonce, aad, ct.view_of(), mut pt)?
+        }
+        if res is .Ok(()) {
+            t.record(ct.len(), fnv1a64(ct.view_of()) ^ fnv1a64(pt.view_of()))
+        } else {
+            t.fail()
+        }
+    }
+    let row = t.finish()
+    row.lang = lang.clone()
+    row
+}
+
+pub fn bench_chacha20_64k(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let data = cap64k(raw)
+    let key = bench_crypto_key32()
+    let nonce = bench_crypto_nonce12()
+    let aad = std.bytes.of_str("blood-interop-aes256-gcm-aad")
+    let ct = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+    let pt = std.bytes.Bytes.with_capacity(data.len())
+    let t = BenchTimer.start(
+        "chacha20-poly1305-64k",
+        "blood-std-chacha20",
+        data.len(),
+        "64KiB std.crypto ChaCha20-Poly1305 seal+open with reusable buffers",
+        500_000u64,
+    )
+    while t.step() {
+        ct.clear()
+        pt.clear()
+        let res: Option<()> = try {
+            std.crypto.chacha20_poly1305_seal(key, nonce, aad, data, mut ct)?
+            std.crypto.chacha20_poly1305_open(key, nonce, aad, ct.view_of(), mut pt)?
+        }
+        if res is .Some(()) {
+            t.record(ct.len(), fnv1a64(ct.view_of()) ^ fnv1a64(pt.view_of()))
+        } else {
+            t.fail()
+        }
+    }
+    t.finish()
+}
+
+pub fn bench_sha256_64k(raw: [u8]) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let data = cap64k(raw)
+    let out: [u8; 32] = [0u8; 32]
+    let t = BenchTimer.start("sha256-64k", "blood-std-sha256", data.len(), "64KiB std.crypto SHA-256 digest", 500_000u64)
+    while t.step() {
+        std.crypto.sha256_into(data, mut out)
+        t.record(32u64, fnv1a64(out))
+    }
+    t.finish()
+}
+
+pub fn bench_ed25519_sign_verify(raw: [u8], engine: str, lang: str, note: str) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs, crypto.Crypto }
+{
+    let msg_len = if raw.len() > 1024u64 { 1024u64 } else { raw.len() }
+    let msg = raw[0u64..msg_len]
+    let seed = bench_crypto_key32()
+    let pk_res: Result<[u8; 32], crypto.Error> = try crypto.Crypto.ed25519_public_key(seed)
+    let pk: [u8; 32] = match pk_res {
+        .Ok(k) => k,
+        .Err(_) => [0u8; 32],
+    }
+    let pk_ok = pk_res is .Ok(_)
+    let t = BenchTimer.start("ed25519-sign-verify", engine, msg.len(), note, 200_000u64)
+    while t.step() {
+        if !pk_ok {
+            t.fail()
+            continue
+        }
+        let sig_res: Result<[u8; 64], crypto.Error> = try crypto.Crypto.ed25519_sign(seed, msg)
+        match sig_res {
+            .Ok(sig) => {
+                if crypto.Crypto.ed25519_verify(pk, msg, sig) {
+                    t.record(64u64, fnv1a64(sig))
+                } else {
+                    t.fail()
+                }
+            }
+            .Err(_) => t.fail(),
+        }
+    }
+    let row = t.finish()
+    row.lang = lang.clone()
+    row
+}
+
+pub fn bench_argon2id_4m(engine: str, lang: str, note: str) -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs, crypto.Crypto }
+{
+    let pw = std.bytes.of_str("blood-interop-argon2id-password")
+    let salt = std.bytes.of_str("blood-interop-salt-16b")
+    let params = crypto.argon2.Params {
+        mem_kib: 4096u32,
+        iterations: 1u32,
+        parallelism: 1u32,
+        variant: crypto.argon2.Variant.Argon2id,
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let t = BenchTimer.start("argon2id-4m", engine, pw.len(), note, 5_000u64)
+    while t.step() {
+        let res: Result<(), crypto.Error> = try crypto.Crypto.argon2_hash_into(pw, salt, params, mut out)
+        if res is .Ok(()) {
+            t.record(32u64, fnv1a64(out))
+        } else {
+            t.fail()
+        }
+    }
+    let row = t.finish()
+    row.lang = lang.clone()
+    row
+}

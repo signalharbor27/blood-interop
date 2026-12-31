@@ -117,7 +117,7 @@ priv fn timed_report(
 /// Runs all enabled suites (filtered by `--only` when set) concurrently inside a structured
 /// `scope` and aggregates them in deterministic order into a fail-closed `MultiSuiteScoreboard`.
 pub fn run_all(args: Args) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError }
 {
     let t_all = std.perf.now_ns()
@@ -157,6 +157,60 @@ pub fn run_all(args: Args) -> u8
             if !only_matches(only, "http1-framing") { no_report() } else {
                 let t0 = std.perf.now_ns()
                 timed_report(exec_http1_framing(args), "http1-rfc9112-framing", "go-net-http+rust-hyper", args.blood_version, t0)
+            }
+        }
+        let t_tls_cp_go: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_client(args.tls_go_bin, "go-crypto-tls", false, args.blood_version, args.tls_go_bin), "tls13-client-pure", "go-crypto-tls", args.blood_version, t0)
+            }
+        }
+        let t_tls_cp_rs: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_client(args.tls_rs_bin, "rustls-0.23", false, args.blood_version, args.tls_go_bin), "tls13-client-pure", "rustls-0.23", args.blood_version, t0)
+            }
+        }
+        let t_tls_ca_go: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_client(args.tls_go_bin, "go-crypto-tls", true, args.blood_version, args.tls_go_bin), "tls13-client-awslc", "go-crypto-tls", args.blood_version, t0)
+            }
+        }
+        let t_tls_ca_rs: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_client(args.tls_rs_bin, "rustls-0.23", true, args.blood_version, args.tls_go_bin), "tls13-client-awslc", "rustls-0.23", args.blood_version, t0)
+            }
+        }
+        let t_tls_sp_go: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls-server") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_server(args.tls_go_bin, "go-crypto-tls", false, args.blood_version, args.tls_go_bin), "tls13-server-pure", "go-crypto-tls", args.blood_version, t0)
+            }
+        }
+        let t_tls_sp_rs: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls-server") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_server(args.tls_rs_bin, "rustls-0.23", false, args.blood_version, args.tls_go_bin), "tls13-server-pure", "rustls-0.23", args.blood_version, t0)
+            }
+        }
+        let t_tls_sa_go: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls-server") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_server(args.tls_go_bin, "go-crypto-tls", true, args.blood_version, args.tls_go_bin), "tls13-server-awslc", "go-crypto-tls", args.blood_version, t0)
+            }
+        }
+        let t_tls_sa_rs: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "tls-server") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_tls_server(args.tls_rs_bin, "rustls-0.23", true, args.blood_version, args.tls_go_bin), "tls13-server-awslc", "rustls-0.23", args.blood_version, t0)
+            }
+        }
+        let t_x509: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "x509") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(exec_x509(args), "x509-rfc5280", "go-x509", args.blood_version, t0)
             }
         }
         let t_redis: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
@@ -220,12 +274,21 @@ pub fn run_all(args: Args) -> u8
             timed_report(exec_spanner(args), "grpc-spanner-cpp", "cloud-spanner-emulator", args.blood_version, t0)
         }
         let out: Vec<interop.SuiteReport> = []
-        let joined: [Option<interop.SuiteReport>; 15] = [
+        let joined: [Option<interop.SuiteReport>; 24] = [
             std.tasks.Task.join_ok(move t_go),
             std.tasks.Task.join_ok(move t_tonic),
             std.tasks.Task.join_ok(move t_srv),
             std.tasks.Task.join_ok(move t_h2),
             std.tasks.Task.join_ok(move t_h1),
+            std.tasks.Task.join_ok(move t_tls_cp_go),
+            std.tasks.Task.join_ok(move t_tls_cp_rs),
+            std.tasks.Task.join_ok(move t_tls_ca_go),
+            std.tasks.Task.join_ok(move t_tls_ca_rs),
+            std.tasks.Task.join_ok(move t_tls_sp_go),
+            std.tasks.Task.join_ok(move t_tls_sp_rs),
+            std.tasks.Task.join_ok(move t_tls_sa_go),
+            std.tasks.Task.join_ok(move t_tls_sa_rs),
+            std.tasks.Task.join_ok(move t_x509),
             std.tasks.Task.join_ok(move t_redis),
             move spanner_rep,
             std.tasks.Task.join_ok(move t_toml),

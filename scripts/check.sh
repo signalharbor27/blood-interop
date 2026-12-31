@@ -56,6 +56,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
 BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 blood test --engine native
 
 mkdir -p target
+rm -f target/.bench-native-built
 
 echo "==> Go shared benchutil & workerpool tests (-race)"
 (cd oracles/benchutil && go test -count=1 -race ./...)
