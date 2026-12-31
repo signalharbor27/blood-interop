@@ -139,7 +139,7 @@ impl verify.Sut<BenchGateState, BenchGateAct> for BenchGateSut {
                 note: "e",
             },
         ]
-        let (_md, js, all_match) = build_comparison_report(rows, "host", "0.0.27")
+        let (_md, js, all_match) = build_comparison_report(rows, "host", "0.0.28")
         let flagged_noisy = match try std.json.decode<BenchSuiteResult>(js) {
             .Ok(suite) => suite.noisy_pair_count > 0u64,
             .Err(_) => false,
@@ -215,7 +215,7 @@ test "BenchTimer real lifecycle under Clock.Test + zero-pair gate + @budget(0) f
 
     // Zero comparison pairs must fail the parity gate (F6).
     let empty_rows: [BenchRow; 0] = []
-    let (md0, js0, ok0) = build_comparison_report(empty_rows, "host", "0.0.27")
+    let (md0, js0, ok0) = build_comparison_report(empty_rows, "host", "0.0.28")
     assert !ok0
     assert md0.contains("FAIL (0 COMPARISON PAIRS)")
     assert js0.contains("\"all_checksums_match\":false")

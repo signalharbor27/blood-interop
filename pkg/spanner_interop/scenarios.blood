@@ -6,7 +6,7 @@ priv fn spanner_opts(resource_prefix: str, timeout_ms: u64, use_gzip: bool) -> R
     let md = grpc.Metadata.new()
     try {
         md.append("google-cloud-resource-prefix", resource_prefix)?
-        md.append("x-goog-api-client", "blood-interop/0.0.27")?
+        md.append("x-goog-api-client", "blood-interop/0.0.28")?
         let comp = if use_gzip { grpc.Compression.Gzip } else { grpc.Compression.Identity }
         .Ok(grpc.CallOptions.default()
             .with_timeout_ms(timeout_ms)

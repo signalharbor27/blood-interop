@@ -2,16 +2,16 @@
 namespace interop
 
 test "scoreboard_redacts_all_suites_and_picks_worst_exit_code" {
-    let m1 = SuiteMeta { suite: "s1", blood_version: "0.0.27", oracle_name: "o1", oracle_version: "1.0" }
+    let m1 = SuiteMeta { suite: "s1", blood_version: "0.0.28", oracle_name: "o1", oracle_version: "1.0" }
     let r1 = SuiteReport.from_cases(m1, [
         CaseResult.pass("ok-1", "clean", "o1@1.0"),
         CaseResult.spec_ambiguous("amb-1", "SECRET_AMB", "o1@1.0"),
     ])
-    let m2 = SuiteMeta { suite: "s2", blood_version: "0.0.27", oracle_name: "o2", oracle_version: "2.0" }
+    let m2 = SuiteMeta { suite: "s2", blood_version: "0.0.28", oracle_name: "o2", oracle_version: "2.0" }
     let r2 = SuiteReport.from_cases(m2, [
         CaseResult.divergence("div-1", "SECRET_DIV", "o2@2.0"),
     ])
-    let raw = MultiSuiteScoreboard.new("0.0.27", [move r1, move r2])
+    let raw = MultiSuiteScoreboard.new("0.0.28", [move r1, move r2])
     assert(raw.exit_code() == 1u8)
 
     let empty_clear: Vec<str> = []
@@ -26,15 +26,15 @@ test "scoreboard_redacts_all_suites_and_picks_worst_exit_code" {
 }
 
 test "scoreboard_scopes_clearance_to_suite_and_oracle_for_duplicate_case_ids" {
-    let m_go = SuiteMeta { suite: "grpc-h2c-client", blood_version: "0.0.27", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
+    let m_go = SuiteMeta { suite: "grpc-h2c-client", blood_version: "0.0.28", oracle_name: "grpc-go", oracle_version: "v1.86.0" }
     let r_go = SuiteReport.from_cases(m_go, [
         CaseResult.divergence("dup-case", "GO_SECRET_DETAIL", "GO_REF"),
     ])
-    let m_rs = SuiteMeta { suite: "grpc-h2c-client", blood_version: "0.0.27", oracle_name: "tonic-rs", oracle_version: "0.14.11" }
+    let m_rs = SuiteMeta { suite: "grpc-h2c-client", blood_version: "0.0.28", oracle_name: "tonic-rs", oracle_version: "0.14.11" }
     let r_rs = SuiteReport.from_cases(m_rs, [
         CaseResult.divergence("dup-case", "TONIC_SECRET_DETAIL", "TONIC_REF"),
     ])
-    let raw = MultiSuiteScoreboard.new("0.0.27", [move r_go, move r_rs])
+    let raw = MultiSuiteScoreboard.new("0.0.28", [move r_go, move r_rs])
 
     // Bare case id must clear NEITHER oracle in multi-suite mode.
     let bare: Vec<str> = ["dup-case"]
@@ -59,16 +59,16 @@ test "scoreboard_scopes_clearance_to_suite_and_oracle_for_duplicate_case_ids" {
 test "scoreboard_encodes_json_quotes_and_escapes_markdown_cells" {
     let m = SuiteMeta {
         suite: "s|pipe\nline",
-        blood_version: "0.0.27\"quoted",
+        blood_version: "0.0.28\"quoted",
         oracle_name: "orc|1",
         oracle_version: "v1\n2",
     }
     let r = SuiteReport.from_cases(m, [CaseResult.pass("ok", "ok", "ref")])
-    let board = MultiSuiteScoreboard.new("0.0.27\"quoted", [move r])
+    let board = MultiSuiteScoreboard.new("0.0.28\"quoted", [move r])
 
     let js = board.to_json()
     // Valid JSON must escape embedded quotes and newlines so decode succeeds.
-    assert(js.contains("0.0.27\\\"quoted"))
+    assert(js.contains("0.0.28\\\"quoted"))
     let _parsed = std.json.decode<std.json.Value>(js)?
 
     let md = board.to_markdown()

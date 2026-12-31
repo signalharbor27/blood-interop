@@ -21,7 +21,7 @@ priv struct CompressResp {
     pub error: Option<str> = .None,
 }
 
-pub enum OracleCallErr {
+pub enum OracleCallError {
     Transport(str),
     CodecReject(str),
 }
@@ -153,7 +153,7 @@ pub fn CompressOracle.compress(mut w: CompressOracle, codec: str, level: i32, in
     .Ok(raw)
 }
 
-pub fn CompressOracle.decompress(mut w: CompressOracle, codec: str, input: [u8], max_out: u64) -> Result<Vec<u8>, OracleCallErr> {
+pub fn CompressOracle.decompress(mut w: CompressOracle, codec: str, input: [u8], max_out: u64) -> Result<Vec<u8>, OracleCallError> {
     let resp = match call_raw(mut w, CompressReq {
         op: "decompress",
         codec: codec.clone(),
