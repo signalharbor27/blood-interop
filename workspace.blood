@@ -15,6 +15,7 @@ Workspace {
         "pkg/parquet_interop",
         "pkg/redis_interop",
         "pkg/tls_interop",
+        "pkg/bsqlite_interop",
         "pkg/bench_vs",
         "apps/blood-interop",
     ]

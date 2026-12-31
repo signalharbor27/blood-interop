@@ -2,7 +2,7 @@
 # Empirical end-to-end proof harness for blood-interop:
 # 1. Fault-injection mutation kills against REAL compiled binaries (proves suites catch bugs & fail closed).
 # 2. Bounded non-hanging startup failure & SIGINT process-group reaping (zero orphan processes).
-# 3. 3x consecutive full 24-suite cross-run determinism & wall-time proof.
+# 3. 3x consecutive full 25-suite cross-run determinism & wall-time proof.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -78,15 +78,28 @@ check_fault_kill "url-lie" ./target/blood-interop url --self-bin "$TMP_DIR/lie-u
 check_fault_kill "x509-lie" ./target/blood-interop x509 --self-bin "$TMP_DIR/lie-x509-worker.sh"
 
 # Prove malformed & zero-draw replay tokens are rejected cleanly.
-set +e
-./target/blood-interop parquet --replay "bt1_invalid_token" >"$TMP_DIR/replay.out" 2>&1
-rec=$?
-set -e
-if [ "$rec" -eq 0 ]; then
-    echo "FAIL: parquet --replay accepted malformed token!" >&2
-    exit 1
-fi
-echo "  PASS parquet-bad-replay: exit=$rec"
+check_bad_replay() {
+    name="$1"
+    shift
+    out_file="$TMP_DIR/${name}.out"
+    priv_file="$TMP_DIR/${name}.json"
+    set +e
+    "$@" --private-json "$priv_file" >"$out_file" 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -ne 2 ]; then
+        echo "FAIL: $name exited $rc (expected 2) on malformed replay token!" >&2
+        exit 1
+    fi
+    if ! jq -e '.counts.total == 1 and .counts.passed == 0 and .counts.oracle_bugs == 1 and ((.cases[0].detail // "") | contains("invalid replay token"))' "$priv_file" >/dev/null; then
+        echo "FAIL: $name did not record clean invalid-replay-token rejection in $priv_file!" >&2
+        exit 1
+    fi
+    echo "  PASS $name: exit=$rc oracle_bugs=1 reason=invalid_replay_token"
+}
+
+check_bad_replay "parquet-bad-replay" ./target/blood-interop parquet --replay "bt1_invalid_token"
+check_bad_replay "bsqlite-bad-replay" ./target/blood-interop bsqlite --replay "bt1_invalid_token"
 
 # Prove grpc-server exits fast on dead oracle client (no unbounded accept hang).
 set +e
@@ -150,7 +163,7 @@ snapshot_pids() {
     fi
 }
 
-echo "==> [Empirical 3/4] 3x consecutive full 24-suite cross-run determinism & wall-time proof"
+echo "==> [Empirical 3/4] 3x consecutive full 25-suite cross-run determinism & wall-time proof"
 mkdir -p results/private
 PRE_EMUL_FILE="$TMP_DIR/pre_emul.pids"
 PRE_REDIS_FILE="$TMP_DIR/pre_redis.pids"
@@ -174,8 +187,8 @@ for run in 1 2 3; do
 done
 echo "  PASS 3x-determinism: identical per-suite counts across all 3 runs"
 
-echo "==> [Empirical 4/4] Zero leaked oracle processes across all 15 binaries (full-argv match, >15-char safe)"
-for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle tls-oracle tls-rustls-rs parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs; do
+echo "==> [Empirical 4/4] Zero leaked oracle processes across all 16 binaries (full-argv match, >15-char safe)"
+for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle tls-oracle tls-rustls-rs sqlite-rs parquet-arrow-rs toml-test-oracle commonmark-oracle yaml-test-oracle json-suite-oracle wpt-url-oracle compress-rs; do
     if pgrep -u "$(id -u)" -f "^([^ ]*/)?target/$proc([[:space:]]|\$)" >/dev/null 2>&1; then
         echo "FAIL: leaked oracle process '$proc'!" >&2
         exit 1

@@ -1,0 +1,13 @@
+/// Smoke test confirming `pkg/bsqlite` links cleanly in pure-Blood `bsqlite_interop`.
+namespace bsqlite_interop
+
+test "bsqlite opens in-memory database and executes query cleanly" {
+    provide { std.sys.MemFs } {
+        let assert .Ok(db) = try bsqlite.Database.open_memory_rw()
+        defer bsqlite.Database.close(move db)
+        let assert .Ok(rs) = try db.query("SELECT 40 + 2")
+        assert rs.len() == 1u64
+        let assert .Some(cell) = rs.cell(0u64, 0u64)
+        assert cell.as_i64() == .Some(42i64)
+    }
+}

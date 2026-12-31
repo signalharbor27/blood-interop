@@ -1,0 +1,142 @@
+name: Release Canary
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      blood_version:
+        description: "Blood release version without leading v (blank = latest anomalyco/blood release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  canary:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_CC: clang-18
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve target Blood release version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VER: ${{ inputs.blood_version }}
+        run: |
+          if [ -n "$INPUT_VER" ]; then
+            ver="$INPUT_VER"
+          else
+            tag="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/anomalyco/blood/releases/latest | jq -r '.tag_name')"
+            ver="${tag#v}"
+          fi
+          test -n "$ver"
+          echo "blood_version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "Target Blood release: v${ver}"
+
+      - name: Install system packages (Clang 18, Redis, jq)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 redis-server jq
+
+      - name: Set up Go 1.27.3
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: true
+          cache-dependency-path: "oracles/**/go.sum"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            oracles/compress-rs
+            oracles/grpc-tonic-rs
+            oracles/parquet-arrow-rs
+            oracles/tls-rustls-rs
+            oracles/sqlite-rs
+
+      - name: Install target Blood release (SHA-256 verified)
+        env:
+          BLOOD_VERSION: ${{ steps.resolve.outputs.blood_version }}
+        run: |
+          ver="${BLOOD_VERSION}"
+          url="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tarball="blood-${ver}-linux-x86_64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$HOME/.blood/bin"
+          curl -fsSL "${url}/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          expected="$(grep " ${tarball}\$" "$tmp/SHA256SUMS.txt")"
+          test -n "$expected"
+          curl -fsSL "${url}/${tarball}" -o "$tmp/${tarball}"
+          (cd "$tmp" && printf '%s\n' "$expected" | sha256sum -c -)
+          dest="$HOME/.blood/toolchains/v${ver}"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar -xzf "$tmp/${tarball}" -C "$dest"
+          ln -sfn "toolchains/v${ver}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Refresh workspace toolchain and package.lock for target release
+        env:
+          BLOOD_VERSION: ${{ steps.resolve.outputs.blood_version }}
+        run: |
+          ver="${BLOOD_VERSION}"
+          sed -i -E "s/^([[:space:]]*toolchain:[[:space:]]*\")[^\"]+(\".*)/\1${ver}\2/" workspace.blood
+          grep -q "toolchain: \"${ver}\"" workspace.blood
+          blood pkg update
+          want_commit="$(git ls-remote https://github.com/anomalyco/blood.git "refs/tags/v${ver}^{}" | awk '{print $1}')"
+          if [ -z "$want_commit" ]; then
+            want_commit="$(git ls-remote https://github.com/anomalyco/blood.git "refs/tags/v${ver}" | awk '{print $1}')"
+          fi
+          test -n "$want_commit"
+          echo "Verified tag v${ver} -> commit ${want_commit}"
+          # Confirm every anomalyco/blood.git entry in package.lock resolved to v${ver}.
+          bad_refs="$(awk '/ref:/ && $0 !~ /refs\/tags\/v'"${ver}"'"/ { print }' package.lock)"
+          test -z "$bad_refs"
+          bad_commits="$(awk '/url: "https:\/\/github\.com\/anomalyco\/blood\.git"/{in_b=1} in_b && /commit:/{if ($0 !~ "'"${want_commit}"'") print; in_b=0}' package.lock)"
+          test -z "$bad_commits"
+
+      - name: Build, lint, self-test oracles, and run formal pkg/verify checks
+        run: sh scripts/check.sh
+
+      - name: Check zero dead hand-written Blood definitions
+        run: |
+          BLOOD_FILES=$(find apps pkg -name '*.blood' ! -name '*_tests.blood' ! -name 'benches.blood' ! -path '*/gen/*' | sort)
+          blood lint --dead --entry blood_interop.main $BLOOD_FILES
+
+      - name: Run conformance suites and publish canary summary
+        env:
+          BLOOD_VERSION: ${{ steps.resolve.outputs.blood_version }}
+        run: |
+          out="$(mktemp)"
+          trap 'rm -f "$out"' EXIT
+          set +e
+          TRIALS=50 sh scripts/run-all.sh --blood-version "$BLOOD_VERSION" > "$out"
+          rc=$?
+          set -e
+          {
+            echo "## Blood Release Canary: \`v${BLOOD_VERSION}\`"
+            echo ""
+            cat "$out"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$out"
+          exit "$rc"
+
+      - name: Run empirical fault-injection, SIGINT-reap, and determinism proofs
+        run: sh scripts/prove-empirical.sh

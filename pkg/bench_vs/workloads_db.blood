@@ -1,0 +1,253 @@
+/// Head-to-head pure-Blood `pkg/bsqlite` vs C `libsqlite3` benchmark workloads
+/// (`bsqlite-insert-1000`, `bsqlite-point-lookup-1000`, `bsqlite-range-agg-10k`) with identical
+/// `:memory:` SQL and FNV-1a 64-bit result checksums.
+namespace bench_vs
+
+@overflow(wrap)
+priv fn fnv1a64_i64_le(h_in: u64, v: i64) -> u64 {
+    let u: u64 = v.to_u64()
+    let h: u64 = h_in
+    for s in 0u64..8u64 {
+        let b: u64 = (u >> (s * 8u64)) & 0xffu64
+        h = (h ^ b) * FNV1A_PRIME
+    }
+    h
+}
+
+priv fn fmt_pad4(v: i64) -> str {
+    if v < 10i64 { "000${v}" }
+    else if v < 100i64 { "00${v}" }
+    else if v < 1000i64 { "0${v}" }
+    else { "${v}" }
+}
+
+priv fn trap_wrong_owner(wrong: bool) requires !wrong {}
+
+priv fn consume_unreachable_stmt(move st: bsqlite.Statement) {
+    let _: () = loop (cur: bsqlite.Statement = move st) {
+        match move bsqlite.Statement.release_closed(move cur) {
+            .None => break,
+            .Some(still) => {
+                trap_wrong_owner(true)
+                continue(move still)
+            }
+        }
+    }
+}
+
+priv fn close_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Result<(), bsqlite.Error>
+    needs { std.sys.Fs }
+{
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => .Ok(()),
+        .Failed(e) => .Err(e),
+        .WrongOwner(still) => {
+            // Unreachable: `st` was prepared directly on `db`.
+            consume_unreachable_stmt(move still)
+            .Err(.Usage)
+        }
+    }
+}
+
+priv fn failed_bsqlite_row(workload: str, input_bytes: u64, note: str) -> BenchRow
+    needs { std.sys.Fs }
+{
+    BenchRow {
+        workload: workload.clone(),
+        engine: "blood-pkg-bsqlite",
+        lang: "Blood (pure)",
+        input_bytes,
+        output_bytes: 0u64,
+        checksum: 0u64,
+        samples: 0u64,
+        iters_per_sample: 0u64,
+        median_ns: 0u64,
+        p95_ns: 0u64,
+        cv_pct_x10: 0u64,
+        rss_kib: read_vm_hwm_kib(),
+        note: note.clone(),
+        ok: false,
+    }
+}
+
+pub fn bench_bsqlite_insert_1000() -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let t = BenchTimer.start(
+        "bsqlite-insert-1000",
+        "blood-pkg-bsqlite",
+        1000u64,
+        "fresh :memory: DB, BEGIN + 1000 prepared INSERTs + COMMIT + SUM(k) verify",
+        50_000u64,
+    )
+    while t.step() {
+        let res: Result<(u64, u64), bsqlite.Error> = try {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE kv (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v TEXT NOT NULL); BEGIN;")?
+            let st = db.prepare("INSERT INTO kv(id, k, v) VALUES (?1, ?2, ?3)")?
+            let loop_res: Result<(), bsqlite.Error> = try {
+                for i in 1i64..1001i64 {
+                    let k: i64 = (i * 37i64) % 997i64
+                    st.bind(1u32, .Int(i))?
+                    st.bind(2u32, .Int(k))?
+                    st.bind(3u32, bsqlite.OwnedVal.text("val-${i}"))?
+                    while st.step(mut db)? is .Row { () }
+                    st.reset(mut db)?
+                }
+            }
+            let fin_res = close_stmt(move st, mut db)
+            if loop_res is .Err(e) { fail e }
+            if fin_res is .Err(e) { fail e }
+            let _ = db.exec("COMMIT;")?
+            let rs = db.query("SELECT SUM(k), COUNT(*) FROM kv")?
+            let sum_k: i64 = if rs.cell(0u64, 0u64) is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+            let cnt: i64 = if rs.cell(0u64, 1u64) is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+            let h = fnv1a64_i64_le(FNV1A_OFFSET, sum_k)
+            let h2 = fnv1a64_i64_le(h, cnt)
+            (cnt.to_u64(), h2)
+        }
+        match res {
+            .Ok((ob, ck)) => t.record(ob, ck),
+            .Err(_) => t.fail(),
+        }
+    }
+    t.finish()
+}
+
+pub fn bench_bsqlite_point_lookup_1000() -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let note = "1000 prepared PK lookups against 4096-row :memory: B-tree"
+    let .Ok(db) = try bsqlite.Database.open_memory_rw() else {
+        return failed_bsqlite_row("bsqlite-point-lookup-1000", 1000u64, note)
+    }
+    defer bsqlite.Database.close(move db)
+    let init_ok: Result<(), bsqlite.Error> = try {
+        let _ = db.exec("CREATE TABLE kv (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v TEXT NOT NULL); BEGIN;")?
+        let ins = db.prepare("INSERT INTO kv(id, k, v) VALUES (?1, ?2, ?3)")?
+        let fill_res: Result<(), bsqlite.Error> = try {
+            for i in 1i64..4097i64 {
+                let k: i64 = (i * 31i64) % 1024i64
+                ins.bind(1u32, .Int(i))?
+                ins.bind(2u32, .Int(k))?
+                ins.bind(3u32, bsqlite.OwnedVal.text("payload-${fmt_pad4(i)}"))?
+                while ins.step(mut db)? is .Row { () }
+                ins.reset(mut db)?
+            }
+        }
+        let fin_res = close_stmt(move ins, mut db)
+        if fill_res is .Err(e) { fail e }
+        if fin_res is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+    }
+    if !(init_ok is .Ok(())) {
+        return failed_bsqlite_row("bsqlite-point-lookup-1000", 1000u64, note)
+    }
+    let .Ok(st) = try db.prepare("SELECT k, v FROM kv WHERE id = ?1") else {
+        return failed_bsqlite_row("bsqlite-point-lookup-1000", 1000u64, note)
+    }
+    let t = BenchTimer.start(
+        "bsqlite-point-lookup-1000",
+        "blood-pkg-bsqlite",
+        1000u64,
+        note,
+        50_000u64,
+    )
+    while t.step() {
+        let iter_res: Result<(u64, u64), bsqlite.Error> = try {
+            let h: u64 = FNV1A_OFFSET
+            let bytes: u64 = 0u64
+            for step in 0i64..1000i64 {
+                let id: i64 = ((step * 173i64 + 7i64) % 4096i64) + 1i64
+                st.bind(1u32, .Int(id))?
+                if st.step(mut db)? is .Row {
+                    let k: i64 = st.column(0u32)?.as_i64() ?? 0i64
+                    let v: str = st.column(1u32)?.as_str() ?? ""
+                    h = fnv1a64_i64_le(h, k)
+                    h = fnv1a64_update(h, std.bytes.of_str(v))
+                    bytes += v.len()
+                } else {
+                    fail bsqlite.Error.Corrupt
+                }
+                st.reset(mut db)?
+            }
+            (bytes, h)
+        }
+        match iter_res {
+            .Ok((ob, ck)) => t.record(ob, ck),
+            .Err(_) => t.fail(),
+        }
+    }
+    if close_stmt(move st, mut db) is .Err(_) {
+        t.fail()
+    }
+    t.finish()
+}
+
+pub fn bench_bsqlite_range_agg_10k() -> BenchRow
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let note = "10,000-row :memory: indexed range filter + GROUP BY 16 + SUM"
+    let .Ok(db) = try bsqlite.Database.open_memory_rw() else {
+        return failed_bsqlite_row("bsqlite-range-agg-10k", 10_000u64, note)
+    }
+    defer bsqlite.Database.close(move db)
+    let init_ok: Result<(), bsqlite.Error> = try {
+        let _ = db.exec("CREATE TABLE metrics (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, val INTEGER NOT NULL); CREATE INDEX idx_metrics_val ON metrics(val); BEGIN;")?
+        let ins = db.prepare("INSERT INTO metrics(id, grp, val) VALUES (?1, ?2, ?3)")?
+        let fill_res: Result<(), bsqlite.Error> = try {
+            for i in 1i64..10_001i64 {
+                let grp: i64 = i % 16i64
+                let val: i64 = (i * 73i64) % 10_000i64
+                ins.bind(1u32, .Int(i))?
+                ins.bind(2u32, .Int(grp))?
+                ins.bind(3u32, .Int(val))?
+                while ins.step(mut db)? is .Row { () }
+                ins.reset(mut db)?
+            }
+        }
+        let fin_res = close_stmt(move ins, mut db)
+        if fill_res is .Err(e) { fail e }
+        if fin_res is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+    }
+    if !(init_ok is .Ok(())) {
+        return failed_bsqlite_row("bsqlite-range-agg-10k", 10_000u64, note)
+    }
+    let .Ok(st) = try db.prepare("SELECT grp, COUNT(*), SUM(val) FROM metrics WHERE val >= 2500 AND val < 7500 GROUP BY grp ORDER BY grp") else {
+        return failed_bsqlite_row("bsqlite-range-agg-10k", 10_000u64, note)
+    }
+    let t = BenchTimer.start(
+        "bsqlite-range-agg-10k",
+        "blood-pkg-bsqlite",
+        10_000u64,
+        note,
+        50_000u64,
+    )
+    while t.step() {
+        let iter_res: Result<(u64, u64), bsqlite.Error> = try {
+            let h: u64 = FNV1A_OFFSET
+            let groups: u64 = 0u64
+            while st.step(mut db)? is .Row {
+                let grp: i64 = st.column(0u32)?.as_i64() ?? 0i64
+                let cnt: i64 = st.column(1u32)?.as_i64() ?? 0i64
+                let sum: i64 = st.column(2u32)?.as_i64() ?? 0i64
+                h = fnv1a64_i64_le(h, grp)
+                h = fnv1a64_i64_le(h, cnt)
+                h = fnv1a64_i64_le(h, sum)
+                groups += 1u64
+            }
+            st.reset(mut db)?
+            (groups, h)
+        }
+        match iter_res {
+            .Ok((ob, ck)) => t.record(ob, ck),
+            .Err(_) => t.fail(),
+        }
+    }
+    if close_stmt(move st, mut db) is .Err(_) {
+        t.fail()
+    }
+    t.finish()
+}

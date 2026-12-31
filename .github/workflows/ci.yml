@@ -52,6 +52,7 @@ jobs:
             oracles/grpc-tonic-rs
             oracles/parquet-arrow-rs
             oracles/tls-rustls-rs
+            oracles/sqlite-rs
 
       - name: Cache Blood release tarball
         uses: actions/cache@v4

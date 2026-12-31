@@ -1,0 +1,89 @@
+/// Independent unit tests for release-to-release `bench-diff` regression, noise, and parity gates.
+namespace bench_vs
+
+priv fn make_suite(version: str, move rows: Vec<BenchRow>, all_ok: bool) -> BenchSuiteResult {
+    BenchSuiteResult {
+        blood_version: version.clone(),
+        host_info: "test-host",
+        all_checksums_match: all_ok,
+        noisy_pair_count: 0u64,
+        rows: move rows,
+        comparisons: [],
+        footprints: [],
+    }
+}
+
+priv fn blood_row(workload: str, engine: str, median_ns: u64, cv_x10: u64, ck: u64) -> BenchRow {
+    BenchRow {
+        workload: workload.clone(),
+        engine: engine.clone(),
+        lang: "Blood (pure)",
+        input_bytes: 1024u64,
+        output_bytes: 1024u64,
+        checksum: ck,
+        samples: 9u64,
+        iters_per_sample: 100u64,
+        median_ns,
+        p95_ns: median_ns,
+        cv_pct_x10: cv_x10,
+        rss_kib: 4096u64,
+        note: "test",
+        ok: true,
+    }
+}
+
+test "bench-diff: improvement passes, non-noisy regression fails, noisy swing ignored, checksum drift fails" {
+    assert calc_delta_pct_x10(1000u64, 1150u64) == 150i64
+    assert calc_delta_pct_x10(1000u64, 800u64) == -200i64
+
+    // 1. Clean improvement passes
+    let b1 = make_suite("0.0.28", move [blood_row("json-8k", "blood-std-json", 20000u64, 15u64, 42u64)], true)
+    let h1 = make_suite("0.0.29", move [blood_row("json-8k", "blood-std-json", 18000u64, 12u64, 42u64)], true)
+    let (md1, _j1, ok1) = build_bench_diff(b1, h1, 10u64)
+    assert ok1 && md1.contains("-10.0%") && md1.contains("| OK |")
+
+    // 2. Non-noisy 15% regression fails (>10% threshold)
+    let b2 = make_suite("0.0.28", move [blood_row("json-8k", "blood-std-json", 20000u64, 15u64, 42u64)], true)
+    let h2 = make_suite("0.0.29", move [blood_row("json-8k", "blood-std-json", 23000u64, 20u64, 42u64)], true)
+    let (md2, _j2, ok2) = build_bench_diff(b2, h2, 10u64)
+    assert !ok2 && md2.contains("+15.0%") && md2.contains("REGRESSION")
+
+    // 3. Noisy 25% swing (CV 6.0% > 5.0%) is ignored and passes
+    let b3 = make_suite("0.0.28", move [blood_row("grpc", "blood-pkg-grpc", 20000u64, 20u64, 42u64)], true)
+    let h3 = make_suite("0.0.29", move [blood_row("grpc", "blood-pkg-grpc", 25000u64, 60u64, 42u64)], true)
+    let (md3, _j3, ok3) = build_bench_diff(b3, h3, 10u64)
+    assert ok3 && md3.contains("| NOISY |")
+
+    // 4. Checksum drift fails even when faster
+    let b4 = make_suite("0.0.28", move [blood_row("json-8k", "blood-std-json", 20000u64, 10u64, 42u64)], true)
+    let h4 = make_suite("0.0.29", move [blood_row("json-8k", "blood-std-json", 15000u64, 10u64, 99u64)], true)
+    let (md4, _j4, ok4) = build_bench_diff(b4, h4, 10u64)
+    assert !ok4 && md4.contains("CHECKSUM DRIFT")
+
+    // 5. Zero matching rows fails closed
+    let b5 = make_suite("0.0.28", move [blood_row("a", "blood-a", 100u64, 10u64, 1u64)], true)
+    let h5 = make_suite("0.0.29", move [blood_row("b", "blood-b", 100u64, 10u64, 1u64)], true)
+    let (_md5, _j5, ok5) = build_bench_diff(b5, h5, 10u64)
+    assert !ok5
+
+    // 6. Zero baseline or zero head timing fails closed
+    let b6 = make_suite("0.0.28", move [blood_row("z", "blood-z", 0u64, 10u64, 1u64)], true)
+    let h6 = make_suite("0.0.29", move [blood_row("z", "blood-z", 500u64, 10u64, 1u64)], true)
+    let (md6, _j6, ok6) = build_bench_diff(b6, h6, 10u64)
+    assert !ok6 && md6.contains("INVALID TIMING")
+
+    // 7. Duplicate Blood (workload, engine) key fails closed
+    let b7 = make_suite("0.0.28", move [blood_row("d", "blood-d", 100u64, 10u64, 1u64)], true)
+    let h7 = make_suite("0.0.29", move [
+        blood_row("d", "blood-d", 100u64, 10u64, 1u64),
+        blood_row("d", "blood-d", 100u64, 10u64, 1u64),
+    ], true)
+    let (_md7, _j7, ok7) = build_bench_diff(b7, h7, 10u64)
+    assert !ok7
+
+    // 8. Extreme u64::MAX threshold does not overflow or trap
+    let b8 = make_suite("0.0.28", move [blood_row("m", "blood-m", 100u64, 10u64, 1u64)], true)
+    let h8 = make_suite("0.0.29", move [blood_row("m", "blood-m", 200u64, 10u64, 1u64)], true)
+    let (_md8, _j8, ok8) = build_bench_diff(b8, h8, std.u64.MAX)
+    assert ok8
+}

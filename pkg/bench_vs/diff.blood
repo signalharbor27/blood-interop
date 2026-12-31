@@ -1,0 +1,188 @@
+/// Release-to-release benchmark diffing (`bench-diff`): compares two `BenchSuiteResult`
+/// snapshots across matching Blood rows, ignores pairs where either side is noisy (`CV > 5.0%`),
+/// and fails closed on checksum drift or non-noisy regressions exceeding `max_regress_pct`.
+namespace bench_vs
+
+@derive(std.Json)
+pub struct BenchDiffRow {
+    pub workload: str,
+    pub engine: str,
+    pub base_median_ns: u64,
+    pub head_median_ns: u64,
+    pub delta_pct_x10: i64,
+    pub base_cv_pct_x10: u64,
+    pub head_cv_pct_x10: u64,
+    pub noisy: bool,
+    pub checksum_match: bool,
+    pub regressed: bool,
+}
+
+@derive(std.Json)
+pub struct BenchDiffResult {
+    pub base_version: str,
+    pub head_version: str,
+    pub max_regress_pct: u64,
+    pub compared_count: u64,
+    pub regression_count: u64,
+    pub checksum_drift_count: u64,
+    pub invalid_timing_count: u64,
+    pub duplicate_key_count: u64,
+    pub noisy_skipped_count: u64,
+    pub ok: bool,
+    pub rows: Vec<BenchDiffRow>,
+}
+
+priv fn fmt_signed_pct1(delta_x10: i64) -> str {
+    if delta_x10 >= 0i64 {
+        "+${fmt_fixed1(delta_x10.to_u64())}%"
+    } else {
+        let abs_u: u64 = (0i64 - delta_x10).to_u64()
+        "-${fmt_fixed1(abs_u)}%"
+    }
+}
+
+/// Computes signed percentage change in tenths of a percent (`+150` = `+15.0%` slower, `-100` = `-10.0%` faster).
+pub fn calc_delta_pct_x10(base_ns: u64, head_ns: u64) -> i64 {
+    if base_ns == 0u64 {
+        return 0i64
+    }
+    let base_f: f64 = base_ns.to_f64()
+    if head_ns >= base_ns {
+        let diff_f: f64 = (head_ns - base_ns).to_f64()
+        ((diff_f * 1000.0f64) / base_f + 0.5f64).to_u64().to_i64()
+    } else {
+        let diff_f: f64 = (base_ns - head_ns).to_f64()
+        0i64 - ((diff_f * 1000.0f64) / base_f + 0.5f64).to_u64().to_i64()
+    }
+}
+
+priv fn count_duplicate_blood_keys(rows: [BenchRow]) -> u64 {
+    let dups: u64 = 0u64
+    for i in 0u64..rows.len() {
+        if !rows[i].lang.starts_with("Blood") { continue }
+        for j in (i + 1u64)..rows.len() {
+            if !rows[j].lang.starts_with("Blood") { continue }
+            if rows[i].workload == rows[j].workload && rows[i].engine == rows[j].engine {
+                dups += 1u64
+                break
+            }
+        }
+    }
+    dups
+}
+
+/// Compares Blood rows between `base` and `head` benchmark suite results.
+/// Returns `(markdown, json, ok)` where `ok` is true iff at least one pair matched,
+/// both suites passed checksum parity, Blood keys are unique in each suite, all matched
+/// timings are positive, no row drifted checksum, and no non-noisy row regressed beyond
+/// `max_regress_pct`.
+pub fn build_bench_diff(
+    base: BenchSuiteResult,
+    head: BenchSuiteResult,
+    max_regress_pct: u64,
+) -> (str, str, bool) {
+    let diff_rows: Vec<BenchDiffRow> = []
+    let regressions: u64 = 0u64
+    let drifts: u64 = 0u64
+    let invalid_timings: u64 = 0u64
+    let noisy_skipped: u64 = 0u64
+    let duplicate_keys: u64 = count_duplicate_blood_keys(base.rows.view_of()) +
+        count_duplicate_blood_keys(head.rows.view_of())
+    let thresh_scale: f64 = 100.0f64 + max_regress_pct.to_f64()
+
+    for b in base.rows {
+        if !b.lang.starts_with("Blood") {
+            continue
+        }
+        for h in head.rows {
+            if !h.lang.starts_with("Blood") {
+                continue
+            }
+            if b.workload != h.workload || b.engine != h.engine {
+                continue
+            }
+            let ck_ok = b.ok && h.ok && b.checksum == h.checksum
+            let timing_ok = b.median_ns > 0u64 && h.median_ns > 0u64
+            let is_noisy = b.cv_pct_x10 > NOISY_CV_THRESHOLD_X10 || h.cv_pct_x10 > NOISY_CV_THRESHOLD_X10
+            let delta_x10 = calc_delta_pct_x10(b.median_ns, h.median_ns)
+            let is_regressed = !is_noisy && timing_ok &&
+                (h.median_ns.to_f64() * 100.0f64 > b.median_ns.to_f64() * thresh_scale)
+            if !ck_ok { drifts += 1u64 }
+            if !timing_ok { invalid_timings += 1u64 }
+            if is_noisy { noisy_skipped += 1u64 }
+            if is_regressed { regressions += 1u64 }
+            diff_rows.push(BenchDiffRow {
+                workload: b.workload.clone(),
+                engine: b.engine.clone(),
+                base_median_ns: b.median_ns,
+                head_median_ns: h.median_ns,
+                delta_pct_x10: delta_x10,
+                base_cv_pct_x10: b.cv_pct_x10,
+                head_cv_pct_x10: h.cv_pct_x10,
+                noisy: is_noisy,
+                checksum_match: ck_ok,
+                regressed: is_regressed,
+            })
+        }
+    }
+
+    let ok = diff_rows.len() > 0u64 &&
+        base.all_checksums_match &&
+        head.all_checksums_match &&
+        duplicate_keys == 0u64 &&
+        invalid_timings == 0u64 &&
+        drifts == 0u64 &&
+        regressions == 0u64
+
+    let md = std.bytes.Bytes.new()
+    md.push_str("# Blood Release Benchmark Diff\n\n")
+    md.push_str("- **Base:** `blood ${base.blood_version}` (${base.host_info})\n")
+    md.push_str("- **Head:** `blood ${head.blood_version}` (${head.host_info})\n")
+    md.push_str("- **Threshold:** >${max_regress_pct}% slower on non-noisy (`CV <= 5.0%`) rows\n")
+    let status = if diff_rows.len() == 0u64 {
+        "FAIL (0 MATCHING BLOOD ROWS)"
+    } else if ok {
+        "PASS (${diff_rows.len()} rows, 0 regressions, ${noisy_skipped} noisy ignored)"
+    } else {
+        "FAIL (${regressions} regressions, ${drifts} checksum drifts, ${invalid_timings} invalid timings, ${duplicate_keys} duplicate keys)"
+    }
+    md.push_str("- **Verdict:** ${status}\n\n")
+    md.push_str("| Workload | Engine | Base | Head | Delta | CV% (Base / Head) | Status |\n")
+    md.push_str("|---|---|---|---|---|---|---|\n")
+    for r in diff_rows {
+        let st = if !r.checksum_match {
+            "CHECKSUM DRIFT"
+        } else if r.base_median_ns == 0u64 || r.head_median_ns == 0u64 {
+            "INVALID TIMING"
+        } else if r.regressed {
+            "REGRESSION"
+        } else if r.noisy {
+            "NOISY"
+        } else {
+            "OK"
+        }
+        md.push_str("| `${r.workload}` | `${r.engine}` | ${fmt_duration(r.base_median_ns)} | ${fmt_duration(r.head_median_ns)} | ${fmt_signed_pct1(r.delta_pct_x10)} | ${fmt_fixed1(r.base_cv_pct_x10)}% / ${fmt_fixed1(r.head_cv_pct_x10)}% | ${st} |\n")
+    }
+
+    let copy_rows: Vec<BenchDiffRow> = Vec.with_capacity(diff_rows.len())
+    for r in diff_rows {
+        copy_rows.push(r.clone())
+    }
+    let result = BenchDiffResult {
+        base_version: base.blood_version.clone(),
+        head_version: head.blood_version.clone(),
+        max_regress_pct,
+        compared_count: copy_rows.len(),
+        regression_count: regressions,
+        checksum_drift_count: drifts,
+        invalid_timing_count: invalid_timings,
+        duplicate_key_count: duplicate_keys,
+        noisy_skipped_count: noisy_skipped,
+        ok,
+        rows: move copy_rows,
+    }
+    let md_str = md.to_str() catch {
+        err => "bench-diff-utf8-error: ${err}",
+    }
+    (md_str, std.json.encode(result), ok)
+}
