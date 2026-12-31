@@ -86,7 +86,13 @@ fn handle_request(req: Request) -> Response {
 }
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--bench") {
+    let arg1 = std::env::args().nth(1);
+    if matches!(arg1.as_deref(), Some("--help" | "-h")) {
+        println!("parquet-arrow-rs: Apache parquet-rs & arrow-rs differential oracle and benchmark");
+        println!("usage: parquet-arrow-rs [--bench [analytics-64k.parquet]]");
+        return;
+    }
+    if arg1.as_deref() == Some("--bench") {
         let analytics_path = std::env::args().nth(2);
         if let Err(e) = bench::run_all_benches(analytics_path.as_deref()) {
             eprintln!("bench error: {e}");

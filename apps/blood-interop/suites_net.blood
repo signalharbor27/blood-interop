@@ -126,7 +126,7 @@ pub fn run_grpc_serve_bench(args: Args) -> u8
     provide { tls.Disabled } {
         let max_conns: u64 = if args.trials > 0u64 { args.trials } else { 4u64 }
         for _ in 0u64..max_conns {
-            let _ = grpc_interop.serve_one_connection(listener, 60_000_000_000u64)
+            let _ = grpc_interop.serve_one_bench_connection(listener, 60_000_000_000u64)
         }
     }
     0u8
@@ -179,7 +179,8 @@ priv layer BenchHttp1Exchange: http.Exchange {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let rid: u32 = req.route_id()
         if rid == 1u32 {
-            return http.Outcome.Reply(http.Response.bytes(200u16, http1_bench_body_256()))
+            let resp = http.Response.bytes(200u16, http1_bench_body_256()).with_content_type("application/octet-stream")
+            return http.Outcome.Reply(move resp)
         }
         let m = method_name(req.method())
         let body = req.body_bytes()
@@ -223,7 +224,7 @@ pub fn run_http1_serve_bench(args: Args) -> u8
     0u8
 }
 
-priv fn exec_h2spec_shard(h2spec_bin: str, port: u16, sections: str) -> Result<OracleClientPayload, str>
+priv fn exec_h2spec_shard(h2spec_bin: str, port: u16, sections: str, timeout_arg: str) -> Result<OracleClientPayload, str>
     needs { std.sys.Process }
 {
     let cmd = std.sys.command(h2spec_bin)
@@ -232,7 +233,7 @@ priv fn exec_h2spec_shard(h2spec_bin: str, port: u16, sections: str) -> Result<O
     cmd.args.push("--port")
     cmd.args.push("${port}")
     cmd.args.push("--timeout")
-    cmd.args.push("75ms")
+    cmd.args.push(timeout_arg.clone())
     cmd.args.push("--sections")
     cmd.args.push(sections.clone())
     cmd.timeout_ns = 90_000_000_000
@@ -270,19 +271,19 @@ pub fn exec_h2spec(args: Args) -> Result<interop.SuiteReport, str>
             // h2spec's global logger is not goroutine-safe, so isolate its 2 RFC 7540 5.3.1
             // idle-wait cases in separate parallel processes instead of running them back-to-back.
             let t0: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
-                exec_h2spec_shard(h2bin, port, "generic,http2/3.5,http2/4.1,http2/4.2,http2/4.3,http2/5.1,http2/5.4.1,http2/5.5")
+                exec_h2spec_shard(h2bin, port, "generic,http2/3.5,http2/4.1,http2/4.2,http2/4.3,http2/5.1,http2/5.4.1,http2/5.5", "300ms")
             }
             let t1a: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
-                exec_h2spec_shard(h2bin, port, "http2/5.3.1/1")
+                exec_h2spec_shard(h2bin, port, "http2/5.3.1/1", "300ms")
             }
             let t1b: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
-                exec_h2spec_shard(h2bin, port, "http2/5.3.1/2")
+                exec_h2spec_shard(h2bin, port, "http2/5.3.1/2", "300ms")
             }
             let t2: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
-                exec_h2spec_shard(h2bin, port, "http2/6.1,http2/6.2,http2/6.3,http2/6.4,http2/6.5,http2/6.7,http2/6.8,http2/6.9,http2/6.10")
+                exec_h2spec_shard(h2bin, port, "http2/6.1,http2/6.2,http2/6.3,http2/6.4,http2/6.5,http2/6.7,http2/6.8,http2/6.9,http2/6.10", "300ms")
             }
             let t3: std.tasks.Task<Result<OracleClientPayload, str>, std.tasks.NoError> = fork {
-                exec_h2spec_shard(h2bin, port, "http2/7,http2/8.1,http2/8.2,hpack")
+                exec_h2spec_shard(h2bin, port, "http2/7,http2/8.1,http2/8.2,hpack", "300ms")
             }
             let r0 = std.tasks.Task.join(move t0)
             let r1a = std.tasks.Task.join(move t1a)

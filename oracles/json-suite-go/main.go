@@ -109,13 +109,21 @@ func runBatchedSuite(cases []jsonCase, bin string, args []string, workers int) (
 
 func main() {
 	benchPath := flag.String("bench", "", "optional path to JSON fixture for Go encoding/json benchmark")
+	benchMode := flag.String("bench-mode", "all", "benchmark mode: single, par8, or all")
 	decoder := flag.String("decoder", "", "path to Blood CLI binary")
 	decoderArg := flag.String("decoder-arg", "json-worker", "subcommand passed to Blood CLI")
 	workers := flag.Int("workers", 4, "number of persistent worker processes")
 	flag.Parse()
 
+	switch *benchMode {
+	case "single", "par8", "all":
+	default:
+		fmt.Fprintf(os.Stderr, "error: unsupported --bench-mode %q (expected single, par8, or all)\n", *benchMode)
+		os.Exit(2)
+	}
+
 	if *benchPath != "" {
-		if err := runGoJSONBench(*benchPath); err != nil {
+		if err := runGoJSONBench(*benchPath, *benchMode); err != nil {
 			fmt.Fprintf(os.Stderr, "bench error: %v\n", err)
 			os.Exit(2)
 		}

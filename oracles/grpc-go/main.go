@@ -543,9 +543,26 @@ func grpcGoVersion() string {
 	return "unknown"
 }
 
+func serveWithSignals(srv *grpc.Server, lis net.Listener, watchStdin bool) error {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		srv.Stop()
+	}()
+	if watchStdin {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			srv.Stop()
+		}()
+	}
+	return srv.Serve(lis)
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:0", "loopback listen address (server mode)")
 	watchStdin := flag.Bool("watch-stdin", false, "exit immediately when stdin closes (parent death / SIGINT reaper)")
+	benchServe := flag.Bool("bench-serve", false, "run clean typed grpc-go echo server with no inspection middleware")
 	clientMode := flag.Bool("client", false, "run grpc-go client suite against --target instead of serving")
 	benchClientMode := flag.Bool("bench-client", false, "run unary/mux benchmark against --target and emit BenchRow JSON")
 	benchWorkload := flag.String("bench-workload", "grpc-unary-1000-vs-go", "workload name for --bench-client")
@@ -583,6 +600,16 @@ func main() {
 		os.Exit(2)
 	}
 	tcpAddr := lis.Addr().(*net.TCPAddr)
+	if *benchServe {
+		fmt.Printf("READY %d %s\n", tcpAddr.Port, grpcGoVersion())
+		_ = os.Stdout.Sync()
+		if err := serveBench(lis, *watchStdin); err != nil && err != grpc.ErrServerStopped {
+			fmt.Fprintf(os.Stderr, "bench serve failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	var wireCancelResets atomic.Uint64
 	var lastRespWireFlag atomic.Uint64
 	var lastRespWireBytes atomic.Uint64
@@ -594,23 +621,10 @@ func main() {
 	}
 	srv := newOracleServer(&wireCancelResets, &lastRespWireFlag, &lastRespWireBytes)
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		srv.Stop()
-	}()
-	if *watchStdin {
-		go func() {
-			_, _ = io.Copy(io.Discard, os.Stdin)
-			srv.Stop()
-		}()
-	}
-
 	fmt.Printf("READY %d %s\n", tcpAddr.Port, grpcGoVersion())
 	_ = os.Stdout.Sync()
 
-	if err := srv.Serve(inspectLis); err != nil && err != grpc.ErrServerStopped {
+	if err := serveWithSignals(srv, inspectLis, *watchStdin); err != nil && err != grpc.ErrServerStopped {
 		fmt.Fprintf(os.Stderr, "serve failed: %v\n", err)
 		os.Exit(1)
 	}

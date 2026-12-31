@@ -53,6 +53,13 @@ priv fn check_blood_reader_against_truth(bytes: [u8], truth: ParquetFlatTruth) -
     if s_st.count != truth.s_count || s_st.nulls != truth.s_nulls {
         return .Some("s count/nulls mismatch")
     }
+    if truth.s_count > 0u64 {
+        if !std.bytes.eq(s_st.min_bytes.view_of(), std.bytes.of_str(truth.s_min).view_of())
+            || !std.bytes.eq(s_st.max_bytes.view_of(), std.bytes.of_str(truth.s_max).view_of())
+        {
+            return .Some("s min/max mismatch: got ${s_st.min_bytes.len()}..${s_st.max_bytes.len()} want ${truth.s_min}..${truth.s_max}")
+        }
+    }
     let preds: Vec<parquet.Predicate> = [
         parquet.Predicate { col_index: 0u64, op: .Eq, value: .Int { v: truth.filter_eq_k } },
     ]

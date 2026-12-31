@@ -173,20 +173,34 @@ priv fn case_collections_resp3(host: str, port: u16) -> interop.CaseResult
     let _ = c.hset("h:1", "lang", "blood") catch { err => return interop.CaseResult.divergence(id, "HSET failed: ${err}", ORACLE_REF) }
     let hc = c.hincrby("h:1", "count", 7i64) catch { err => return interop.CaseResult.divergence(id, "HINCRBY failed: ${err}", ORACLE_REF) }
     let hall = c.hgetall("h:1") catch { err => return interop.CaseResult.divergence(id, "HGETALL RESP3 Map failed: ${err}", ORACLE_REF) }
-    if hc != 7i64 || hall.len() != 2u64 {
-        return interop.CaseResult.divergence(id, "HGETALL/HINCRBY mismatch: hc=${hc} len=${hall.len()}", ORACLE_REF)
+    let saw_lang = false
+    let saw_count = false
+    for (k, v) in hall {
+        if k == "lang" && v == "blood" { saw_lang = true }
+        if k == "count" && v == "7" { saw_count = true }
+    }
+    if hc != 7i64 || hall.len() != 2u64 || !saw_lang || !saw_count {
+        return interop.CaseResult.divergence(id, "HGETALL/HINCRBY mismatch: hc=${hc} len=${hall.len()} lang=${saw_lang} count=${saw_count}", ORACLE_REF)
     }
     let items: [str; 3] = ["one", "two", "three"]
     let llen = c.rpush("l:1", items) catch { err => return interop.CaseResult.divergence(id, "RPUSH failed: ${err}", ORACLE_REF) }
     let lgot = c.lrange("l:1", 0i64, -1i64) catch { err => return interop.CaseResult.divergence(id, "LRANGE failed: ${err}", ORACLE_REF) }
-    if llen != 3i64 || lgot.len() != 3u64 || lgot[0u64] != "one" || lgot[2u64] != "three" {
+    if llen != 3i64 || lgot.len() != 3u64 || lgot[0u64] != "one" || lgot[1u64] != "two" || lgot[2u64] != "three" {
         return interop.CaseResult.divergence(id, "RPUSH/LRANGE mismatch", ORACLE_REF)
     }
     let members: [str; 3] = ["x", "y", "z"]
     let sadd_n = c.sadd("s:1", members) catch { err => return interop.CaseResult.divergence(id, "SADD failed: ${err}", ORACLE_REF) }
     let smem = c.smembers("s:1") catch { err => return interop.CaseResult.divergence(id, "SMEMBERS RESP3 Set failed: ${err}", ORACLE_REF) }
-    if sadd_n != 3i64 || smem.len() != 3u64 {
-        return interop.CaseResult.divergence(id, "SADD/SMEMBERS mismatch: n=${sadd_n} len=${smem.len()}", ORACLE_REF)
+    let saw_x = false
+    let saw_y = false
+    let saw_z = false
+    for m in smem {
+        if m == "x" { saw_x = true }
+        else if m == "y" { saw_y = true }
+        else if m == "z" { saw_z = true }
+    }
+    if sadd_n != 3i64 || smem.len() != 3u64 || !saw_x || !saw_y || !saw_z {
+        return interop.CaseResult.divergence(id, "SADD/SMEMBERS mismatch: n=${sadd_n} len=${smem.len()} xyz=${saw_x}/${saw_y}/${saw_z}", ORACLE_REF)
     }
     let _ = c.zadd("z:1", -2.5f64, "neg") catch { err => return interop.CaseResult.divergence(id, "ZADD neg failed: ${err}", ORACLE_REF) }
     let _ = c.zadd("z:1", 0.0f64, "zero") catch { err => return interop.CaseResult.divergence(id, "ZADD zero failed: ${err}", ORACLE_REF) }
@@ -291,8 +305,15 @@ priv fn case_transactions_watch(host: str, port: u16) -> interop.CaseResult
     let _ = (q1, q2)
     let res = c1.exec() catch { err => return interop.CaseResult.divergence(id, "EXEC failed: ${err}", ORACLE_REF) }
     match res {
-        .Some(vs) => if vs.len() != 2u64 {
-            return interop.CaseResult.divergence(id, "EXEC returned ${vs.len()} items, want 2", ORACLE_REF)
+        .Some(vs) => {
+            if vs.len() != 2u64 {
+                return interop.CaseResult.divergence(id, "EXEC returned ${vs.len()} items, want 2", ORACLE_REF)
+            }
+            let ok0 = match vs[0u64] { .Int(n) => n == 11i64, _ => false }
+            let ok1 = match vs[1u64] { .Bulk(bs) => std.bytes.eq(bs.view_of(), std.bytes.of_str("11").view_of()), _ => false }
+            if !ok0 || !ok1 {
+                return interop.CaseResult.divergence(id, "EXEC reply values mismatch (want Int(11) and Bulk(\"11\"))", ORACLE_REF)
+            }
         },
         .None => return interop.CaseResult.divergence(id, "uncontested EXEC aborted unexpectedly", ORACLE_REF),
     }

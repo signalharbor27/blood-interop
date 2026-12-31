@@ -126,4 +126,122 @@ test "build_comparison_report verifies checksum parity, speedup math, and NOISY 
     let (md2, _, ok2) = build_comparison_report([b_ok, e_bad], "test-host", "0.0.27")
     assert !ok2
     assert md2.contains("CHECKSUM MISMATCH")
+
+    // Failed Blood row (ok: false, checksum: 0) must never match an external zero checksum.
+    let b_fail = BenchRow {
+        workload: "zstd-64k-roundtrip",
+        engine: "blood-std-zstd",
+        lang: "Blood (pure)",
+        input_bytes: 65_536u64,
+        output_bytes: 0u64,
+        checksum: 0u64,
+        samples: 7u64,
+        iters_per_sample: 500u64,
+        median_ns: 100_000u64,
+        p95_ns: 102_000u64,
+        cv_pct_x10: 10u64,
+        rss_kib: 8_192u64,
+        note: "failed",
+        ok: false,
+    }
+    let e_zero = BenchRow {
+        workload: "zstd-64k-roundtrip",
+        engine: "c-libzstd-L3",
+        lang: "C (libzstd)",
+        input_bytes: 65_536u64,
+        output_bytes: 0u64,
+        checksum: 0u64,
+        samples: 7u64,
+        iters_per_sample: 500u64,
+        median_ns: 200_000u64,
+        p95_ns: 210_000u64,
+        cv_pct_x10: 10u64,
+        rss_kib: 10_240u64,
+        note: "level=3",
+    }
+    let (md3, _, ok3) = build_comparison_report([b_fail, e_zero], "test-host", "0.0.27")
+    assert !ok3
+    assert md3.contains("CHECKSUM MISMATCH")
+
+    // Unpaired ok=false row must fail overall report status even when another pair matches.
+    let unpaired_fail = BenchRow {
+        workload: "unpaired-failed-workload",
+        engine: "blood-broken",
+        lang: "Blood (pure)",
+        input_bytes: 16u64,
+        output_bytes: 0u64,
+        checksum: 0u64,
+        samples: 1u64,
+        iters_per_sample: 1u64,
+        median_ns: 100u64,
+        p95_ns: 100u64,
+        cv_pct_x10: 0u64,
+        rss_kib: 0u64,
+        note: "failed unpaired",
+        ok: false,
+    }
+    let b_ok2 = BenchRow {
+        workload: "zstd-64k-roundtrip",
+        engine: "blood-std-zstd",
+        lang: "Blood (pure)",
+        input_bytes: 65_536u64,
+        output_bytes: 4_000u64,
+        checksum: 12345u64,
+        samples: 7u64,
+        iters_per_sample: 500u64,
+        median_ns: 100_000u64,
+        p95_ns: 102_000u64,
+        cv_pct_x10: 12u64,
+        rss_kib: 8_192u64,
+        note: "standard",
+    }
+    let e_ok2 = BenchRow {
+        workload: "zstd-64k-roundtrip",
+        engine: "c-libzstd-L3",
+        lang: "C (libzstd)",
+        input_bytes: 65_536u64,
+        output_bytes: 3_900u64,
+        checksum: 12345u64,
+        samples: 7u64,
+        iters_per_sample: 500u64,
+        median_ns: 200_000u64,
+        p95_ns: 210_000u64,
+        cv_pct_x10: 10u64,
+        rss_kib: 10_240u64,
+        note: "level=3",
+    }
+    let (_, _, ok4) = build_comparison_report([b_ok2, e_ok2, unpaired_fail], "test-host", "0.0.27")
+    assert !ok4
+}
+
+test "json_value_checksum matches independent signed and fractional vectors across engines" {
+    let cases: [(str, u64); 7] = [
+        ("1", 8u64),
+        ("1.0", 8u64),
+        ("-5", 2u64),
+        ("-5.0", 2u64),
+        ("-0.5", 9u64),
+        ("1.5", 17u64),
+        ("{\"a\":[1,1.0,-5,-5.0,-0.5,1.5]}", 208u64),
+    ]
+    for (raw, expected) in cases {
+        let parsed = try std.json.Value.parse_bytes(std.bytes.of_str(raw).view_of())
+        let .Ok(v) = move parsed else {
+            assert false
+            return
+        }
+        assert json_value_checksum(v) == expected
+    }
+}
+
+test "BenchTimer rejects inconsistent checksums across iterations" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let t = BenchTimer.start("inconsistent", "blood-test", 8u64, "test", 10u64)
+        t.record(8u64, 100u64)
+        t.record(8u64, 200u64)
+        t.record(8u64, 100u64)
+        let row = t.finish()
+        assert !row.ok
+        assert row.checksum == 0u64
+    }
 }

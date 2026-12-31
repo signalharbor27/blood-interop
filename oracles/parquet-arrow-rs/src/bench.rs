@@ -1,13 +1,15 @@
-use arrow_array::{Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_ipc::{CompressionType, MetadataVersion};
 use arrow_schema::{DataType, Field, Schema};
-use bytes::Bytes;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::arrow::{ArrowWriter, ProjectionMask};
+use bytes::{BufMut, Bytes, BytesMut};
+use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::column::reader::ColumnReader;
+use parquet::data_type::ByteArray;
 use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 use serde::Serialize;
 use std::fs;
@@ -145,68 +147,99 @@ pub fn run_all_benches(analytics_parquet_path: Option<&str>) -> Result<(), Strin
 
     let mut rows = Vec::new();
 
-    // 1. Apache parquet-rs 4,096 rows Zstd + dictionary + page CRC write + 3-col scan
+    // 1. Apache parquet-rs 4,096 rows Zstd + dictionary write + direct low-level ColumnReader scan
+    //    (reused BytesMut + zero-copy Bytes handoff via try_into_mut, no Arrow RecordBatch materialization).
     {
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
             .set_dictionary_enabled(true)
             .build();
-        let mut buf: Vec<u8> = Vec::with_capacity(65536);
+        let mut buf: BytesMut = BytesMut::with_capacity(65536);
+        let mut id_vals: Vec<i64> = Vec::with_capacity(N);
+        let mut sc_vals: Vec<f64> = Vec::with_capacity(N);
+        let mut tag_vals: Vec<ByteArray> = Vec::with_capacity(N);
         rows.push(run_timed(
             "parquet-4096-zstd",
             "rust-parquet-rs-60.3.0",
             "Rust (parquet-rs)",
             raw_pq_bytes,
-            "4096 rows x 3 cols, Zstd+dict, write+3-col agg scan",
+            "4096 rows x 3 cols, Zstd+dict, write+3-col direct ColumnReader scan",
             || {
                 buf.clear();
-                let mut writer = ArrowWriter::try_new(&mut buf, pq_schema.clone(), Some(props.clone()))
-                    .expect("pq writer");
-                writer.write(&pq_batch).expect("pq write");
-                writer.close().expect("pq close");
-                let file_len = buf.len() as u64;
+                {
+                    let mut w = (&mut buf).writer();
+                    let mut writer = ArrowWriter::try_new(&mut w, pq_schema.clone(), Some(props.clone()))
+                        .expect("pq writer");
+                    writer.write(&pq_batch).expect("pq write");
+                    writer.close().expect("pq close");
+                }
+                let frozen: Bytes = std::mem::take(&mut buf).freeze();
+                let file_len = frozen.len() as u64;
 
-                let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&buf))
-                    .expect("pq reader")
-                    .with_batch_size(N)
-                    .build()
-                    .expect("pq build");
+                let reader = SerializedFileReader::new(frozen.clone()).expect("pq reader");
                 let mut id_sum: u64 = 0;
                 let mut score_count: u64 = 0;
                 let mut min_score: f64 = f64::INFINITY;
                 let mut max_score: f64 = f64::NEG_INFINITY;
                 let mut tag_count: u64 = 0;
-                let mut min_tag: Option<String> = None;
-                let mut max_tag: Option<String> = None;
-                for rb_res in reader {
-                    let rb = rb_res.expect("pq batch");
-                    let id_col = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-                    let sc_col = rb.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
-                    let tag_col = rb.column(2).as_any().downcast_ref::<StringArray>().unwrap();
-                    for i in 0..rb.num_rows() {
-                        id_sum = id_sum.wrapping_add(id_col.value(i) as u64);
-                        let sc = sc_col.value(i);
-                        score_count += 1;
-                        if sc < min_score { min_score = sc; }
-                        if sc > max_score { max_score = sc; }
-                        let t = tag_col.value(i);
-                        tag_count += 1;
-                        if min_tag.as_deref().map_or(true, |m| t < m) {
-                            min_tag = Some(t.to_string());
+                let mut min_tag: Option<Vec<u8>> = None;
+                let mut max_tag: Option<Vec<u8>> = None;
+
+                for rg_i in 0..reader.num_row_groups() {
+                    let rg = reader.get_row_group(rg_i).expect("pq rg");
+                    if let ColumnReader::Int64ColumnReader(mut cr) = rg.get_column_reader(0).expect("id col") {
+                        loop {
+                            id_vals.clear();
+                            let (n, _, _) = cr.read_records(N, None, None, &mut id_vals).expect("read id");
+                            if n == 0 { break; }
+                            for &v in &id_vals {
+                                id_sum = id_sum.wrapping_add(v as u64);
+                            }
                         }
-                        if max_tag.as_deref().map_or(true, |m| t > m) {
-                            max_tag = Some(t.to_string());
+                    }
+                    if let ColumnReader::DoubleColumnReader(mut cr) = rg.get_column_reader(1).expect("score col") {
+                        loop {
+                            sc_vals.clear();
+                            let (n, _, _) = cr.read_records(N, None, None, &mut sc_vals).expect("read score");
+                            if n == 0 { break; }
+                            score_count += sc_vals.len() as u64;
+                            for &sc in &sc_vals {
+                                if sc < min_score { min_score = sc; }
+                                if sc > max_score { max_score = sc; }
+                            }
+                        }
+                    }
+                    if let ColumnReader::ByteArrayColumnReader(mut cr) = rg.get_column_reader(2).expect("tag col") {
+                        loop {
+                            tag_vals.clear();
+                            let (n, _, _) = cr.read_records(N, None, None, &mut tag_vals).expect("read tag");
+                            if n == 0 { break; }
+                            tag_count += tag_vals.len() as u64;
+                            for ba in &tag_vals {
+                                let b = ba.data();
+                                if min_tag.as_deref().map_or(true, |m| b < m) {
+                                    min_tag = Some(b.to_vec());
+                                }
+                                if max_tag.as_deref().map_or(true, |m| b > m) {
+                                    max_tag = Some(b.to_vec());
+                                }
+                            }
                         }
                     }
                 }
+                drop(reader);
+                buf = frozen
+                    .try_into_mut()
+                    .expect("parquet bench buffer must retain exclusive ownership for reuse");
+                buf.clear();
                 let ck = id_sum
                     .wrapping_mul(31)
                     .wrapping_add(score_count.wrapping_mul(17))
                     .wrapping_add(((min_score * 4.0) as u64).wrapping_mul(13))
                     .wrapping_add(((max_score * 4.0) as u64).wrapping_mul(11))
                     .wrapping_add(tag_count.wrapping_mul(7))
-                    .wrapping_add((min_tag.map_or(0, |s| s.len()) as u64).wrapping_mul(5))
-                    .wrapping_add(max_tag.map_or(0, |s| s.len()) as u64);
+                    .wrapping_add((min_tag.as_ref().map_or(0, Vec::len) as u64).wrapping_mul(5))
+                    .wrapping_add(max_tag.as_ref().map_or(0, Vec::len) as u64);
                 (file_len, ck)
             },
         ));
@@ -262,26 +295,28 @@ pub fn run_all_benches(analytics_parquet_path: Option<&str>) -> Result<(), Strin
         ));
     }
 
-    // 3. Analytical Parquet pruning + projection: 65,536 rows (8 RGs, 7 pruned via stats)
-    //    WHERE k == 542 SUM(v), using full Parquet footer statistics pruning + ProjectionMask.
+    // 3. Analytical Parquet pruning + direct ColumnReader scan: 65,536 rows (8 RGs, 7 pruned via stats)
+    //    WHERE k == 542 SUM(v), matching Blood's direct column scan without Arrow RecordBatch materialization.
     if let Some(pq_path) = analytics_parquet_path {
         let pq_raw = Bytes::from(
             fs::read(pq_path).map_err(|e| format!("read {pq_path}: {e}"))?,
         );
         let pq_len = pq_raw.len() as u64;
+        let mut k_buf: Vec<i32> = Vec::with_capacity(8192);
+        let mut v_buf: Vec<i64> = Vec::with_capacity(8192);
         rows.push(run_timed(
             "parquet-64k-filter-sum",
             "rust-parquet-rs-60.3.0",
             "Rust (parquet-rs)",
             pq_len,
-            "65536 rows (8 RGs, 7 pruned via stats) + ProjectionMask[k,v] WHERE k=542 SUM(v)",
+            "65536 rows (8 RGs, 7 pruned via stats) direct ColumnReader WHERE k=542 SUM(v)",
             || {
-                let builder = ParquetRecordBatchReaderBuilder::try_new(pq_raw.clone())
-                    .expect("pq analytics reader");
-                let meta = builder.metadata();
-                let mut keep_rgs = Vec::new();
-                for (rg_i, rg) in meta.row_groups().iter().enumerate() {
-                    let keep = match rg.column(0).statistics() {
+                let reader = SerializedFileReader::new(pq_raw.clone()).expect("pq analytics reader");
+                let meta = reader.metadata();
+                let mut count: u64 = 0;
+                let mut sum_v: i64 = 0;
+                for (rg_i, rg_meta) in meta.row_groups().iter().enumerate() {
+                    let keep = match rg_meta.column(0).statistics() {
                         Some(Statistics::Int32(st)) => {
                             if let (Some(&lo), Some(&hi)) = (st.min_opt(), st.max_opt()) {
                                 lo <= 542 && 542 <= hi
@@ -291,27 +326,30 @@ pub fn run_all_benches(analytics_parquet_path: Option<&str>) -> Result<(), Strin
                         }
                         _ => true,
                     };
-                    if keep {
-                        keep_rgs.push(rg_i);
+                    if !keep {
+                        continue;
                     }
-                }
-                let mask = ProjectionMask::roots(builder.parquet_schema(), [0, 1]);
-                let reader = builder
-                    .with_row_groups(keep_rgs)
-                    .with_projection(mask)
-                    .with_batch_size(8192)
-                    .build()
-                    .expect("pq analytics build");
-                let mut count: u64 = 0;
-                let mut sum_v: i64 = 0;
-                for rb_res in reader {
-                    let rb = rb_res.expect("pq analytics batch");
-                    let k_col = rb.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-                    let v_col = rb.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-                    for i in 0..rb.num_rows() {
-                        if k_col.value(i) == 542 {
-                            count += 1;
-                            sum_v = sum_v.wrapping_add(v_col.value(i));
+                    let rg = reader.get_row_group(rg_i).expect("pq analytics rg");
+                    let ColumnReader::Int32ColumnReader(mut k_cr) = rg.get_column_reader(0).expect("k col") else {
+                        panic!("expected Int32 k col");
+                    };
+                    let ColumnReader::Int64ColumnReader(mut v_cr) = rg.get_column_reader(1).expect("v col") else {
+                        panic!("expected Int64 v col");
+                    };
+                    loop {
+                        k_buf.clear();
+                        v_buf.clear();
+                        let (nk, _, _) = k_cr.read_records(8192, None, None, &mut k_buf).expect("read k");
+                        if nk == 0 {
+                            break;
+                        }
+                        let (nv, _, _) = v_cr.read_records(nk, None, None, &mut v_buf).expect("read v");
+                        debug_assert_eq!(nk, nv);
+                        for i in 0..k_buf.len() {
+                            if k_buf[i] == 542 {
+                                count += 1;
+                                sum_v = sum_v.wrapping_add(v_buf[i]);
+                            }
                         }
                     }
                 }
@@ -324,4 +362,39 @@ pub fn run_all_benches(analytics_parquet_path: Option<&str>) -> Result<(), Strin
     let out = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
     println!("{out}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parquet_bench_buffer_reclaims_without_reallocation() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1i64, 2, 3, 4]))],
+        )
+        .unwrap();
+        let props = WriterProperties::builder().build();
+        let mut buf = BytesMut::with_capacity(16384);
+        let initial_ptr = buf.as_ptr();
+        for _ in 0..3 {
+            buf.clear();
+            {
+                let mut w = (&mut buf).writer();
+                let mut writer = ArrowWriter::try_new(&mut w, schema.clone(), Some(props.clone())).unwrap();
+                writer.write(&batch).unwrap();
+                writer.close().unwrap();
+            }
+            let frozen = std::mem::take(&mut buf).freeze();
+            let reader = SerializedFileReader::new(frozen.clone()).unwrap();
+            assert_eq!(reader.num_row_groups(), 1);
+            drop(reader);
+            buf = frozen
+                .try_into_mut()
+                .expect("exclusive ownership must allow zero-copy BytesMut reclamation");
+            assert_eq!(buf.as_ptr(), initial_ptr);
+        }
+    }
 }

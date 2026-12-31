@@ -176,14 +176,25 @@ fn handle_line(line: &str) -> Resp {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(|s| s.as_str()) == Some("--bench") {
+    let flag = args.get(1).map(|s| s.as_str());
+    if flag == Some("--help") || flag == Some("-h") {
+        println!("compress-rs: C/Rust compression & serde_json differential oracle and benchmark");
+        println!("usage: compress-rs [--bench|--bench-single|--bench-par8 <payload-64k.bin> <payload-8k.json>]");
+        return;
+    }
+    if matches!(flag, Some("--bench" | "--bench-single" | "--bench-par8")) {
+        let mode = match flag {
+            Some("--bench-single") => "single",
+            Some("--bench-par8") => "par8",
+            _ => "all",
+        };
         let p64 = args.get(2).map(|s| s.as_str()).unwrap_or("");
         let j8 = args.get(3).map(|s| s.as_str()).unwrap_or("");
         if p64.is_empty() || j8.is_empty() {
-            eprintln!("usage: compress-rs --bench <payload-64k.bin> <payload-8k.json>");
+            eprintln!("usage: compress-rs --bench|--bench-single|--bench-par8 <payload-64k.bin> <payload-8k.json>");
             std::process::exit(2);
         }
-        if let Err(e) = bench::run_all_benches(p64, j8) {
+        if let Err(e) = bench::run_all_benches(p64, j8, mode) {
             eprintln!("bench error: {e}");
             std::process::exit(2);
         }

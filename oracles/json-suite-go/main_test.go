@@ -72,3 +72,27 @@ func TestJSONTestSuiteProductionBatchAgainstGoStdlib(t *testing.T) {
 		t.Fatalf("expected i_ clean reject to pass, got %+v", s)
 	}
 }
+
+func TestGoJsonChecksumIndependentVectors(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want uint64
+	}{
+		{"1", 8},
+		{"1.0", 8},
+		{"-5", 2},
+		{"-5.0", 2},
+		{"-0.5", 9},
+		{"1.5", 17},
+		{`{"a":[1,1.0,-5,-5.0,-0.5,1.5]}`, 208},
+	}
+	for _, tc := range cases {
+		var v any
+		if err := json.Unmarshal([]byte(tc.raw), &v); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.raw, err)
+		}
+		if got := goJsonChecksum(v); got != tc.want {
+			t.Fatalf("goJsonChecksum(%s) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}

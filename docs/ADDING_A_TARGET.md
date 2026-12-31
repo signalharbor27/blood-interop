@@ -20,7 +20,7 @@
    {
        let t = BenchTimer.start("my-workload", "blood-pkg-my", raw.len(), "notes", 500_000u64)
        while t.step() {
-           // run workload with reusable scratch buffers
+           // run workload; call t.fail() on error so checksum parity fails closed
            t.record(out_bytes, checksum)
        }
        t.finish()

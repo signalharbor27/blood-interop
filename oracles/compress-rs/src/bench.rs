@@ -1,6 +1,4 @@
-use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
@@ -176,11 +174,23 @@ fn json_value_checksum(v: &serde_json::Value) -> u64 {
         serde_json::Value::Null => 1,
         serde_json::Value::Bool(b) => if *b { 3 } else { 2 },
         serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                (i as u64).wrapping_add(7)
-            } else {
-                11
+            if let Some(f) = n.as_f64() {
+                if !f.is_nan()
+                    && !f.is_infinite()
+                    && f.trunc() == f
+                    && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f)
+                {
+                    return (f as i64 as u64).wrapping_add(7);
+                }
+                let scaled = (f * 4.0).trunc();
+                if !scaled.is_nan()
+                    && !scaled.is_infinite()
+                    && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&scaled)
+                {
+                    return (scaled as i64 as u64).wrapping_add(11);
+                }
             }
+            11
         }
         serde_json::Value::String(s) => (s.len() as u64).wrapping_mul(31).wrapping_add(13),
         serde_json::Value::Array(arr) => {
@@ -201,12 +211,15 @@ fn json_value_checksum(v: &serde_json::Value) -> u64 {
     }
 }
 
-pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(), String> {
+pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str, mode: &str) -> Result<(), String> {
+    let run_single = mode == "all" || mode == "single";
+    let run_par8 = mode == "all" || mode == "par8";
     let data = fs::read(payload_64k_path).map_err(|e| format!("read {payload_64k_path}: {e}"))?;
     let json_bytes = fs::read(json_8k_path).map_err(|e| format!("read {json_8k_path}: {e}"))?;
     let in_ck = fnv1a64(&data);
     let mut rows = Vec::new();
 
+    if run_single {
     // 1. C libzstd level 1 & level 3 (reusable Compressor + Decompressor, checksum ON)
     for lvl in [1i32, 3i32] {
         let mut comp = zstd::bulk::Compressor::new(lvl).map_err(|e| e.to_string())?;
@@ -325,8 +338,11 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
         }
     }
 
-    // 3. Rust flate2 gzip level 6 (matching Blood default level 6; miniz_oxide backend)
+    // 3. Rust flate2 gzip level 6 (matching Blood default level 6; miniz_oxide backend,
+    //    reusable Compress + Decompress state with RFC 1952 header/CRC32/ISIZE framing).
     {
+        let mut comp = Compress::new(Compression::new(6), false);
+        let mut decomp = Decompress::new(false);
         let mut cbuf = Vec::with_capacity(data.len() + 1024);
         let mut dbuf = Vec::with_capacity(data.len() + 1024);
         rows.push(run_timed(
@@ -334,21 +350,42 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
             "rust-flate2-1.2.0",
             "Rust (flate2/miniz_oxide)",
             data.len() as u64,
-            "level=6 (miniz_oxide backend, matches Blood default)",
+            "level=6 (miniz_oxide backend, reusable Compress+Decompress state)",
             || {
                 cbuf.clear();
                 dbuf.clear();
-                let mut enc = GzEncoder::new(&mut cbuf, Compression::new(6));
-                enc.write_all(&data).expect("gz write");
-                enc.finish().expect("gz finish");
-                let mut dec = MultiGzDecoder::new(&cbuf[..]);
-                dec.read_to_end(&mut dbuf).expect("gz read");
+                comp.reset();
+                // RFC 1952 minimal 10-byte gzip header.
+                cbuf.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+                let mut crc = Crc::new();
+                crc.update(&data);
+                let status = comp
+                    .compress_vec(&data, &mut cbuf, FlushCompress::Finish)
+                    .expect("gz compress");
+                assert_eq!(status, flate2::Status::StreamEnd);
+                cbuf.extend_from_slice(&crc.sum().to_le_bytes());
+                cbuf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+
+                // Verify RFC 1952 header + inflate + CRC32 + ISIZE.
+                assert!(cbuf.len() >= 18 && cbuf[0] == 0x1f && cbuf[1] == 0x8b && cbuf[2] == 0x08);
+                let body = &cbuf[10..cbuf.len() - 8];
+                decomp.reset(false);
+                let dstatus = decomp
+                    .decompress_vec(body, &mut dbuf, FlushDecompress::Finish)
+                    .expect("gz decompress");
+                assert_eq!(dstatus, flate2::Status::StreamEnd);
+                let mut dcrc = Crc::new();
+                dcrc.update(&dbuf);
+                let want_crc = u32::from_le_bytes(cbuf[cbuf.len() - 8..cbuf.len() - 4].try_into().unwrap());
+                let want_len = u32::from_le_bytes(cbuf[cbuf.len() - 4..].try_into().unwrap());
+                assert_eq!(dcrc.sum(), want_crc);
+                assert_eq!(dbuf.len() as u32, want_len);
                 (cbuf.len() as u64, fnv1a64(&dbuf))
             },
         ));
     }
 
-    // 4. C liblzma xz level 1 (CRC64 default)
+    // 4. C liblzma xz level 1 (CRC64 default; fresh encoder/decoder per iter, matching Blood xz.compress)
     {
         let mut cbuf = Vec::with_capacity(data.len() + 1024);
         let mut dbuf = Vec::with_capacity(data.len() + 1024);
@@ -357,7 +394,7 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
             "c-liblzma-xz2",
             "C (liblzma)",
             data.len() as u64,
-            "level=1, check=crc64",
+            "level=1, check=crc64 (fresh stream per iter)",
             || {
                 cbuf.clear();
                 dbuf.clear();
@@ -384,7 +421,7 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
         "rust-serde_json-1.0",
         "Rust (serde_json)",
         json_bytes.len() as u64,
-        "DOM Value parse + structural checksum",
+        "DOM Value parse + structural checksum (eager float)",
         || {
             let v: serde_json::Value = serde_json::from_slice(&json_bytes).expect("json");
             (json_bytes.len() as u64, json_value_checksum(&v))
@@ -403,6 +440,13 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
             (json_bytes.len() as u64, typed_json_checksum(&cfg))
         },
     ));
+    } // end run_single
+
+    if run_par8 {
+    // Validate the JSON fixture upfront before spawning Barrier workers so malformed input
+    // returns Err cleanly instead of panicking inside a worker and deadlocking the Barrier.
+    let _: BenchConfig = serde_json::from_slice(&json_bytes)
+        .map_err(|e| format!("invalid typed JSON fixture {json_8k_path}: {e}"))?;
 
     // 7. 8-core parallel typed JSON decode (persistent 8-thread Barrier pool x 16 docs = 128/batch)
     {
@@ -528,8 +572,31 @@ pub fn run_all_benches(payload_64k_path: &str, json_8k_path: &str) -> Result<(),
             w.join().unwrap();
         }
     }
+    } // end run_par8
 
     let out = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
     println!("{out}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_value_checksum_matches_independent_vectors() {
+        let cases: &[(&str, u64)] = &[
+            ("1", 8),
+            ("1.0", 8),
+            ("-5", 2),
+            ("-5.0", 2),
+            ("-0.5", 9),
+            ("1.5", 17),
+            (r#"{"a":[1,1.0,-5,-5.0,-0.5,1.5]}"#, 208),
+        ];
+        for &(raw, expected) in cases {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(json_value_checksum(&v), expected, "input={raw}");
+        }
+    }
 }

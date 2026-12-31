@@ -279,13 +279,62 @@ func TestOracleSelfVerification(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runClientSuiteAgainst: %v", err)
 		}
-		if len(out.Cases) != 14 {
-			t.Fatalf("expected 14 cases, got %d", len(out.Cases))
+		if len(out.Cases) != 15 {
+			t.Fatalf("expected 15 cases, got %d", len(out.Cases))
 		}
 		for _, c := range out.Cases {
 			if c.Outcome != "pass" {
 				t.Fatalf("self-client case %s failed: %s (%s)", c.ID, c.Outcome, c.Detail)
 			}
+		}
+	})
+
+	t.Run("bench_server_typed_codec_roundtrip", func(t *testing.T) {
+		blis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		bsrv := newBenchServer()
+		go func() { _ = bsrv.Serve(blis) }()
+		defer func() {
+			bsrv.Stop()
+			_ = blis.Close()
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		// Standard dynamicpb client -> custom-codec newBenchServer().
+		stdClientToBench := dialStockProtoClient(t, blis.Addr().String())
+		dynReq := newMsg("EchoRequest")
+		setField(dynReq, "payload", protoreflect.ValueOfBytes([]byte("bench-typed-payload")))
+		setField(dynReq, "seq", protoreflect.ValueOfUint32(42))
+		dynResp := newMsg("EchoResponse")
+		if err := stdClientToBench.Invoke(ctx, "/interop.v1.InteropService/Unary", dynReq, dynResp); err != nil {
+			t.Fatalf("dynamicpb client -> newBenchServer failed: %v", err)
+		}
+		if !bytes.Equal(getField(dynResp, "payload").Bytes(), []byte("bench-typed-payload")) || getField(dynResp, "seq").Uint() != 42 {
+			t.Fatalf("dynamicpb client -> newBenchServer mismatch: payload=%q seq=%d", getField(dynResp, "payload").Bytes(), getField(dynResp, "seq").Uint())
+		}
+
+		// Custom benchProtoCodec client -> standard dynamicpb newOracleServer at addr.
+		benchClientToOracle, err := grpc.NewClient(
+			addr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDefaultCallOptions(grpc.ForceCodec(benchProtoCodec{})),
+		)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = benchClientToOracle.Close() }()
+
+		req := benchEchoReq{Payload: []byte("bench-client-to-oracle"), Seq: 99}
+		var resp benchEchoResp
+		if err := benchClientToOracle.Invoke(ctx, "/interop.v1.InteropService/Unary", &req, &resp); err != nil {
+			t.Fatalf("benchProtoCodec client -> newOracleServer failed: %v", err)
+		}
+		if !bytes.Equal(resp.Payload, req.Payload) || resp.Seq != 99 {
+			t.Fatalf("benchProtoCodec client -> newOracleServer mismatch: payload=%q seq=%d", resp.Payload, resp.Seq)
 		}
 	})
 }

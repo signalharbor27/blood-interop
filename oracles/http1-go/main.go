@@ -133,6 +133,8 @@ func runHTTP1BenchClient(target, engine, lang, note string) error {
 	if err != nil {
 		return err
 	}
+	// Timed from the client process, so this VmHWM does not measure the server under test.
+	row.RssKiB = 0
 	return benchutil.EmitJSON([]benchutil.Row{row})
 }
 
@@ -170,49 +172,50 @@ type framingCase struct {
 	Wire                string
 	StrictRFC9112Reject bool // RFC 9112 §6.3/§2.2 allows strict 400 even when Go/hyper accept
 	MustRejectRFC9112   bool // RFC 9112 §3.2 MUST respond 400 regardless of oracle disagreement
+	AllowedRejectStatus int  // optional RFC-specific 5xx rejection (e.g. 501 or 505)
 }
 
 func framingCorpus() []framingCase {
 	return []framingCase{
-		{"valid-get", "GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false},
-		{"valid-post-cl", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", false, false},
-		{"valid-post-chunked", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"valid-chunk-ext", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n0;last=yes\r\n\r\n", false, false},
-		{"valid-chunk-upper-hex", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n", false, false},
-		{"valid-chunk-zero-pad", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0005\r\nhello\r\n0000\r\n\r\n", false, false},
+		{"valid-get", "GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false, 0},
+		{"valid-post-cl", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", false, false, 0},
+		{"valid-post-chunked", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false, 0},
+		{"valid-chunk-ext", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n0;last=yes\r\n\r\n", false, false, 0},
+		{"valid-chunk-upper-hex", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n", false, false, 0},
+		{"valid-chunk-zero-pad", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0005\r\nhello\r\n0000\r\n\r\n", false, false, 0},
 		// RFC 9112 §6.3 explicitly permits rejecting CL+TE with 400 to prevent request smuggling.
-		{"smuggle-cl-te", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", true, false},
-		{"smuggle-te-cl", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", true, false},
-		{"smuggle-dup-cl-diff", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello!", false, false},
-		{"smuggle-dup-cl-same", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", false, false},
-		{"smuggle-cl-comma", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5, 5\r\nConnection: close\r\n\r\nhello", false, false},
-		{"smuggle-cl-plus", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello", false, false},
-		{"smuggle-cl-minus", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\nConnection: close\r\n\r\nhello", false, false},
-		{"smuggle-cl-hex", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0x5\r\nConnection: close\r\n\r\nhello", false, false},
-		{"smuggle-cl-overflow", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999999999999999\r\nConnection: close\r\n\r\n", false, false},
-		{"smuggle-cl-leading-space", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length : 5\r\nConnection: close\r\n\r\nhello", false, false},
-		{"smuggle-space-before-colon", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Test : 1\r\nConnection: close\r\n\r\n", false, false},
-		{"smuggle-obs-fold-space", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Test: a\r\n b\r\nConnection: close\r\n\r\n", false, false},
-		{"smuggle-obs-fold-tab", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Test: a\r\n\tb\r\nConnection: close\r\n\r\n", false, false},
+		{"smuggle-cl-te", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", true, false, 0},
+		{"smuggle-te-cl", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", true, false, 0},
+		{"smuggle-dup-cl-diff", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello!", false, false, 0},
+		{"smuggle-dup-cl-same", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", false, false, 0},
+		{"smuggle-cl-comma", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5, 5\r\nConnection: close\r\n\r\nhello", false, false, 0},
+		{"smuggle-cl-plus", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello", false, false, 0},
+		{"smuggle-cl-minus", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\nConnection: close\r\n\r\nhello", false, false, 0},
+		{"smuggle-cl-hex", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0x5\r\nConnection: close\r\n\r\nhello", false, false, 0},
+		{"smuggle-cl-overflow", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999999999999999\r\nConnection: close\r\n\r\n", false, false, 0},
+		{"smuggle-cl-leading-space", "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length : 5\r\nConnection: close\r\n\r\nhello", false, false, 0},
+		{"smuggle-space-before-colon", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Test : 1\r\nConnection: close\r\n\r\n", false, false, 0},
+		{"smuggle-obs-fold-space", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Test: a\r\n b\r\nConnection: close\r\n\r\n", false, false, 0},
+		{"smuggle-obs-fold-tab", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Test: a\r\n\tb\r\nConnection: close\r\n\r\n", false, false, 0},
 		// RFC 9112 §2.2 requires CRLF; accepting bare LF is only optional leniency.
-		{"smuggle-bare-lf-reqline", "GET /echo HTTP/1.1\nHost: localhost\r\nConnection: close\r\n\r\n", true, false},
-		{"smuggle-bare-lf-header", "GET /echo HTTP/1.1\r\nHost: localhost\nConnection: close\r\n\r\n", true, false},
-		{"smuggle-bare-cr-header", "GET /echo HTTP/1.1\r\nHost: localhost\rX-Bad: 1\r\nConnection: close\r\n\r\n", false, false},
-		{"smuggle-nul-in-header", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Nul: a\x00b\r\nConnection: close\r\n\r\n", false, false},
+		{"smuggle-bare-lf-reqline", "GET /echo HTTP/1.1\nHost: localhost\r\nConnection: close\r\n\r\n", true, false, 0},
+		{"smuggle-bare-lf-header", "GET /echo HTTP/1.1\r\nHost: localhost\nConnection: close\r\n\r\n", true, false, 0},
+		{"smuggle-bare-cr-header", "GET /echo HTTP/1.1\r\nHost: localhost\rX-Bad: 1\r\nConnection: close\r\n\r\n", false, false, 0},
+		{"smuggle-nul-in-header", "GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Nul: a\x00b\r\nConnection: close\r\n\r\n", false, false, 0},
 		// RFC 9112 §3.2: HTTP/1.1 server MUST respond 400 to missing or duplicate Host header.
-		{"smuggle-missing-host-11", "GET /echo HTTP/1.1\r\nConnection: close\r\n\r\n", false, true},
-		{"smuggle-dup-host", "GET /echo HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\nConnection: close\r\n\r\n", false, true},
-		{"smuggle-double-space-reqline", "GET  /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false},
-		{"smuggle-tab-in-reqline", "GET\t/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false},
-		{"smuggle-te-chunked-chunked", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"smuggle-te-unknown", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: bogus\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"smuggle-te-chunked-identity", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, identity\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"smuggle-te-obs-space", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"smuggle-chunk-bare-lf", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\nhello\n0\n\n", false, false},
-		{"smuggle-chunk-neg-size", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n-5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"smuggle-chunk-plus-size", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n+5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"smuggle-chunk-space-before-size", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n 5\r\nhello\r\n0\r\n\r\n", false, false},
-		{"smuggle-bad-version", "GET /echo HTTP/1.9\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false},
+		{"smuggle-missing-host-11", "GET /echo HTTP/1.1\r\nConnection: close\r\n\r\n", false, true, 0},
+		{"smuggle-dup-host", "GET /echo HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\nConnection: close\r\n\r\n", false, true, 0},
+		{"smuggle-double-space-reqline", "GET  /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false, 0},
+		{"smuggle-tab-in-reqline", "GET\t/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false, 0},
+		{"smuggle-te-chunked-chunked", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false, 0},
+		{"smuggle-te-unknown", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: bogus\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false, http.StatusNotImplemented},
+		{"smuggle-te-chunked-identity", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, identity\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false, 0},
+		{"smuggle-te-obs-space", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false, false, 0},
+		{"smuggle-chunk-bare-lf", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\nhello\n0\n\n", false, false, 0},
+		{"smuggle-chunk-neg-size", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n-5\r\nhello\r\n0\r\n\r\n", false, false, 0},
+		{"smuggle-chunk-plus-size", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n+5\r\nhello\r\n0\r\n\r\n", false, false, 0},
+		{"smuggle-chunk-space-before-size", "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n 5\r\nhello\r\n0\r\n\r\n", false, false, 0},
+		{"smuggle-bad-version", "GET /echo HTTP/1.9\r\nHost: localhost\r\nConnection: close\r\n\r\n", false, false, http.StatusHTTPVersionNotSupported},
 	}
 }
 
@@ -226,6 +229,13 @@ type diffCaseOut struct {
 type diffPayloadOut struct {
 	OracleVersion string        `json:"oracle_version"`
 	Cases         []diffCaseOut `json:"cases"`
+}
+
+func isValidRejectionStatus(tc framingCase, status int) bool {
+	if status >= 400 && status < 500 && status != 404 {
+		return true
+	}
+	return tc.AllowedRejectStatus != 0 && status == tc.AllowedRejectStatus
 }
 
 func classifyFramingCase(tc framingCase, b, g, r framingObs, ref string) diffCaseOut {
@@ -246,6 +256,14 @@ func classifyFramingCase(tc framingCase, b, g, r framingObs, ref string) diffCas
 			OracleRef: ref,
 		}
 	}
+	if b.Status >= 500 && (tc.AllowedRejectStatus == 0 || b.Status != tc.AllowedRejectStatus) {
+		return diffCaseOut{
+			ID:        id,
+			Outcome:   "divergence",
+			Detail:    fmt.Sprintf("Blood returned server error %d instead of 200 or 4xx: go=(st=%d) hyper=(st=%d)", b.Status, g.Status, r.Status),
+			OracleRef: ref,
+		}
+	}
 	if tc.MustRejectRFC9112 {
 		if !b.Accepted && b.Status == 400 {
 			return diffCaseOut{
@@ -262,28 +280,47 @@ func classifyFramingCase(tc framingCase, b, g, r framingObs, ref string) diffCas
 			OracleRef: ref,
 		}
 	}
-	oraclesAgree := g.Accepted == r.Accepted && (!g.Accepted || g.Body == r.Body)
-	if !oraclesAgree {
-		return diffCaseOut{
-			ID:        id,
-			Outcome:   "spec-ambiguous",
-			Detail:    fmt.Sprintf("oracles disagree: blood=(ok=%v st=%d body=%q) go=(ok=%v st=%d body=%q) hyper=(ok=%v st=%d body=%q)", b.Accepted, b.Status, b.Body, g.Accepted, g.Status, g.Body, r.Accepted, r.Status, r.Body),
-			OracleRef: ref,
-		}
-	}
-	if b.Accepted == g.Accepted && (!b.Accepted || b.Body == g.Body) {
-		detail := fmt.Sprintf("all 3 rejected (blood=%d go=%d hyper=%d)", b.Status, g.Status, r.Status)
-		if b.Accepted {
-			detail = fmt.Sprintf("all 3 accepted identically (%s)", b.Body)
-		}
-		return diffCaseOut{ID: id, Outcome: "pass", Detail: detail, OracleRef: ref}
-	}
-	if tc.StrictRFC9112Reject && !b.Accepted && b.Status == 400 && g.Accepted && r.Accepted {
+	if tc.StrictRFC9112Reject && !b.Accepted && b.Status == 400 && (g.Accepted || r.Accepted) {
 		return diffCaseOut{
 			ID:        id,
 			Outcome:   "pass",
-			Detail:    fmt.Sprintf("Blood strictly rejected RFC 9112 smuggling vector (400) while Go/hyper accepted (go=%d hyper=%d)", g.Status, r.Status),
+			Detail:    fmt.Sprintf("Blood strictly rejected RFC 9112 smuggling vector (400; go=%d hyper=%d)", g.Status, r.Status),
 			OracleRef: ref,
+		}
+	}
+	oraclesAgree := g.Accepted == r.Accepted && (!g.Accepted || g.Body == r.Body)
+	if !oraclesAgree {
+		matchesGo := b.Accepted == g.Accepted && ((!b.Accepted && isValidRejectionStatus(tc, b.Status)) || (b.Accepted && b.Body == g.Body))
+		matchesHyper := b.Accepted == r.Accepted && ((!b.Accepted && isValidRejectionStatus(tc, b.Status)) || (b.Accepted && b.Body == r.Body))
+		if !matchesGo && !matchesHyper {
+			return diffCaseOut{
+				ID:        id,
+				Outcome:   "divergence",
+				Detail:    fmt.Sprintf("Blood matched NEITHER oracle: blood=(ok=%v st=%d body=%q) go=(ok=%v st=%d body=%q) hyper=(ok=%v st=%d body=%q)", b.Accepted, b.Status, b.Body, g.Accepted, g.Status, g.Body, r.Accepted, r.Status, r.Body),
+				OracleRef: ref,
+			}
+		}
+		return diffCaseOut{
+			ID:        id,
+			Outcome:   "spec-ambiguous",
+			Detail:    fmt.Sprintf("oracles disagree (Blood matches one): blood=(ok=%v st=%d body=%q) go=(ok=%v st=%d body=%q) hyper=(ok=%v st=%d body=%q)", b.Accepted, b.Status, b.Body, g.Accepted, g.Status, g.Body, r.Accepted, r.Status, r.Body),
+			OracleRef: ref,
+		}
+	}
+	if b.Accepted == g.Accepted {
+		if b.Accepted {
+			if b.Body == g.Body {
+				return diffCaseOut{ID: id, Outcome: "pass", Detail: fmt.Sprintf("all 3 accepted identically (%s)", b.Body), OracleRef: ref}
+			}
+		} else if isValidRejectionStatus(tc, b.Status) {
+			return diffCaseOut{ID: id, Outcome: "pass", Detail: fmt.Sprintf("all 3 rejected (blood=%d go=%d hyper=%d)", b.Status, g.Status, r.Status), OracleRef: ref}
+		} else {
+			return diffCaseOut{
+				ID:        id,
+				Outcome:   "divergence",
+				Detail:    fmt.Sprintf("Blood rejected with non-protocol status %d (expected 4xx excluding 404; go=%d hyper=%d)", b.Status, g.Status, r.Status),
+				OracleRef: ref,
+			}
 		}
 	}
 	return diffCaseOut{

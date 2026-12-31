@@ -68,4 +68,51 @@ func TestHTTP1OracleServeAndFramingSelfCheck(t *testing.T) {
 	if got := classifyFramingCase(mustCase, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: true, Status: 200}, "ref"); got.Outcome != "pass" {
 		t.Fatalf("expected Blood rejecting missing-host-11 with 400 to pass, got %+v", got)
 	}
+
+	// Non-protocol 500 or 404 from Blood must never pass as a framing rejection, nor waive on oracle disagreement.
+	genCase := framingCase{ID: "smuggle-cl-comma"}
+	if got := classifyFramingCase(genCase, framingObs{Accepted: false, Status: 500}, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: false, Status: 400}, "ref"); got.Outcome != "divergence" {
+		t.Fatalf("expected Blood 500 to diverge on rejection case, got %+v", got)
+	}
+	if got := classifyFramingCase(genCase, framingObs{Accepted: false, Status: 404}, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: false, Status: 400}, "ref"); got.Outcome != "divergence" {
+		t.Fatalf("expected Blood 404 to diverge on rejection case, got %+v", got)
+	}
+	if got := classifyFramingCase(genCase, framingObs{Accepted: false, Status: 501}, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: false, Status: 400}, "ref"); got.Outcome != "divergence" {
+		t.Fatalf("expected Blood 501 to diverge on non-TE rejection case, got %+v", got)
+	}
+	if got := classifyFramingCase(genCase, framingObs{Accepted: false, Status: 505}, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: false, Status: 400}, "ref"); got.Outcome != "divergence" {
+		t.Fatalf("expected Blood 505 to diverge on non-version rejection case, got %+v", got)
+	}
+	if got := classifyFramingCase(genCase, framingObs{Accepted: false, Status: 501}, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: true, Status: 200, Body: "ok"}, "ref"); got.Outcome != "divergence" {
+		t.Fatalf("expected Blood 501 to diverge even when oracles disagree on non-TE case, got %+v", got)
+	}
+	if got := classifyFramingCase(genCase, framingObs{Accepted: true, Status: 200, Body: "wrong"}, framingObs{Accepted: true, Status: 200, Body: "a"}, framingObs{Accepted: false, Status: 400}, "ref"); got.Outcome != "divergence" {
+		t.Fatalf("expected Blood matching neither Go nor hyper to diverge, got %+v", got)
+	}
+	strictCase := framingCase{ID: "smuggle-cl-te", StrictRFC9112Reject: true}
+	if got := classifyFramingCase(strictCase, framingObs{Accepted: false, Status: 400}, framingObs{Accepted: true, Status: 200, Body: "ok"}, framingObs{Accepted: false, Status: 400}, "ref"); got.Outcome != "pass" {
+		t.Fatalf("expected Blood 400 on StrictRFC9112Reject to pass even when Go & hyper disagree, got %+v", got)
+	}
+
+	// Protocol-specific 501/505 allowances in framingCorpus() must be scoped strictly to their justifying cases.
+	reject400 := framingObs{Accepted: false, Status: 400}
+	for _, tc := range framingCorpus() {
+		got501 := classifyFramingCase(tc, framingObs{Accepted: false, Status: 501}, reject400, reject400, "ref")
+		if tc.ID == "smuggle-te-unknown" {
+			if got501.Outcome != "pass" {
+				t.Fatalf("expected %s to accept Blood 501, got %+v", tc.ID, got501)
+			}
+		} else if got501.Outcome != "divergence" {
+			t.Fatalf("expected %s to reject Blood 501 as divergence, got %+v", tc.ID, got501)
+		}
+
+		got505 := classifyFramingCase(tc, framingObs{Accepted: false, Status: 505}, reject400, reject400, "ref")
+		if tc.ID == "smuggle-bad-version" {
+			if got505.Outcome != "pass" {
+				t.Fatalf("expected %s to accept Blood 505, got %+v", tc.ID, got505)
+			}
+		} else if got505.Outcome != "divergence" {
+			t.Fatalf("expected %s to reject Blood 505 as divergence, got %+v", tc.ID, got505)
+		}
+	}
 }

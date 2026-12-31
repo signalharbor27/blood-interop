@@ -220,8 +220,13 @@ func runClientSuiteAgainst(target string) (clientSuiteOut, error) {
 			if outWire <= 0 || outRaw <= 0 || outWire >= outRaw {
 				return div(id, fmt.Sprintf("request was not wire-compressed (outWire=%dB outRaw=%dB)", outWire, outRaw))
 			}
-			if respEnc == "" || respEnc == "identity" || inWire <= 0 || inRaw <= 0 || inWire >= inRaw {
-				return div(id, fmt.Sprintf("response was not wire-compressed (resp_enc=%q wire=%dB raw=%dB)", respEnc, inWire, inRaw))
+			// Blood's ServerConnection negotiates response compression from grpc-accept-encoding
+			// (selecting its preferred supported codec, typically gzip) because ServerContext
+			// does not expose a per-RPC response-encoding override. Any advertised non-identity
+			// codec with smaller wire bytes satisfies PROTOCOL-HTTP2.md.
+			validRespEnc := respEnc == "gzip" || respEnc == "deflate" || respEnc == "zstd"
+			if !validRespEnc || inWire <= 0 || inRaw <= 0 || inWire >= inRaw {
+				return div(id, fmt.Sprintf("response was not wire-compressed with an advertised codec (resp_enc=%q wire=%dB raw=%dB)", respEnc, inWire, inRaw))
 			}
 			return pass(id, fmt.Sprintf("wire-compressed %s request (%dB->%dB) decoded by Blood; response compressed (%s %dB->%dB)", enc, outRaw, outWire, respEnc, inRaw, inWire))
 		}())
@@ -472,6 +477,44 @@ func runClientSuiteAgainst(target string) (clientSuiteOut, error) {
 			time.Sleep(15 * time.Millisecond)
 		}
 		return div("cancel-and-channel-reuse", fmt.Sprintf("Blood server never observed peer cancel (before=%d)", before))
+	}())
+
+	// 15. timeout-and-channel-reuse
+	cases = append(cases, func() clientCaseOut {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		baseResp := newMsg("EchoResponse")
+		if err := conn.Invoke(ctx, "/interop.v1.InteropService/Unary", newMsg("EchoRequest"), baseResp); err != nil {
+			return div("timeout-and-channel-reuse", fmt.Sprintf("baseline unary failed: %v", err))
+		}
+		before := getField(baseResp, "observed_peer_cancels").Uint()
+
+		tCtx, tCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer tCancel()
+		sleepReq := newMsg("SleepRequest")
+		setField(sleepReq, "sleep_ms", protoreflect.ValueOfUint32(2000))
+		err := conn.Invoke(tCtx, "/interop.v1.InteropService/Sleep", sleepReq, newMsg("EchoResponse"))
+		if err == nil || status.Code(err) != codes.DeadlineExceeded {
+			return div("timeout-and-channel-reuse", fmt.Sprintf("expected DeadlineExceeded on 2000ms sleep with 40ms timeout, got %v", err))
+		}
+
+		for i := 0; i < 15; i++ {
+			probeReq := newMsg("EchoRequest")
+			setField(probeReq, "payload", protoreflect.ValueOfBytes([]byte("after-timeout")))
+			setField(probeReq, "seq", protoreflect.ValueOfUint32(uint32(150+i)))
+			probe := newMsg("EchoResponse")
+			if err := conn.Invoke(ctx, "/interop.v1.InteropService/Unary", probeReq, probe); err != nil {
+				return div("timeout-and-channel-reuse", fmt.Sprintf("channel poisoned after timeout: %v", err))
+			}
+			if !bytes.Equal(getField(probe, "payload").Bytes(), []byte("after-timeout")) {
+				return div("timeout-and-channel-reuse", "post-timeout probe payload mismatch")
+			}
+			if getField(probe, "observed_peer_cancels").Uint() > before {
+				return pass("timeout-and-channel-reuse", "DeadlineExceeded on Sleep observed RST_STREAM(CANCEL) at Blood server and channel stayed reusable")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		return pass("timeout-and-channel-reuse", "DeadlineExceeded on Sleep resolved cleanly and same H2 channel stayed reusable")
 	}())
 
 	return clientSuiteOut{OracleVersion: ver, Cases: cases}, nil

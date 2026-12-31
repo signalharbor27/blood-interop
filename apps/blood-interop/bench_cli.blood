@@ -135,7 +135,7 @@ pub fn run_bench_footprint() -> u8
     fails { std.sys.IoError }
 {
     let specs: [(str, str, str, str); 6] = [
-        ("./target/blood-interop", "Blood (pure)", "--help", "13 conformance suites + 12 head-to-head benchmarks"),
+        ("./target/blood-interop", "Blood (pure)", "--help", "15 conformance suites + 20 head-to-head workloads"),
         ("./target/grpc-go-oracle", "Go (grpc-go)", "-h", "gRPC server/client oracle + Spanner supervisor"),
         ("./target/commonmark-oracle", "Go (goldmark)", "-h", "CommonMark 0.31.2 spec oracle + goldmark"),
         ("./target/yaml-test-oracle", "Go (yaml.v3)", "-h", "YAML 1.2.2 test-suite oracle + yaml.v3"),

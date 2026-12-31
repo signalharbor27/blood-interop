@@ -17,6 +17,7 @@ pub struct BenchRow {
     pub cv_pct_x10: u64,
     pub rss_kib: u64,
     pub note: str,
+    pub ok: bool = true,
 }
 
 @derive(std.Json)
@@ -95,6 +96,8 @@ pub struct BenchTimer {
     priv samples: Vec<u64>,
     pub last_out: u64,
     pub last_ck: u64,
+    priv has_ck: bool,
+    priv failed: bool,
 }
 
 pub fn BenchTimer.start(
@@ -121,13 +124,24 @@ pub fn BenchTimer.start(
         samples: Vec.with_capacity(BENCH_SAMPLES),
         last_out: 0u64,
         last_ck: 0u64,
+        has_ck: false,
+        failed: false,
     }
 }
 
 @inline
 pub fn BenchTimer.record(mut t: BenchTimer, out_bytes: u64, checksum: u64) {
+    if t.has_ck && checksum != t.last_ck {
+        t.failed = true
+    }
     t.last_out = out_bytes
     t.last_ck = checksum
+    t.has_ck = true
+}
+
+@inline
+pub fn BenchTimer.fail(mut t: BenchTimer) {
+    t.failed = true
 }
 
 @inline
@@ -178,13 +192,14 @@ pub fn BenchTimer.finish(move t: BenchTimer) -> BenchRow
     needs { std.sys.Fs }
 {
     let s = summarize_samples(t.samples.view_of())
+    let row_ok: bool = !t.failed && t.has_ck
     BenchRow {
         workload: t.workload,
         engine: t.engine,
         lang: "Blood (pure)",
         input_bytes: t.input_bytes,
         output_bytes: t.last_out,
-        checksum: t.last_ck,
+        checksum: if row_ok { t.last_ck } else { 0u64 },
         samples: t.samples.len(),
         iters_per_sample: t.iters,
         median_ns: s.median_ns,
@@ -192,6 +207,7 @@ pub fn BenchTimer.finish(move t: BenchTimer) -> BenchRow
         cv_pct_x10: s.cv_pct_x10,
         rss_kib: read_vm_hwm_kib(),
         note: t.note,
+        ok: row_ok,
     }
 }
 
@@ -369,6 +385,12 @@ pub fn build_comparison_report_with_footprints(
     let all_ok: bool = true
     let noisy_count: u64 = 0u64
 
+    for r in rows {
+        if !r.ok {
+            all_ok = false
+        }
+    }
+
     for b in rows {
         if !b.lang.starts_with("Blood") {
             continue
@@ -377,7 +399,7 @@ pub fn build_comparison_report_with_footprints(
             if e.lang.starts_with("Blood") || e.workload != b.workload {
                 continue
             }
-            let ck_ok: bool = b.checksum == e.checksum
+            let ck_ok: bool = b.ok && e.ok && b.checksum == e.checksum
             if !ck_ok {
                 all_ok = false
             }
@@ -423,7 +445,7 @@ pub fn build_comparison_report_with_footprints(
     md.push_str("- **Blood toolchain:** `blood ${blood_version}` (`BLOOD_CPU=native --release --opt 3`)\n")
     md.push_str("- **External builds:** Rust/C `RUSTFLAGS=\"-C target-cpu=native\" cargo build --locked --release`; Go `GOAMD64=v3 go build`\n")
     md.push_str("- **Host:** ${host_info}\n")
-    md.push_str("- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), `taskset` core pinning, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, reusable buffers/contexts on both sides (including C `libzstd` and `LZ4F`), compressed sizes shown side-by-side.\n")
+    md.push_str("- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), `taskset -c 2` single-core and `taskset -c 0-7` 8-core pinning across all engines, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, compressed sizes shown side-by-side.\n")
     let ck_status = if comparisons.len() == 0u64 {
         "FAIL (0 COMPARISON PAIRS)"
     } else if all_ok {
@@ -446,10 +468,11 @@ pub fn build_comparison_report_with_footprints(
     }
 
     md.push_str("\n## Comparison Notes\n\n")
-    md.push_str("- `rust-flate2-1.2.0` uses its default pure-Rust `miniz_oxide` backend (not `zlib-ng`/`zlib-rs`).\n")
-    md.push_str("- `blood-pkg-xz` trades larger compressed output (5,088 B vs `c-liblzma` L1's 3,964 B) for lower roundtrip latency.\n")
-    md.push_str("- `blood-std-json` stores DOM objects as flat key/value arrays with lazy number strings; `json-8k-typed` compares `@derive(std.Json)` against `serde_derive` and Go struct unmarshaling on the same 8 KiB file.\n")
-    md.push_str("- `grpc-server-*` rows are timed from the same `grpc-go` client process; its RSS is attributed to `grpc-go-oracle`, not `blood-interop`.\n")
+    md.push_str("- `rust-flate2-1.2.0` uses its default pure-Rust `miniz_oxide` backend (reusable `Compress`/`Decompress` state, not `zlib-ng`/`zlib-rs`).\n")
+    md.push_str("- `blood-pkg-xz` produces larger compressed output than `c-liblzma` L1 (see Out Bytes column) and both allocate fresh encoder/decoder state per iteration.\n")
+    md.push_str("- `json-8k-parse` uses the same `f64` numeric checksum across all three engines; Blood parses number strings during the timed checksum walk and stores objects as flat key/value arrays, while Rust uses `BTreeMap` and Go uses `map[string]any`. `json-8k-typed` compares `@derive(std.Json)` against `serde_derive` and Go struct unmarshaling.\n")
+    md.push_str("- `yaml-4k-parse` allocates fresh `ParseScratch`/`Doc` per iteration on Blood (zero-copy scalar slices) vs fresh `yaml.Node` on Go (`gopkg.in/yaml.v3`).\n")
+    md.push_str("- `grpc-server-*` and `http1-keepalive-4000` run clean echo-only servers with no inspection middleware and are timed from the client process (Peak RSS shown as `n/a`). Sequential single-process workloads share process `VmHWM`.\n")
 
     if footprints.len() > 0u64 {
         md.push_str("\n## Footprint & Cold-Start (Native Binaries)\n\n")
@@ -466,8 +489,13 @@ pub fn build_comparison_report_with_footprints(
     md.push_str("| Workload | Engine | Lang | Samples x Iters | Median | p95 | CV% | Peak RSS | Note |\n")
     md.push_str("|---|---|---|---|---|---|---|---|---|\n")
     for r in rows {
-        let rss_mb_x10: u64 = (r.rss_kib * 10u64 + 512u64) / 1024u64
-        md.push_str("| `${r.workload}` | `${r.engine}` | ${r.lang} | ${r.samples} x ${r.iters_per_sample} | ${fmt_duration(r.median_ns)} | ${fmt_duration(r.p95_ns)} | ${fmt_fixed1(r.cv_pct_x10)}% | ${fmt_fixed1(rss_mb_x10)} MiB | ${r.note} |\n")
+        let rss_cell = if r.rss_kib == 0u64 {
+            "n/a"
+        } else {
+            let rss_mb_x10: u64 = (r.rss_kib * 10u64 + 512u64) / 1024u64
+            "${fmt_fixed1(rss_mb_x10)} MiB"
+        }
+        md.push_str("| `${r.workload}` | `${r.engine}` | ${r.lang} | ${r.samples} x ${r.iters_per_sample} | ${fmt_duration(r.median_ns)} | ${fmt_duration(r.p95_ns)} | ${fmt_fixed1(r.cv_pct_x10)}% | ${rss_cell} | ${r.note} |\n")
     }
 
     let copy_rows: Vec<BenchRow> = Vec.with_capacity(rows.len())

@@ -526,6 +526,63 @@ impl Service<HttpRequest<TonicBody>> for InteropSvc {
     }
 }
 
+#[derive(Clone, Default)]
+struct BenchInteropSvc;
+
+impl NamedService for BenchInteropSvc {
+    const NAME: &'static str = "interop.v1.InteropService";
+}
+
+#[derive(Clone, Default)]
+struct BenchUnaryHandler;
+
+impl UnaryService<EchoRequest> for BenchUnaryHandler {
+    type Response = EchoResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
+
+    fn call(&mut self, request: Request<EchoRequest>) -> Self::Future {
+        let req = request.into_inner();
+        Box::pin(async move {
+            Ok(Response::new(EchoResponse {
+                payload: req.payload,
+                seq: req.seq,
+                ..Default::default()
+            }))
+        })
+    }
+}
+
+impl Service<HttpRequest<TonicBody>> for BenchInteropSvc {
+    type Response = HttpResponse<TonicBody>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: HttpRequest<TonicBody>) -> Self::Future {
+        Box::pin(async move {
+            if req.uri().path() != "/interop.v1.InteropService/Unary" {
+                return Ok(Status::unimplemented("bench server only implements Unary").into_http());
+            }
+            let mut grpc = Grpc::new(ProstCodec::<EchoResponse, EchoRequest>::default());
+            Ok(grpc.unary(BenchUnaryHandler, req).await)
+        })
+    }
+}
+
+async fn serve_bench_on(
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), tonic::transport::Error> {
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    tonic::transport::Server::builder()
+        .add_service(BenchInteropSvc)
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await
+}
+
 async fn serve_on(listener: TcpListener, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), tonic::transport::Error> {
     let cancel_resets = Arc::new(AtomicU64::new(0));
     let last_resp_wire_flag = Arc::new(AtomicU64::new(0));
@@ -552,6 +609,7 @@ async fn main() {
     let mut addr = "127.0.0.1:0".to_string();
     let mut watch_stdin = false;
     let mut http1_serve = false;
+    let mut bench_serve = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -571,6 +629,10 @@ async fn main() {
             }
             "--http1-serve" => {
                 http1_serve = true;
+                i += 1;
+            }
+            "--bench-serve" => {
+                bench_serve = true;
                 i += 1;
             }
             other => {
@@ -619,7 +681,12 @@ async fn main() {
         let _ = rx.await;
     };
 
-    if let Err(e) = serve_on(listener, shutdown).await {
+    let serve_res = if bench_serve {
+        serve_bench_on(listener, shutdown).await
+    } else {
+        serve_on(listener, shutdown).await
+    };
+    if let Err(e) = serve_res {
         eprintln!("tonic serve failed: {e}");
         std::process::exit(1);
     }

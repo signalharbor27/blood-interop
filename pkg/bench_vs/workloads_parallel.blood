@@ -22,21 +22,30 @@ pub fn bench_par8_json_typed(raw: [u8]) -> BenchRow
         20_000u64,
     )
     while t.step() {
-        let partial: Vec<u64> = std.tasks.par_map<Vec<u8>, u64>(shared.view_of(), |buf| {
+        let partial: Vec<(u64, bool)> = std.tasks.par_map<Vec<u8>, (u64, bool)>(shared.view_of(), |buf| {
             let acc: u64 = 0u64
+            let ok: bool = true
             let slice = buf.view_of()
             for _ in 0u64..16u64 {
                 if (try std.json.decode_bytes<BenchConfig>(slice)) is .Ok(cfg) {
                     acc = acc.wrapping_add(typed_json_checksum(cfg))
+                } else {
+                    ok = false
                 }
             }
-            acc
+            (acc, ok)
         })
         let sum_ck: u64 = 0u64
-        for c in partial {
+        let all_ok: bool = true
+        for (c, ok) in partial {
             sum_ck = sum_ck.wrapping_add(c)
+            if !ok { all_ok = false }
         }
-        t.record(total_bytes, sum_ck)
+        if all_ok {
+            t.record(total_bytes, sum_ck)
+        } else {
+            t.fail()
+        }
     }
     t.finish()
 }
@@ -61,7 +70,7 @@ pub fn bench_par8_zstd_64k(data: [u8]) -> BenchRow
         10_000u64,
     )
     while t.step() {
-        let partial: Vec<(u64, u64)> = std.tasks.par_map<Vec<u8>, (u64, u64)>(shared.view_of(), |src_vec| {
+        let partial: Vec<(u64, u64, bool)> = std.tasks.par_map<Vec<u8>, (u64, u64, bool)>(shared.view_of(), |src_vec| {
             let src = src_vec.view_of()
             let max_out: u64 = src.len() + 1024u64
             let csc = std.compress.zstd.CompressScratch.new()
@@ -70,6 +79,7 @@ pub fn bench_par8_zstd_64k(data: [u8]) -> BenchRow
             let dec: Vec<u8> = Vec.with_capacity(max_out)
             let out_sum: u64 = 0u64
             let ck_sum: u64 = 0u64
+            let ok: bool = true
             for _ in 0u64..8u64 {
                 comp.clear()
                 dec.clear()
@@ -77,17 +87,25 @@ pub fn bench_par8_zstd_64k(data: [u8]) -> BenchRow
                 if (try std.compress.zstd.decompress_with_scratch_into(comp.view_of(), max_out, mut dsc, mut dec)) is .Ok(_) {
                     out_sum = out_sum.wrapping_add(comp.len())
                     ck_sum = ck_sum.wrapping_add(fnv1a64(dec.view_of()))
+                } else {
+                    ok = false
                 }
             }
-            (out_sum, ck_sum)
+            (out_sum, ck_sum, ok)
         })
         let total_out: u64 = 0u64
         let total_ck: u64 = 0u64
-        for (ob, ck) in partial {
+        let all_ok: bool = true
+        for (ob, ck, ok) in partial {
             total_out = total_out.wrapping_add(ob)
             total_ck = total_ck.wrapping_add(ck)
+            if !ok { all_ok = false }
         }
-        t.record(total_out, total_ck)
+        if all_ok {
+            t.record(total_out, total_ck)
+        } else {
+            t.fail()
+        }
     }
     t.finish()
 }

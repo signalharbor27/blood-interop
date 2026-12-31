@@ -20,6 +20,14 @@ if [ -z "${BLOOD_CC:-}" ]; then
     export BLOOD_CC
 fi
 
+if ! command -v taskset >/dev/null 2>&1; then
+    echo "error: taskset is required for CPU-pinned benchmarks (install util-linux)" >&2
+    exit 2
+fi
+PIN_CPU="taskset -c 2"
+PIN_SRV="taskset -c 3"
+PIN_PAR8="taskset -c 0-7"
+
 ONLY="${ONLY:-}"
 want() {
     [ -z "$ONLY" ] && return 0
@@ -55,15 +63,6 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd oracles/grpc-tonic-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)
 fi
 
-PIN_CPU=""
-PIN_SRV=""
-PIN_PAR8=""
-if command -v taskset >/dev/null 2>&1; then
-    PIN_CPU="taskset -c 2"
-    PIN_SRV="taskset -c 3"
-    PIN_PAR8="taskset -c 0-7"
-fi
-
 echo "==> Generating deterministic shared fixtures in $FIX_DIR"
 ./target/blood-interop bench-fixtures --bench-dir "$FIX_DIR"
 
@@ -91,10 +90,16 @@ if want par8; then
         > "$RAW_DIR/blood-par8.json"
 fi
 
-if want compress || want zstd || want lz4 || want gzip || want xz || want json || want par8; then
-    echo "==> Running C/Rust compression + serde_json (DOM, typed, & 8-core par8) benchmarks"
-    $PIN_PAR8 ./target/compress-rs --bench "$FIX_DIR/payload-64k.bin" "$FIX_DIR/payload-8k.json" \
-        > "$RAW_DIR/compress-rs.json"
+if want compress || want zstd || want lz4 || want gzip || want xz || want json; then
+    echo "==> Running C/Rust compression + serde_json (single-core, pinned)"
+    $PIN_CPU ./target/compress-rs --bench-single "$FIX_DIR/payload-64k.bin" "$FIX_DIR/payload-8k.json" \
+        > "$RAW_DIR/compress-rs-single.json"
+fi
+
+if want par8; then
+    echo "==> Running C/Rust 8-core parallel benchmarks (pinned 0-7)"
+    $PIN_PAR8 ./target/compress-rs --bench-par8 "$FIX_DIR/payload-64k.bin" "$FIX_DIR/payload-8k.json" \
+        > "$RAW_DIR/compress-rs-par8.json"
 fi
 
 if want parquet || want arrow; then
@@ -118,9 +123,14 @@ if want yaml; then
     $PIN_CPU ./target/yaml-test-oracle --bench "$FIX_DIR/payload-4k.yaml" > "$RAW_DIR/yaml-go.json"
 fi
 
-if want json || want par8; then
-    echo "==> Running Go encoding/json (DOM, typed, & 8-core goroutines) benchmark"
-    $PIN_PAR8 ./target/json-suite-oracle --bench "$FIX_DIR/payload-8k.json" > "$RAW_DIR/json-go.json"
+if want json; then
+    echo "==> Running Go encoding/json (DOM & typed, single-core pinned)"
+    $PIN_CPU ./target/json-suite-oracle --bench "$FIX_DIR/payload-8k.json" --bench-mode single > "$RAW_DIR/json-go-single.json"
+fi
+
+if want par8; then
+    echo "==> Running Go encoding/json 8-worker persistent pool benchmark (pinned 0-7)"
+    $PIN_PAR8 ./target/json-suite-oracle --bench "$FIX_DIR/payload-8k.json" --bench-mode par8 > "$RAW_DIR/json-go-par8.json"
 fi
 
 if want url; then
@@ -161,12 +171,12 @@ stop_server() {
 }
 
 if want grpc; then
-    echo "==> Running gRPC h2c client shootout (Blood vs grpc-go against grpc-go & tonic servers)"
-    start_server "$RAW_DIR/grpc-go.ready" ./target/grpc-go-oracle --addr 127.0.0.1:0
+    echo "==> Running gRPC h2c shootout (clean typed servers, zero inspection middleware)"
+    start_server "$RAW_DIR/grpc-go.ready" ./target/grpc-go-oracle --bench-serve --addr 127.0.0.1:0
     GO_PORT="$SRV_PORT"
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$GO_PORT" \
         --bench-workload grpc-unary-1000-vs-go \
-        --bench-note "1000 seq 256B unary Echo RPCs vs grpc-go server" \
+        --bench-note "1000 seq 256B unary Echo RPCs vs clean typed grpc-go server" \
         > "$RAW_DIR/grpc-go-client-vs-go.json"
     $PIN_CPU ./target/blood-interop bench-grpc-blood --grpc-target "127.0.0.1:$GO_PORT" \
         --bench-workload grpc-unary-1000-vs-go \
@@ -175,20 +185,20 @@ if want grpc; then
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$GO_PORT" \
         --bench-workload grpc-server-unary-1000 \
         --bench-engine go-grpc-go-server --bench-lang "Go (grpc-go server)" \
-        --bench-note "1000 seq 256B Echo RPCs served by grpc-go" \
+        --bench-note "1000 seq 256B Echo RPCs served by clean typed grpc-go" \
         > "$RAW_DIR/grpc-srv-go-seq.json"
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$GO_PORT" \
         --bench-workload grpc-server-mux-16x100 --bench-mux-streams 16 \
         --bench-engine go-grpc-go-server --bench-lang "Go (grpc-go server)" \
-        --bench-note "16 concurrent H2 streams x 100 RPCs served by grpc-go" \
+        --bench-note "16 concurrent H2 streams x 100 RPCs served by clean typed grpc-go" \
         > "$RAW_DIR/grpc-srv-go-mux.json"
     stop_server
 
-    start_server "$RAW_DIR/grpc-tonic.ready" ./target/grpc-tonic-rs --addr 127.0.0.1:0
+    start_server "$RAW_DIR/grpc-tonic.ready" ./target/grpc-tonic-rs --bench-serve --addr 127.0.0.1:0
     TONIC_PORT="$SRV_PORT"
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$TONIC_PORT" \
         --bench-workload grpc-unary-1000-vs-tonic \
-        --bench-note "1000 seq 256B unary Echo RPCs vs Rust tonic server" \
+        --bench-note "1000 seq 256B unary Echo RPCs vs clean Rust tonic server" \
         > "$RAW_DIR/grpc-go-client-vs-tonic.json"
     $PIN_CPU ./target/blood-interop bench-grpc-blood --grpc-target "127.0.0.1:$TONIC_PORT" \
         --bench-workload grpc-unary-1000-vs-tonic \
@@ -197,12 +207,12 @@ if want grpc; then
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$TONIC_PORT" \
         --bench-workload grpc-server-unary-1000 \
         --bench-engine rust-tonic-0.14-server --bench-lang "Rust (tonic server)" \
-        --bench-note "1000 seq 256B Echo RPCs served by Rust tonic" \
+        --bench-note "1000 seq 256B Echo RPCs served by clean Rust tonic" \
         > "$RAW_DIR/grpc-srv-tonic-seq.json"
     $PIN_CPU ./target/grpc-go-oracle --bench-client --target "127.0.0.1:$TONIC_PORT" \
         --bench-workload grpc-server-mux-16x100 --bench-mux-streams 16 \
         --bench-engine rust-tonic-0.14-server --bench-lang "Rust (tonic server)" \
-        --bench-note "16 concurrent H2 streams x 100 RPCs served by Rust tonic" \
+        --bench-note "16 concurrent H2 streams x 100 RPCs served by clean Rust tonic" \
         > "$RAW_DIR/grpc-srv-tonic-mux.json"
     stop_server
 

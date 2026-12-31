@@ -67,6 +67,8 @@ pub fn bench_parquet_4096() -> BenchRow
         }
         if step_res is .Some((ol, ck)) {
             t.record(ol, ck)
+        } else {
+            t.fail()
         }
     }
     t.finish()
@@ -95,6 +97,8 @@ pub fn bench_parquet_64k_filter_sum(raw: [u8]) -> BenchRow
         }
         if res is .Some((cnt, ck)) {
             t.record(cnt, ck)
+        } else {
+            t.fail()
         }
     }
     t.finish()
@@ -150,6 +154,8 @@ pub fn bench_arrow_4096() -> BenchRow
         }
         if step_res is .Ok((ol, ck)) {
             t.record(ol, ck)
+        } else {
+            t.fail()
         }
     }
     t.finish()

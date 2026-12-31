@@ -126,8 +126,29 @@ if pgrep -u "$(id -u)" -f "^([^ ]*/)?target/grpc-go-oracle([[:space:]]|\$)" >/de
 fi
 echo "  PASS sigint-reap: child observed, interrupted (non-zero exit), 0 orphan grpc-go-oracle processes"
 
+snapshot_pids() {
+    out_file="$1"
+    shift
+    set +e
+    raw=$(pgrep "$@" 2>/dev/null)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        printf '%s\n' "$raw" | LC_ALL=C sort -u >"$out_file"
+    elif [ "$rc" -eq 1 ]; then
+        : >"$out_file"
+    else
+        echo "FAIL: pgrep failed with exit $rc (args: $*)" >&2
+        exit 1
+    fi
+}
+
 echo "==> [Empirical 3/4] 3x consecutive full 15-suite cross-run determinism & wall-time proof"
 mkdir -p results/private
+PRE_EMUL_FILE="$TMP_DIR/pre_emul.pids"
+PRE_REDIS_FILE="$TMP_DIR/pre_redis.pids"
+snapshot_pids "$PRE_EMUL_FILE" -u "$(id -u)" -f "^([^ ]*/)?emulator_main([[:space:]]|\$)"
+snapshot_pids "$PRE_REDIS_FILE" -u "$(id -u)" -x redis-server
 prev_sig=""
 for run in 1 2 3; do
     out="$TMP_DIR/all_${run}.md"
@@ -153,12 +174,18 @@ for proc in grpc-go-oracle grpc-tonic-rs h2spec-oracle http1-oracle parquet-arro
         exit 1
     fi
 done
-if pgrep -u "$(id -u)" -f "^([^ ]*/)?emulator_main([[:space:]]|\$)" >/dev/null 2>&1; then
-    echo "FAIL: leaked oracle process 'emulator_main'!" >&2
+POST_EMUL_FILE="$TMP_DIR/post_emul.pids"
+snapshot_pids "$POST_EMUL_FILE" -u "$(id -u)" -f "^([^ ]*/)?emulator_main([[:space:]]|\$)"
+NEW_EMUL_PIDS=$(LC_ALL=C comm -13 "$PRE_EMUL_FILE" "$POST_EMUL_FILE")
+if [ -n "$NEW_EMUL_PIDS" ]; then
+    echo "FAIL: leaked oracle process 'emulator_main' (pids: $NEW_EMUL_PIDS)!" >&2
     exit 1
 fi
-if pgrep -u "$(id -u)" -f "^([^ ]*/)?redis-server[[:space:]].*--appendonly no" >/dev/null 2>&1; then
-    echo "FAIL: leaked oracle process 'redis-server'!" >&2
+POST_REDIS_FILE="$TMP_DIR/post_redis.pids"
+snapshot_pids "$POST_REDIS_FILE" -u "$(id -u)" -x redis-server
+NEW_REDIS_PIDS=$(LC_ALL=C comm -13 "$PRE_REDIS_FILE" "$POST_REDIS_FILE")
+if [ -n "$NEW_REDIS_PIDS" ]; then
+    echo "FAIL: leaked oracle process 'redis-server' (pids: $NEW_REDIS_PIDS)!" >&2
     exit 1
 fi
 echo "  PASS zero-orphans: 0 leaked processes"

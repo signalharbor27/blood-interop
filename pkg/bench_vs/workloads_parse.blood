@@ -91,11 +91,26 @@ pub fn json_value_checksum(v: std.json.Value) -> u64 {
         .Null => 1u64,
         .Bool { value } => if value { 3u64 } else { 2u64 },
         .Number { value } => {
-            let n = std.num.parse_i64(value.text) catch {
-                std.Malformed { .. } => return 11u64,
-                std.Overflow { .. } => return 11u64,
+            let f_opt: Option<f64> = try std.num.parse_f64(value.text)
+            if f_opt is .Some(f) {
+                if !f.is_nan()
+                    && !f.is_infinite()
+                    && f.trunc() == f
+                    && f >= -9_007_199_254_740_992.0f64
+                    && f <= 9_007_199_254_740_992.0f64
+                {
+                    return f.to_i64().to_u64() + 7u64
+                }
+                let scaled: f64 = (f * 4.0f64).trunc()
+                if !scaled.is_nan()
+                    && !scaled.is_infinite()
+                    && scaled >= -9_007_199_254_740_992.0f64
+                    && scaled <= 9_007_199_254_740_992.0f64
+                {
+                    return scaled.to_i64().to_u64() + 11u64
+                }
             }
-            n.to_u64() + 7u64
+            11u64
         }
         .Str { value } => value.len() * 31u64 + 13u64,
         .List { items } => {
@@ -145,10 +160,12 @@ pub fn toml_value_checksum(v: toml.Value) -> u64 {
 pub fn bench_json_8k(raw: [u8]) -> BenchRow
     needs { std.sys.Clock, std.sys.Fs }
 {
-    let t = BenchTimer.start("json-8k-parse", "blood-std-json", raw.len(), "DOM Value parse + structural checksum", 500_000u64)
+    let t = BenchTimer.start("json-8k-parse", "blood-std-json", raw.len(), "DOM Value parse + structural checksum (eager float)", 500_000u64)
     while t.step() {
         if (try std.json.Value.parse_bytes(raw)) is .Ok(v) {
             t.record(raw.len(), json_value_checksum(v))
+        } else {
+            t.fail()
         }
     }
     t.finish()
@@ -161,6 +178,8 @@ pub fn bench_json_8k_typed(raw: [u8]) -> BenchRow
     while t.step() {
         if (try std.json.decode_bytes<BenchConfig>(raw)) is .Ok(cfg) {
             t.record(raw.len(), typed_json_checksum(cfg))
+        } else {
+            t.fail()
         }
     }
     t.finish()
@@ -169,12 +188,14 @@ pub fn bench_json_8k_typed(raw: [u8]) -> BenchRow
 pub fn bench_yaml_4k(raw: [u8]) -> BenchRow
     needs { std.sys.Clock, std.sys.Fs }
 {
-    let scratch = yaml.ParseScratch.new()
-    let doc = yaml.Doc.new()
-    let t = BenchTimer.start("yaml-4k-parse", "blood-pkg-yaml", raw.len(), "zero-copy ParseScratch/Doc arena parse + node checksum", 500_000u64)
+    let t = BenchTimer.start("yaml-4k-parse", "blood-pkg-yaml", raw.len(), "fresh ParseScratch/Doc parse + node checksum", 500_000u64)
     while t.step() {
+        let scratch = yaml.ParseScratch.new()
+        let doc = yaml.Doc.new()
         if (try yaml.Doc.parse_all_view_into(raw, mut scratch, mut doc)) is .Ok(()) {
             t.record(raw.len(), yaml_doc_checksum(doc, raw))
+        } else {
+            t.fail()
         }
     }
     t.finish()
@@ -187,6 +208,8 @@ pub fn bench_toml_3k(raw: [u8]) -> BenchRow
     while t.step() {
         if (try toml.parse_bytes_with(raw, .V1_1)) is .Ok(v) {
             t.record(raw.len(), toml_value_checksum(v))
+        } else {
+            t.fail()
         }
     }
     t.finish()
@@ -261,12 +284,19 @@ pub fn bench_url_256(raw_lines: str) -> BenchRow
     let t = BenchTimer.start("url-256-corpus", "blood-std-url", total_in, "256 realistic URLs via std.url.parse + 6-component checksum", 200_000u64)
     while t.step() {
         let acc: u64 = 0u64
+        let ok: bool = true
         for u_str in urls {
             if (try std.url.parse(u_str)) is .Ok(u) {
                 acc = acc.wrapping_add(url_component_checksum(u))
+            } else {
+                ok = false
             }
         }
-        t.record(urls.len(), acc)
+        if ok {
+            t.record(urls.len(), acc)
+        } else {
+            t.fail()
+        }
     }
     t.finish()
 }

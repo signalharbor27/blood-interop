@@ -277,6 +277,127 @@ impl interop.v1.InteropServiceServer for InteropServiceImpl {
     }
 }
 
+@derive(Copy)
+pub struct BenchInteropServiceImpl {}
+
+pub fn BenchInteropServiceImpl.new() -> BenchInteropServiceImpl {
+    BenchInteropServiceImpl {}
+}
+
+impl interop.v1.InteropServiceServer for BenchInteropServiceImpl {
+    fn rpc_unary(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        req: interop.v1.EchoRequest,
+    ) -> Option<interop.v1.EchoResponse> fails { grpc.Status } {
+        .Some(interop.v1.EchoResponse {
+            payload: req.payload.clone(),
+            seq: req.seq,
+            has_deadline: false,
+            deadline_remaining_ms: 0,
+            observed_request_encoding: "",
+            observed_ascii_meta: "",
+            observed_bin_meta: [],
+            observed_request_wire_bytes: 0,
+            observed_request_raw_bytes: 0,
+            observed_peer_cancels: 0,
+        })
+    }
+
+    fn rpc_unary_close(mut _h: Self, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+
+    fn rpc_server_stream(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        _req: interop.v1.StreamRequest,
+        mut _out: grpc.ServerSink<interop.v1.EchoResponse>,
+    ) fails { grpc.Status } {
+        fail grpc.Status.new(.Unimplemented, "bench server only implements Unary")
+    }
+
+    fn rpc_server_stream_close(mut _h: Self, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+
+    fn rpc_client_stream_open(mut _h: Self, mut _ctx: grpc.ServerContext) fails { grpc.Status } {
+        fail grpc.Status.new(.Unimplemented, "bench server only implements Unary")
+    }
+
+    fn rpc_client_stream_message(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        _req: interop.v1.EchoRequest,
+    ) fails { grpc.Status } {}
+
+    fn rpc_client_stream_end(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+    ) -> Option<interop.v1.StreamSummary> fails { grpc.Status } {
+        .None
+    }
+
+    fn rpc_client_stream_close(mut _h: Self, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+
+    fn rpc_bidi_ping_pong_open(mut _h: Self, mut _ctx: grpc.ServerContext) fails { grpc.Status } {
+        fail grpc.Status.new(.Unimplemented, "bench server only implements Unary")
+    }
+
+    fn rpc_bidi_ping_pong_message(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        _req: interop.v1.EchoRequest,
+        mut _out: grpc.ServerSink<interop.v1.EchoResponse>,
+    ) fails { grpc.Status } {}
+
+    fn rpc_bidi_ping_pong_end(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        mut _out: grpc.ServerSink<interop.v1.EchoResponse>,
+    ) fails { grpc.Status } {}
+
+    fn rpc_bidi_ping_pong_close(mut _h: Self, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+
+    fn rpc_error_status(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        _req: interop.v1.ErrorRequest,
+    ) -> Option<interop.v1.EchoResponse> fails { grpc.Status } {
+        fail grpc.Status.new(.Unimplemented, "bench server only implements Unary")
+    }
+
+    fn rpc_error_status_close(mut _h: Self, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+
+    fn rpc_sleep(
+        mut _h: Self,
+        mut _ctx: grpc.ServerContext,
+        _req: interop.v1.SleepRequest,
+    ) -> Option<interop.v1.EchoResponse> fails { grpc.Status } {
+        fail grpc.Status.new(.Unimplemented, "bench server only implements Unary")
+    }
+
+    fn rpc_sleep_close(mut _h: Self, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+}
+
+/// Accepts one cleartext HTTP/2 (`h2c`) connection on `listener` and serves clean Unary-only
+/// echo for head-to-head benchmarking (no metadata echoing or deadline inspection, matching
+/// `grpc-go-oracle --bench-serve` and `grpc-tonic-rs --bench-serve`).
+pub fn serve_one_bench_connection(listener: std.os.Fd, timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let .Ok(peer) = try std.sys.Net.accept(listener) else { return false }
+    let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config.streaming()) else {
+        return false
+    }
+    let dispatcher = interop.v1.InteropServiceDispatcher.new(BenchInteropServiceImpl.new())
+    let conn = grpc.ServerConnection.new(move socket, move dispatcher)
+    let started: u64 = std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now() - started < timeout_ns {
+        let until: u64 = std.sys.Clock.now() + 20_000_000
+        conn.poll(until)
+    }
+    let closed = conn.is_closed()
+    conn.close()
+    closed
+}
+
 /// Accepts one cleartext HTTP/2 (`h2c`) connection on `listener` and serves `InteropService`
 /// until the peer closes or `timeout_ns` elapses.
 pub fn serve_one_connection(listener: std.os.Fd, timeout_ns: u64) -> bool

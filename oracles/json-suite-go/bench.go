@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -19,9 +19,13 @@ func goJsonChecksum(v any) uint64 {
 			return 3
 		}
 		return 2
-	case json.Number:
-		if i, err := t.Int64(); err == nil {
-			return uint64(i) + 7
+	case float64:
+		if !math.IsNaN(t) && !math.IsInf(t, 0) && math.Trunc(t) == t && t >= -9007199254740992 && t <= 9007199254740992 {
+			return uint64(int64(t)) + 7
+		}
+		scaled := math.Trunc(t * 4.0)
+		if !math.IsNaN(scaled) && !math.IsInf(scaled, 0) && scaled >= -9007199254740992 && scaled <= 9007199254740992 {
+			return uint64(int64(scaled)) + 11
 		}
 		return 11
 	case string:
@@ -104,90 +108,116 @@ func typedJsonChecksum(cfg *benchConfig) uint64 {
 	return acc
 }
 
-func runGoJSONBench(path string) error {
+func runGoJSONBench(path string, mode string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	domRow, err := benchutil.RunTimed(
-		"json-8k-parse",
-		"go-encoding-json",
-		"Go (stdlib)",
-		uint64(len(raw)),
-		"DOM Value decode + structural checksum",
-		3,
-		func() (uint64, uint64, error) {
-			dec := json.NewDecoder(bytes.NewReader(raw))
-			dec.UseNumber()
-			var v any
-			if err := dec.Decode(&v); err != nil {
-				return 0, 0, err
-			}
-			return uint64(len(raw)), goJsonChecksum(v), nil
-		},
-	)
-	if err != nil {
-		return err
+	runSingle := mode == "all" || mode == "single"
+	runPar8 := mode == "all" || mode == "par8"
+	var rows []benchutil.Row
+
+	if runSingle {
+		domRow, err := benchutil.RunTimed(
+			"json-8k-parse",
+			"go-encoding-json",
+			"Go (stdlib)",
+			uint64(len(raw)),
+			"DOM Value Unmarshal + structural checksum (eager float)",
+			3,
+			func() (uint64, uint64, error) {
+				var v any
+				if err := json.Unmarshal(raw, &v); err != nil {
+					return 0, 0, err
+				}
+				return uint64(len(raw)), goJsonChecksum(v), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		typedRow, err := benchutil.RunTimed(
+			"json-8k-typed",
+			"go-encoding-json-struct",
+			"Go (stdlib)",
+			uint64(len(raw)),
+			"typed struct Unmarshal + field checksum",
+			3,
+			func() (uint64, uint64, error) {
+				var cfg benchConfig
+				if err := json.Unmarshal(raw, &cfg); err != nil {
+					return 0, 0, err
+				}
+				return uint64(len(raw)), typedJsonChecksum(&cfg), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, domRow, typedRow)
 	}
-	typedRow, err := benchutil.RunTimed(
-		"json-8k-typed",
-		"go-encoding-json-struct",
-		"Go (stdlib)",
-		uint64(len(raw)),
-		"typed struct Unmarshal + field checksum",
-		3,
-		func() (uint64, uint64, error) {
-			var cfg benchConfig
-			if err := json.Unmarshal(raw, &cfg); err != nil {
-				return 0, 0, err
-			}
-			return uint64(len(raw)), typedJsonChecksum(&cfg), nil
-		},
-	)
-	if err != nil {
-		return err
-	}
-	runtime.GOMAXPROCS(8)
-	parRow, err := benchutil.RunTimed(
-		"par8-json-typed-128",
-		"go-encoding-json-par8",
-		"Go (8 goroutines)",
-		uint64(len(raw)*128),
-		"8-core goroutines x 16 typed json.Unmarshal (128 docs/batch)",
-		3,
-		func() (uint64, uint64, error) {
-			var partials [8]uint64
-			var errs [8]error
-			var wg sync.WaitGroup
-			wg.Add(8)
-			for w := 0; w < 8; w++ {
-				go func(wid int) {
-					defer wg.Done()
+
+	if runPar8 {
+		runtime.GOMAXPROCS(8)
+		// Persistent 8-goroutine worker pool (matches Blood par_map and Rust Barrier pool).
+		var startCh [8]chan struct{}
+		var partials [8]uint64
+		var errs [8]error
+		var doneWg sync.WaitGroup
+		var shutdownWg sync.WaitGroup
+		for w := 0; w < 8; w++ {
+			startCh[w] = make(chan struct{}, 1)
+			shutdownWg.Add(1)
+			go func(wid int) {
+				defer shutdownWg.Done()
+				for range startCh[wid] {
 					var acc uint64
+					var werr error
 					for k := 0; k < 16; k++ {
 						var cfg benchConfig
 						if err := json.Unmarshal(raw, &cfg); err != nil {
-							errs[wid] = err
-							return
+							werr = err
+							break
 						}
 						acc += typedJsonChecksum(&cfg)
 					}
 					partials[wid] = acc
-				}(w)
-			}
-			wg.Wait()
-			var sum uint64
-			for w := 0; w < 8; w++ {
-				if errs[w] != nil {
-					return 0, 0, errs[w]
+					errs[wid] = werr
+					doneWg.Done()
 				}
-				sum += partials[w]
-			}
-			return uint64(len(raw) * 128), sum, nil
-		},
-	)
-	if err != nil {
-		return err
+			}(w)
+		}
+		parRow, err := benchutil.RunTimed(
+			"par8-json-typed-128",
+			"go-encoding-json-par8",
+			"Go (8-worker pool)",
+			uint64(len(raw)*128),
+			"8-core persistent goroutine pool x 16 typed json.Unmarshal (128 docs/batch)",
+			3,
+			func() (uint64, uint64, error) {
+				doneWg.Add(8)
+				for w := 0; w < 8; w++ {
+					startCh[w] <- struct{}{}
+				}
+				doneWg.Wait()
+				var sum uint64
+				for w := 0; w < 8; w++ {
+					if errs[w] != nil {
+						return 0, 0, errs[w]
+					}
+					sum += partials[w]
+				}
+				return uint64(len(raw) * 128), sum, nil
+			},
+		)
+		for w := 0; w < 8; w++ {
+			close(startCh[w])
+		}
+		shutdownWg.Wait()
+		if err != nil {
+			return err
+		}
+		rows = append(rows, parRow)
 	}
-	return benchutil.EmitJSON([]benchutil.Row{domRow, typedRow, parRow})
+	return benchutil.EmitJSON(rows)
 }
