@@ -8,47 +8,25 @@
 
 </div>
 
-`blood-interop` tests non-audit packages in Blood `0.0.27` against pinned Go, Rust, and C reference implementations and official test suites.
-
-- **15 conformance suites.** Covers gRPC (`h2c` client and server), HTTP/2, HTTP/1.1 framing, Redis, Cloud Spanner, TOML, CommonMark, YAML, JSON, WHATWG URL, compression codecs, Parquet, and Arrow IPC (`3,980/3,987` passing in ~0.35 s across parallel workers).
-- **Differential fuzzing with replay.** Parallel `std.Tape` fuzzers for compression, Parquet, and Arrow IPC emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes.
-- **Fair head-to-head benchmarks.** Shared fixtures, 100% checksum parity across 27 pairs, pinned cores (`taskset -c 2` single-core, `taskset -c 0-7` 8-core), clean servers with no inspection middleware, and explicit `NOISY` flags when `CV > 5.0%`.
-- **Fail-closed reporting.** Raw runs write to gitignored `results/private/`. Public stdout hides uncleared failures and spec-ambiguity cases until cleared by `<suite>:<oracle>:<case_id>`.
+`blood-interop` tests non-audit packages in Blood `0.0.27` against pinned Go, Rust, and C reference implementations and official test suites (`3,980/3,987` passing across 15 suites in ~0.35 s). Parallel `std.Tape` fuzzers emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes. Raw runs write to gitignored `results/private/`; public stdout withholds uncleared failures until cleared by `<suite>:<oracle>:<case_id>`.
 
 ## Get started
 
-| Dependency | Version | Used for |
-|---|---|---|
-| Blood | `0.0.27` | Core suites, formal models, CLI |
-| Clang (`BLOOD_CC`) | 16+ | Native Blood builds |
-| Go | 1.26+ | 8 Go reference oracles |
-| Rust | 1.88+ | 3 Rust/C reference oracles |
-| `redis-server` (optional) | 7.4+ | `redis` suite (skipped as non-goal if absent) |
-| Cloud Spanner Emulator (optional) | Linux x86-64 | `spanner` suite (skipped as non-goal if absent) |
-
-Build, self-test every oracle, and run the full check gate:
+Requires Blood `0.0.27`, Clang 16+ (`BLOOD_CC`), Go 1.26+, and Rust 1.88+. `redis-server` 7.4+ and the Linux Cloud Spanner Emulator are optional and skipped as documented non-goals when absent.
 
 ```sh
+# build, self-test every oracle, run lint + formal checks
 BLOOD_CC=clang-18 sh scripts/check.sh
-```
 
-Run all 15 conformance suites:
-
-```sh
+# run all 15 conformance suites
 sh scripts/run-all.sh
-```
 
-Run targeted suites, heavier differential fuzzing, or replay a failure token:
-
-```sh
+# targeted suites, heavier fuzzing, or failure replay
 ./target/blood-interop all --only md,yaml
 ./target/blood-interop parquet --rs-oracle-bin ./target/parquet-arrow-rs --trials 2000 --jobs 4
 ./target/blood-interop parquet --replay bt1_...
-```
 
-Run benchmarks and empirical harness proofs:
-
-```sh
+# head-to-head benchmarks (full or filtered), microbenchmarks, empirical proofs
 BLOOD_CC=clang-18 sh scripts/bench-vs.sh
 ONLY=json,yaml,parquet BLOOD_CC=clang-18 sh scripts/bench-vs.sh
 BLOOD_CC=clang-18 blood bench
@@ -61,27 +39,27 @@ See [docs/ADDING_A_TARGET.md](docs/ADDING_A_TARGET.md) to add a suite or benchma
 
 | Suite | Blood target | External oracle | Result | Scope |
 |---|---|---|---:|---|
-| `grpc` (Go) | `pkg/grpc` + `bproto --grpc` | `grpc-go v1.86.0` | 14/15 | Unary, streaming, ASCII/`-bin` metadata, server-observed deadlines, `gzip`/`deflate`/`zstd`, Trailers-Only, `RST_STREAM(CANCEL)` + reuse |
+| `grpc` (Go) | `pkg/grpc` + `bproto --grpc` | `grpc-go v1.86.0` | 14/15 | Unary, streaming, metadata, server deadlines, `gzip`/`deflate`/`zstd`, Trailers-Only, `RST_STREAM(CANCEL)` |
 | `grpc` (Rust) | `pkg/grpc` + `bproto --grpc` | `tonic 0.14.11` / `hyper` / `h2` | 15/15 | Same 15 cases plus asymmetric compression and RFC 9113 `grpc-message` percent-encoding |
-| `grpc-server` | `pkg/grpc` `ServerConnection` | `grpc-go v1.86.0` client | 15/15 | Reverse interop: Blood as live `h2c` gRPC server (including timeout + cancel reuse) |
-| `h2spec` | `pkg/http` `H2Socket` (`h2c`) | `h2spec v2.2.1` (5 shards) | 143/145 | All 145 RFC 7540/9113 HTTP/2 + HPACK cases and same-connection `PRIORITY` probe |
-| `http1-framing` | `pkg/http` `BoundServer` | Go `net/http` + Rust `hyper 1.13` | 32/36 | 3-way RFC 9112 framing and request-smuggling differential (`CL+TE`, bare LF, `obs-fold`, Host, chunks) |
-| `redis` | `pkg/redis` `Client` + `Pipeline` + `RespTape` | `redis-server 7.4.12` | 10/10 | RESP2/RESP3 parity, binary/NUL, collections, 1,000-cmd >16 KiB pipeline + `RespTape`, `MULTI`/`EXEC`/`WATCH`, Lua RESP3, Pub/Sub, `SCAN` |
-| `spanner` | `pkg/grpc` `Channel` (`h2c`) | Cloud Spanner Emulator (`grpc++`) | 6/6 | Instance/DB DDL, sessions, RW txn + gzip DML, streaming `BatchWrite`, 4-way concurrent gzip SQL, `NotFound` + reuse |
-| `toml` | `pkg/toml` | `toml-test v2.2.0` | 1,360/1,360 | Valid and invalid cases across TOML 1.0.0 and 1.1.0 |
+| `grpc-server` | `pkg/grpc` `ServerConnection` | `grpc-go v1.86.0` client | 15/15 | Blood as live `h2c` gRPC server (including timeout and cancel reuse) |
+| `h2spec` | `pkg/http` `H2Socket` (`h2c`) | `h2spec v2.2.1` (5 shards) | 143/145 | RFC 7540/9113 HTTP/2 + HPACK cases and same-connection `PRIORITY` probe |
+| `http1-framing` | `pkg/http` `BoundServer` | Go `net/http` + Rust `hyper 1.13` | 32/36 | 3-way RFC 9112 framing and smuggling differential (`CL+TE`, bare LF, `obs-fold`, Host, chunks) |
+| `redis` | `pkg/redis` | `redis-server 7.4.12` | 10/10 | RESP2/RESP3, binary/NUL, collections, 1,000-cmd `RespTape` pipeline, `MULTI`/`EXEC`/`WATCH`, Lua, Pub/Sub, `SCAN` |
+| `spanner` | `pkg/grpc` `Channel` (`h2c`) | Cloud Spanner Emulator (`grpc++`) | 6/6 | DDL, sessions, RW txn + gzip DML, streaming `BatchWrite`, 4-way concurrent SQL, `NotFound` reuse |
+| `toml` | `pkg/toml` | `toml-test v2.2.0` | 1,360/1,360 | Valid and invalid TOML 1.0.0 and 1.1.0 cases |
 | `md` | `pkg/md` | CommonMark 0.31.2 `spec.json` | 652/652 | Official spec examples (self-checked against `goldmark`) |
-| `yaml` | `pkg/yaml` | `yaml-test-suite data-2022-01-17` | 402/402 | 308 valid `test.event` matches + 94 invalid rejections |
+| `yaml` | `pkg/yaml` | `yaml-test-suite data-2022-01-17` | 402/402 | 308 valid `test.event` matches and 94 invalid rejections |
 | `json` | `std/json` `decode_value_bytes` | `nst/JSONTestSuite` | 318/318 | RFC 8259 (`95 y_`, `188 n_`, `35 i_`) |
 | `url` | `std/url` | WPT `urltestdata.json` | 987/987 | WHATWG URL parser across all 11 components |
 | `compress` | `std.compress.{zstd,gzip}`, `pkg/{lz4,xz}` | C `libzstd`, `liblz4`, `liblzma`, `flate2` | 8/8 | Bidirectional corpus, bomb/truncation guards, parallel `std.Tape` mutant fuzzing |
-| `parquet` | `pkg/parquet` writer & reader | Apache `parquet-rs 60.3.0` | 10/10 | 4 codecs, PLAIN/dict/multi-page, Thrift CRC-32, 24 types, reader parity (incl. string min/max), 3-RG pruning, fuzzing + `--replay` |
-| `arrow` | `pkg/arrow` IPC Stream & File | Apache `arrow-rs 60.3.0` | 8/8 | Stream & Feather v2, `None`/`Lz4Frame`/`Zstd`, 8/64 alignment, nested/dict, zero-copy slicing, fuzzing + `--replay` |
+| `parquet` | `pkg/parquet` writer & reader | Apache `parquet-rs 60.3.0` | 10/10 | 4 codecs, PLAIN/dict/multi-page, Thrift CRC-32, 24 types, reader stats parity, 3-RG pruning, fuzz + `--replay` |
+| `arrow` | `pkg/arrow` IPC Stream & File | Apache `arrow-rs 60.3.0` | 8/8 | Stream & Feather v2, `None`/`Lz4Frame`/`Zstd`, 8/64 alignment, nested/dict, slicing, fuzz + `--replay` |
 
-The 7 non-passing cases in `all` are known spec-ambiguity cases: 1 gRPC (`grpc-go` trailers-only edge-space message), 2 HTTP/2 (`h2spec` RFC 7540 §5.3.1 vs RFC 9113 §5.3 `PRIORITY` deprecation), and 4 HTTP/1.1 (Go `net/http` vs Rust `hyper` RFC 9112 disagreements). All 7 are withheld by default until explicitly cleared.
+The 7 non-passing cases in `all` are known spec ambiguities: 1 gRPC (`grpc-go` trailers-only edge-space message), 2 HTTP/2 (`h2spec` RFC 7540 §5.3.1 vs RFC 9113 §5.3 `PRIORITY` deprecation), and 4 HTTP/1.1 (Go `net/http` vs Rust `hyper` RFC 9112 disagreements). All 7 stay withheld until explicitly cleared.
 
 ## Benchmarks
 
-Measured on AMD EPYC 9354P (Linux 5.4) with `BLOOD_CPU=native --release --opt 3`, `RUSTFLAGS="-C target-cpu=native"`, and `GOAMD64=v3`. Single-core workloads run pinned to `taskset -c 2`; 8-core workloads run pinned to `taskset -c 0-7`. Each workload warms up for 120 ms and runs 9 × 180 ms samples. All 27 pairs matched checksums; 10 pairs exceeded `CV > 5.0%` (`NOISY`, shared host load during the run). Full raw tables, p95, CV%, and footprint details are in [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md).
+AMD EPYC 9354P (Linux 5.4), `BLOOD_CPU=native --release --opt 3`, `RUSTFLAGS="-C target-cpu=native"`, `GOAMD64=v3`. Single-core runs pin to `taskset -c 2` and 8-core runs pin to `taskset -c 0-7` (120 ms warmup, 9 × 180 ms samples). All 27 pairs matched checksums; 10 pairs exceeded `CV > 5.0%` (`NOISY`, shared host load). Full tables, p95, CV%, and footprint numbers are in [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md).
 
 | Workload | Blood | External | Ratio | Out bytes (B / E) |
 |---|---|---|---|---|
@@ -106,18 +84,19 @@ Measured on AMD EPYC 9354P (Linux 5.4) with `BLOOD_CPU=native --release --opt 3`
 | `grpc-unary-1000-vs-tonic` (client) | 36.84 ms (27,145 RPC/s) | Go typed `grpc-go` client: 50.22 ms | 1.36x Blood | 256,000 / 256,000 |
 | `grpc-unary-1000-vs-go` (client) | 44.39 ms (22,527 RPC/s) | Go typed `grpc-go` client: 56.21 ms | 1.27x Blood | 256,000 / 256,000 |
 
-Methodology notes: `grpc-server-*` and `grpc-unary-*` run clean echo-only servers across Blood, Go, and Rust with typed structs, `TCP_NODELAY`, and no inspection middleware. `rust-flate2-1.2.0` uses its default pure-Rust `miniz_oxide` backend with reusable `Compress`/`Decompress` state. `blood-pkg-xz` emits larger output (`5,088 B` vs `3,964 B`). `json-8k-parse` applies the same `f64` numeric checksum across all three engines; Blood converts number strings during the timed checksum walk and stores objects as flat key/value arrays instead of `BTreeMap` or `map[string]any`. `yaml-4k-parse` allocates fresh docs per iteration on both sides, with Blood keeping zero-copy scalar slices vs Go `yaml.Node` owned strings.
+Notes: `grpc-server-*` and `grpc-unary-*` use clean echo-only servers with typed structs, `TCP_NODELAY`, and no inspection middleware. `rust-flate2-1.2.0` uses its default pure-Rust `miniz_oxide` backend with reusable `Compress`/`Decompress` state. `blood-pkg-xz` emits larger output (`5,088 B` vs `3,964 B`). `json-8k-parse` runs the same `f64` numeric checksum across all three engines; Blood converts number strings during the timed walk and stores objects as flat key/value arrays (`BTreeMap` in Rust, `map[string]any` in Go). `yaml-4k-parse` allocates fresh docs per iteration on both sides (zero-copy scalar slices in Blood vs owned strings in Go `yaml.Node`).
 
-Native footprint (`benchmarks/BENCHMARK_REPORT.md`): single `blood-interop` binary is `6.0 MiB` with `483.0 us` cold-start (`--help`) and `5.0 MiB` peak RSS in gRPC client mode vs `18.4 MiB` for `grpc-go-oracle`.
+Footprint: `blood-interop` is `6.0 MiB` with `483.0 us` cold-start (`--help`) and `5.0 MiB` peak RSS on `grpc-unary-1000-vs-tonic` (`5.3 MiB` on `grpc-unary-1000-vs-go`) vs `18.4 MiB` for `grpc-go-oracle`.
 
 ## Verification
 
-- **Formal models and contracts** ([.agents/skills/verify-blood-interop/SKILL.md](.agents/skills/verify-blood-interop/SKILL.md)): 13 `pkg/verify` state-space models (`space.is_exhausted()`, `ReachTracker` non-vacuity, 11 live production `verify.Sut` bindings, 2 `@derive(verify.Statechart)` models, 2 `verify.Temporal` liveness proofs, 24 `verify.breaks` mutation kills), `verify.property` / `verify.compare` checks, 5 `ensures` postconditions, 6 `@budget(max_heap_allocs: 0)` proofs, and deterministic `MemFs` / `Clock.Test` tests — all executed uncached under `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_RT_SCRUB=1`.
-- **Empirical harness proof** (`scripts/prove-empirical.sh`): exercises the compiled binaries under 6 injected faults (lying JSON/Markdown/YAML/URL workers, bad `--replay` token, dead gRPC oracle), `SIGINT` process-group reaping, 3x consecutive determinism across all 15 suites, and zero leaked oracle processes.
+Formal checks ([verify-blood-interop](.agents/skills/verify-blood-interop/SKILL.md)) cover 13 `pkg/verify` state-space models (11 live `verify.Sut` bindings, 2 `@derive(verify.Statechart)`, 2 `verify.Temporal` liveness proofs, 24 `verify.breaks` mutation kills), `verify.property` and `verify.compare` checks, 5 `ensures` postconditions, 6 `@budget(max_heap_allocs: 0)` proofs, and `MemFs`/`Clock.Test` tests, all run uncached under `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_RT_SCRUB=1`.
+
+`scripts/prove-empirical.sh` checks the compiled binaries against 6 injected faults (lying JSON, Markdown, YAML, and URL workers, bad `--replay` token, dead gRPC oracle), `SIGINT` process-group reaping, 3x consecutive determinism across all 15 suites, and zero leaked oracle processes.
 
 ## Disclosure
 
-Raw outputs write to `results/private/` (gitignored), and public stdout fails closed through `SuiteReport.redact_for_public`.
+Raw runs stay in gitignored `results/private/`, and public stdout goes through `SuiteReport.redact_for_public`.
 
 - Crashes, traps, hangs, resource exhaustion, or untrusted-input parsing bugs go to `anomalyco/blood`'s [Security Advisories](https://github.com/anomalyco/blood/security/advisories/new) per `.github/SECURITY.md`.
 - Cleared semantic mismatches are filed individually with minimal single-file reproductions and no patches per `anomalyco/blood`'s `CONTRIBUTING.md`.
