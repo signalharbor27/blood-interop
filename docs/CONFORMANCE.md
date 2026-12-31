@@ -1,6 +1,6 @@
 # Conformance Matrix
 
-Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`4,086/4,093` passing across 24 suites in ~0.38 s, 0 divergences, 0 oracle bugs).
+Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`4,097/4,104` passing across 25 suites in ~0.37 s, 0 divergences, 0 oracle bugs).
 
 | Suite | Blood target | External oracle | Result | Scope |
 |---|---|---|---:|---|
@@ -20,6 +20,7 @@ Results on Blood `0.0.28` via `sh scripts/run-all.sh` (`4,086/4,093` passing acr
 | `x509-rfc5280` | `pkg/tls` `verify_server_chain` | Go `crypto/x509` (`go1.27.3`) | 18/18 | RFC 5280 SANs, wildcard/DNS/IP NameConstraints (incl. `GHSA-xgp8-3hg3-c2mh`), `pathLenConstraint`, EKU (`clientAuth`-only reject), validity |
 | `redis` | `pkg/redis` | `redis-server 7.4.12` | 10/10 | RESP2/RESP3, binary/NUL, collections, 1,000-cmd `RespTape` pipeline, `MULTI`/`EXEC`/`WATCH`, Lua, Pub/Sub, `SCAN` |
 | `spanner` | `pkg/grpc` `Channel` (`h2c`) | Cloud Spanner Emulator (`grpc++`) | 6/6 | DDL, sessions, RW txn + gzip DML, streaming `BatchWrite`, 4-way concurrent SQL, `NotFound` reuse |
+| `bsqlite` | `pkg/bsqlite` | Bundled C `libsqlite3 3.51.1` (`sqlite-rs`) | 11/11 | Bidirectional B-tree/types/overflow/FK/UPSERT/RETURNING/SAVEPOINT/VACUUM, WAL (incl. uncheckpointed `NO_CKPT_ON_CLOSE`), `export_bytes`, FTS5, freelist, 3-txn alternating handoff, corrupt fail-closed, `std.Tape` SQL fuzz + `--replay` |
 | `toml` | `pkg/toml` | `toml-test v2.2.0` | 1,360/1,360 | Valid and invalid TOML 1.0.0 and 1.1.0 cases |
 | `md` | `pkg/md` | CommonMark 0.31.2 `spec.json` | 652/652 | Official spec examples (self-checked against `goldmark`) |
 | `yaml` | `pkg/yaml` | `yaml-test-suite data-2022-01-17` | 402/402 | 308 valid `test.event` matches and 94 invalid rejections |

@@ -4,7 +4,7 @@ namespace blood_interop
 /// `blood-interop <all|grpc|grpc-server|h2spec|spanner|parquet|arrow> [flags...]`
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, http1-framing, tls, tls-server, x509, redis, spanner, toml, md, yaml, json, url, compress, parquet, or arrow)")
+    @cli.Command(positional: true, help: "Suite to run (all, grpc, grpc-server, h2spec, http1-framing, tls, tls-server, x509, redis, spanner, bsqlite, toml, md, yaml, json, url, compress, parquet, arrow, or bench-diff)")
     pub suite: str,
     @cli.Command(long: "server-bin", default: "./target/grpc-go-oracle", help: "Path to external gRPC oracle binary")
     pub server_bin: str,
@@ -38,6 +38,8 @@ pub struct Args {
     pub spanner_bin: str,
     @cli.Command(long: "rs-oracle-bin", default: "./target/parquet-arrow-rs", help: "Path to external Rust parquet/arrow oracle binary")
     pub rs_oracle_bin: str,
+    @cli.Command(long: "sqlite-bin", default: "./target/sqlite-rs", help: "Path to external C libsqlite3 oracle binary")
+    pub sqlite_bin: str,
     @cli.Command(long: "oracle-name", default: "grpc-go", help: "Oracle label recorded in gRPC reports")
     pub oracle_name: str,
     @cli.Command(long: "blood-version", default: "0.0.28", help: "Blood toolchain version recorded in reports")
@@ -78,6 +80,16 @@ pub struct Args {
     pub bench_md: str,
     @cli.Command(long: "bench-json", default: "benchmarks/results.json", help: "JSON output path for bench-report")
     pub bench_json: str,
+    @cli.Command(long: "diff-base", default: "", help: "Base results.json path for bench-diff")
+    pub diff_base: str,
+    @cli.Command(long: "diff-head", default: "", help: "Head results.json path for bench-diff")
+    pub diff_head: str,
+    @cli.Command(long: "diff-md", default: "", help: "Optional Markdown output path for bench-diff")
+    pub diff_md: str,
+    @cli.Command(long: "diff-json", default: "", help: "Optional JSON output path for bench-diff")
+    pub diff_json: str,
+    @cli.Command(long: "max-regress-pct", default: "10", help: "Maximum allowed non-noisy slowdown percentage for bench-diff")
+    pub max_regress_pct: u64,
     @cli.Command(long: "host-info", default: "linux-x86_64", help: "Host CPU/kernel summary string for bench-report")
     pub host_info: str,
     @cli.Command(long: "json", help: "Emit redacted public JSON instead of Markdown on stdout")
@@ -141,6 +153,7 @@ pub fn main() -> u8
                 "tls-serve-bench" => run_tls_serve_bench(args),
                 "bench-tls-blood" => run_bench_tls_blood(args)?,
                 "redis" => finish_suite(args, exec_redis(args))?,
+                "bsqlite" => finish_suite(args, bsqlite_interop.run_bsqlite_suite(args.sqlite_bin, args.blood_version, args.seed, args.trials, args.replay))?,
                 "h2spec" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_h2spec(args))? },
                 "spanner" => provide { std.tasks.PoolTasks } { finish_suite(args, exec_spanner(args))? },
                 "toml" => finish_suite(args, exec_toml(args))?,
@@ -161,6 +174,7 @@ pub fn main() -> u8
                 "bench-grpc-blood" => run_bench_grpc_blood(args)?,
                 "bench-footprint" => run_bench_footprint()?,
                 "bench-report" => run_bench_report(args)?,
+                "bench-diff" => run_bench_diff(args)?,
                 other => {
                     std.sys.Stdio.eprintln("error: unknown suite '${other}'")
                     2

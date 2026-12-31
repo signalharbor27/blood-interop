@@ -1,0 +1,773 @@
+/// Bidirectional pure-Blood SQLite 3 (`pkg/bsqlite`) vs official C `libsqlite3` (`sqlite-rs`)
+/// conformance suite, cross-engine file/WAL/FTS5/freelist/alternating handoff checks, corrupt-file
+/// fail-closed guards, and deterministic `std.Tape` differential SQL fuzzer with `bt1_` replay.
+namespace bsqlite_interop
+
+@derive(std.Json)
+priv struct VerifyReq {
+    pub queries: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct VerifyResp {
+    pub ok: bool,
+    pub sqlite_version: str,
+    pub integrity: str,
+    pub foreign_key_violations: u64,
+    pub results: Vec<Vec<Vec<str>>>,
+    pub error: str,
+}
+
+@derive(std.Json)
+priv struct AltResp {
+    pub ok: bool,
+    pub sqlite_version: str,
+    pub integrity: str,
+    pub error: str,
+}
+
+@derive(std.Json)
+priv struct EvalReq {
+    pub sql: str,
+    pub query: str,
+}
+
+@derive(std.Json)
+priv struct EvalResp {
+    pub ok: bool,
+    pub rows: Vec<Vec<str>>,
+    pub error: str,
+}
+
+priv const BSQLITE_FUZZ_SUITE: str = "bsqlite-diff-fuzz"
+priv const MAX_EVAL_REPLY_BYTES: u64 = 4_194_304u64
+
+priv fn hex_u64_16(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib: u64 = (v >> shift) & 0xfu64
+        out.push_byte(digits.byte(nib))
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    out.to_str() catch {
+        err => "hex-err:${err}",
+    }
+}
+
+priv fn format_owned_val(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "null",
+        .Int(i) => "i:${i}",
+        .Real(f) => {
+            let norm = if f == 0.0f64 { 0.0f64 } else { f }
+            "r:${hex_u64_16(norm.to_bits())}"
+        }
+        .Text(bytes) => "t:${std.enc.base64_str(bytes.view_of(), .Standard)}",
+        .Blob(bytes) => "b:${std.enc.base64_str(bytes.view_of(), .Standard)}",
+    }
+}
+
+priv fn format_rowset(rs: bsqlite.RowSet) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.with_capacity(rs.len())
+    for r in 0u64..rs.len() {
+        let row_out: Vec<str> = []
+        if rs.get(r) is .Some(row) {
+            for c in 0u64..row.vals.len() {
+                if rs.cell(r, c) is .Some(cell) {
+                    row_out.push(format_owned_val(cell.to_owned()))
+                }
+            }
+        }
+        out.push(move row_out)
+    }
+    out
+}
+
+priv fn rows_equal(a: [Vec<str>], b: [Vec<str>]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].len() != b[i].len() { return false }
+        for j in 0u64..a[i].len() {
+            if a[i][j] != b[i][j] { return false }
+        }
+    }
+    true
+}
+
+priv fn run_verify_oracle(
+    sqlite_bin: str,
+    db_path: str,
+    queries: Vec<str>,
+    tmp_dir: str,
+    tag: str,
+) -> Result<VerifyResp, str> needs { std.sys.Fs, std.sys.Process } {
+    let qpath = "${tmp_dir}/q-${tag}.json"
+    let qjson = std.json.encode(VerifyReq { queries: queries.clone() })
+    if (try std.sys.write_text(qpath, qjson)) is .Err(e) {
+        return .Err("write queries json failed: ${e}")
+    }
+    let cmd = std.sys.command(sqlite_bin)
+    cmd.args.push("--verify-file")
+    cmd.args.push(db_path.clone())
+    cmd.args.push("--queries")
+    cmd.args.push(qpath)
+    cmd.timeout_ns = 15_000_000_000u64
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Err("sqlite-rs --verify-file io error"),
+        std.sys.Nonzero { .. } => return .Err("sqlite-rs --verify-file exited nonzero"),
+    }
+    let parsed = std.json.decode<VerifyResp>(out.stdout) catch {
+        err => return .Err("decode VerifyResp failed: ${err}"),
+    }
+    .Ok(move parsed)
+}
+
+priv fn query_blood_rows(db_path: str, queries: [str]) -> Result<Vec<Vec<Vec<str>>>, str>
+    needs { std.sys.Fs }
+{
+    let db = bsqlite.Database.open(db_path) catch {
+        err => return .Err("bsqlite.open(${db_path}) failed: ${bsqlite.error_text(err)}"),
+    }
+    defer bsqlite.Database.close(move db)
+    let all: Vec<Vec<Vec<str>>> = Vec.with_capacity(queries.len())
+    for q in queries {
+        let rs = db.query(q) catch {
+            err => return .Err("bsqlite.query('${q}') failed: ${bsqlite.error_text(err)}"),
+        }
+        all.push(format_rowset(rs))
+    }
+    .Ok(move all)
+}
+
+priv fn case_blood_write_types_to_csqlite(sqlite_bin: str, tmp_dir: str, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let db_path = "${tmp_dir}/blood-types.db"
+    let big_blob: Vec<u8> = Vec.with_capacity(9000u64)
+    for i in 0u64..9000u64 {
+        big_blob.push(((i * 37u64 + 11u64) & 255u64).to_u8())
+    }
+    let nul_blob: Vec<u8> = [0x00u8, 0x01u8, 0x00u8, 0xffu8, 0x00u8, 0x42u8]
+    let min_i64: i64 = -9223372036854775807i64 - 1i64
+    let max_i64: i64 = 9223372036854775807i64
+
+    let write_res: Result<Vec<Vec<str>>, str> = {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            err => return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "open_rw failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        defer bsqlite.Database.close(move db)
+        let setup_sql = "PRAGMA foreign_keys = ON;
+            CREATE TABLE parents (pid INTEGER PRIMARY KEY, label TEXT NOT NULL);
+            INSERT INTO parents VALUES (1, 'alpha'), (2, 'beta');
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                pid INTEGER NOT NULL REFERENCES parents(pid) ON DELETE CASCADE,
+                ival INTEGER,
+                rval REAL,
+                tval TEXT,
+                bval BLOB
+            );
+            CREATE INDEX idx_items_pid_ival ON items(pid, ival);"
+        if (try db.exec(setup_sql)) is .Err(err) {
+            return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "setup exec failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+        let p1: Vec<bsqlite.OwnedVal> = [
+            .Int(1i64), .Int(1i64), .Int(min_i64), .Real(-0.5f64),
+            bsqlite.OwnedVal.text("hello 世界 🚀"), bsqlite.OwnedVal.blob(nul_blob.view_of()),
+        ]
+        if (try db.exec_params("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?)", p1.view_of())) is .Err(err) {
+            return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "insert 1 failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+        let p2: Vec<bsqlite.OwnedVal> = [
+            .Int(2i64), .Int(2i64), .Int(max_i64), .Real(3.25f64),
+            bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.blob(big_blob.view_of()),
+        ]
+        if (try db.exec_params("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?)", p2.view_of())) is .Err(err) {
+            return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "insert 2 failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+        // Test UPSERT + RETURNING + SAVEPOINT rollback + VACUUM
+        let ret_rs = db.returning("INSERT INTO items(id, pid, ival, rval, tval, bval) VALUES (1, 1, 99, 1.5, 'updated', NULL) ON CONFLICT(id) DO UPDATE SET ival = excluded.ival RETURNING id, ival") catch {
+            err => return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "upsert returning failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        if ret_rs.len() != 1u64 {
+            return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "expected 1 returning row, got ${ret_rs.len()}", oracle_ref)
+        }
+        let tx_sql = "BEGIN;
+            INSERT INTO items(id, pid, ival, rval, tval, bval) VALUES (3, 1, 30, NULL, NULL, NULL);
+            SAVEPOINT sp1;
+            INSERT INTO items(id, pid, ival, rval, tval, bval) VALUES (99, 1, 999, NULL, 'gone', NULL);
+            ROLLBACK TO sp1;
+            RELEASE sp1;
+            COMMIT;
+            VACUUM;"
+        if (try db.exec(tx_sql)) is .Err(err) {
+            return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "tx+savepoint+vacuum failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+        let rs = db.query("SELECT id, pid, ival, rval, tval, bval FROM items ORDER BY id") catch {
+            err => return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "blood readback failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        .Ok(format_rowset(rs))
+    }
+    let blood_rows = match move write_res {
+        .Ok(r) => r,
+        .Err(e) => return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", e, oracle_ref),
+    }
+
+    let c_resp = match run_verify_oracle(sqlite_bin, db_path, ["SELECT id, pid, ival, rval, tval, bval FROM items ORDER BY id"], tmp_dir, "types") {
+        .Ok(r) => r,
+        .Err(e) => return interop.CaseResult.oracle_bug("blood-write-types-fk-upsert-to-csqlite", e, oracle_ref),
+    }
+    if !c_resp.ok {
+        return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "C sqlite3 integrity/fk failed: ${c_resp.error}", oracle_ref)
+    }
+    if c_resp.results.len() != 1u64 || !rows_equal(blood_rows.view_of(), c_resp.results[0u64].view_of()) {
+        return interop.CaseResult.divergence("blood-write-types-fk-upsert-to-csqlite", "Blood and C sqlite3 rows diverged on types/overflow/upsert/savepoint/vacuum DB", oracle_ref)
+    }
+    interop.CaseResult.pass("blood-write-types-fk-upsert-to-csqlite", "C sqlite3 verified integrity=ok, fk_violations=0, and ${blood_rows.len()} rows (9KiB overflow, NUL blob, UTF-8, UPSERT/RETURNING, SAVEPOINT, VACUUM)", oracle_ref)
+}
+
+priv fn case_blood_wal_to_csqlite(sqlite_bin: str, tmp_dir: str, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let db_path = "${tmp_dir}/blood-wal.db"
+    let blood_rows: Vec<Vec<str>> = {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            err => return interop.CaseResult.divergence("blood-wal-commit-to-csqlite", "open_rw failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        defer bsqlite.Database.close(move db)
+        let sql = "PRAGMA journal_mode = WAL;
+            CREATE TABLE events (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, score INTEGER NOT NULL);
+            CREATE INDEX idx_events_score ON events(score);
+            BEGIN;
+            INSERT INTO events VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30);
+            COMMIT;
+            BEGIN;
+            UPDATE events SET score = 25 WHERE id = 2;
+            DELETE FROM events WHERE id = 1;
+            INSERT INTO events VALUES (4, 'd', 40);
+            COMMIT;"
+        if (try db.exec(sql)) is .Err(err) {
+            return interop.CaseResult.divergence("blood-wal-commit-to-csqlite", "WAL exec failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+        let rs = db.query("SELECT id, tag, score FROM events ORDER BY id") catch {
+            err => return interop.CaseResult.divergence("blood-wal-commit-to-csqlite", "readback failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        format_rowset(rs)
+    }
+    let c_resp = match run_verify_oracle(sqlite_bin, db_path, ["SELECT id, tag, score FROM events ORDER BY id"], tmp_dir, "wal") {
+        .Ok(r) => r,
+        .Err(e) => return interop.CaseResult.oracle_bug("blood-wal-commit-to-csqlite", e, oracle_ref),
+    }
+    if !c_resp.ok || c_resp.results.len() != 1u64 || !rows_equal(blood_rows.view_of(), c_resp.results[0u64].view_of()) {
+        return interop.CaseResult.divergence("blood-wal-commit-to-csqlite", "C sqlite3 WAL verify mismatch: ${c_resp.error}", oracle_ref)
+    }
+    interop.CaseResult.pass("blood-wal-commit-to-csqlite", "Blood WAL commits + close checkpoint verified integrity=ok and ${blood_rows.len()} rows in C sqlite3", oracle_ref)
+}
+
+priv fn case_blood_memory_export_to_csqlite(sqlite_bin: str, tmp_dir: str, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let db_path = "${tmp_dir}/blood-mem-export.db"
+    let (img, blood_rows) = {
+        let db = bsqlite.Database.open_memory_rw() catch {
+            err => return interop.CaseResult.divergence("blood-memory-export-to-csqlite", "open_memory_rw failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        defer bsqlite.Database.close(move db)
+        let sql = "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL);
+            INSERT INTO kv VALUES (1, 'one'), (2, 'two'), (3, 'three');
+            CREATE INDEX idx_kv_v ON kv(v);"
+        if (try db.exec(sql)) is .Err(err) {
+            return interop.CaseResult.divergence("blood-memory-export-to-csqlite", "exec failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+        let rs = db.query("SELECT k, v FROM kv ORDER BY k") catch {
+            err => return interop.CaseResult.divergence("blood-memory-export-to-csqlite", "query failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        let exported = db.export_bytes() catch {
+            err => return interop.CaseResult.divergence("blood-memory-export-to-csqlite", "export_bytes failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        (move exported, format_rowset(rs))
+    }
+    if (try std.sys.Fs.write(db_path, img)) is .Err(e) {
+        return interop.CaseResult.oracle_bug("blood-memory-export-to-csqlite", "write exported db failed: ${e}", oracle_ref)
+    }
+    let c_resp = match run_verify_oracle(sqlite_bin, db_path, ["SELECT k, v FROM kv ORDER BY k"], tmp_dir, "export") {
+        .Ok(r) => r,
+        .Err(e) => return interop.CaseResult.oracle_bug("blood-memory-export-to-csqlite", e, oracle_ref),
+    }
+    if !c_resp.ok || c_resp.results.len() != 1u64 || !rows_equal(blood_rows.view_of(), c_resp.results[0u64].view_of()) {
+        return interop.CaseResult.divergence("blood-memory-export-to-csqlite", "exported image mismatch in C sqlite3: ${c_resp.error}", oracle_ref)
+    }
+    interop.CaseResult.pass("blood-memory-export-to-csqlite", "bsqlite export_bytes (${img.len()}B) verified integrity=ok and ${blood_rows.len()} rows in C sqlite3", oracle_ref)
+}
+
+priv fn case_csqlite_fixture_to_blood(
+    id: str,
+    sqlite_bin: str,
+    db_path: str,
+    queries: [str],
+    tmp_dir: str,
+    oracle_ref: str,
+) -> interop.CaseResult needs { std.sys.Fs, std.sys.Process } {
+    let qvec: Vec<str> = []
+    for q in queries { qvec.push(q.clone()) }
+    let c_resp = match run_verify_oracle(sqlite_bin, db_path, qvec, tmp_dir, id) {
+        .Ok(r) => r,
+        .Err(e) => return interop.CaseResult.oracle_bug(id, e, oracle_ref),
+    }
+    if !c_resp.ok {
+        return interop.CaseResult.oracle_bug(id, "C sqlite3 fixture failed self-check: ${c_resp.error}", oracle_ref)
+    }
+    let b_res = match query_blood_rows(db_path, queries) {
+        .Ok(r) => r,
+        .Err(e) => return interop.CaseResult.divergence(id, e, oracle_ref),
+    }
+    if b_res.len() != c_resp.results.len() {
+        return interop.CaseResult.divergence(id, "query count mismatch", oracle_ref)
+    }
+    for i in 0u64..b_res.len() {
+        if !rows_equal(b_res[i].view_of(), c_resp.results[i].view_of()) {
+            return interop.CaseResult.divergence(id, "query ${i} ('${queries[i]}') differed between C sqlite3 and Blood bsqlite", oracle_ref)
+        }
+    }
+    interop.CaseResult.pass(id, "Blood bsqlite matched C sqlite3 across ${queries.len()} queries on ${id}", oracle_ref)
+}
+
+priv fn case_alternating_handoff(sqlite_bin: str, tmp_dir: str, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let db_path = "${tmp_dir}/alternating.db"
+    // Txn 1: Blood creates & populates
+    {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            err => return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "txn1 open_rw failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        defer bsqlite.Database.close(move db)
+        let sql1 = "CREATE TABLE ledger (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER NOT NULL);
+            CREATE INDEX idx_ledger_owner ON ledger(owner);
+            INSERT INTO ledger VALUES (1, 'blood', 100), (2, 'blood', 200);"
+        if (try db.exec(sql1)) is .Err(err) {
+            return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "txn1 exec failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+    }
+    // Txn 2: Official C sqlite3 opens, verifies integrity, inserts 3/4, updates 1, deletes 2
+    let cmd = std.sys.command(sqlite_bin)
+    cmd.args.push("--alternating")
+    cmd.args.push(db_path.clone())
+    cmd.timeout_ns = 15_000_000_000u64
+    let alt_out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return interop.CaseResult.oracle_bug("alternating-blood-csqlite-blood", "sqlite-rs --alternating io error", oracle_ref),
+        std.sys.Nonzero { .. } => return interop.CaseResult.oracle_bug("alternating-blood-csqlite-blood", "sqlite-rs --alternating exited nonzero", oracle_ref),
+    }
+    let alt = std.json.decode<AltResp>(alt_out.stdout) catch {
+        err => return interop.CaseResult.oracle_bug("alternating-blood-csqlite-blood", "decode AltResp: ${err}", oracle_ref),
+    }
+    if !alt.ok {
+        return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "C sqlite3 alternating txn2 failed: ${alt.error} (${alt.integrity})", oracle_ref)
+    }
+    // Txn 3: Blood reopens, updates row 3, inserts row 5
+    let blood_final: Vec<Vec<str>> = {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            err => return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "txn3 reopen failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        defer bsqlite.Database.close(move db)
+        let sql3 = "BEGIN;
+            UPDATE ledger SET balance = balance + 25 WHERE id = 3;
+            INSERT INTO ledger VALUES (5, 'blood-txn3', 500);
+            COMMIT;"
+        if (try db.exec(sql3)) is .Err(err) {
+            return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "txn3 exec failed: ${bsqlite.error_text(err)}", oracle_ref)
+        }
+        let rs = db.query("SELECT id, owner, balance FROM ledger ORDER BY id") catch {
+            err => return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "txn3 readback failed: ${bsqlite.error_text(err)}", oracle_ref),
+        }
+        format_rowset(rs)
+    }
+    // Final verification by C sqlite3
+    let c_final = match run_verify_oracle(sqlite_bin, db_path, ["SELECT id, owner, balance FROM ledger ORDER BY id"], tmp_dir, "alt-final") {
+        .Ok(r) => r,
+        .Err(e) => return interop.CaseResult.oracle_bug("alternating-blood-csqlite-blood", e, oracle_ref),
+    }
+    let expected: Vec<Vec<str>> = [
+        [format_owned_val(.Int(1i64)), format_owned_val(bsqlite.OwnedVal.text("blood")), format_owned_val(.Int(150i64))],
+        [format_owned_val(.Int(3i64)), format_owned_val(bsqlite.OwnedVal.text("csqlite")), format_owned_val(.Int(325i64))],
+        [format_owned_val(.Int(4i64)), format_owned_val(bsqlite.OwnedVal.text("csqlite")), format_owned_val(.Int(400i64))],
+        [format_owned_val(.Int(5i64)), format_owned_val(bsqlite.OwnedVal.text("blood-txn3")), format_owned_val(.Int(500i64))],
+    ]
+    if !c_final.ok || c_final.results.len() != 1u64 {
+        return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "final alternating verify failed: ${c_final.error}", oracle_ref)
+    }
+    if !rows_equal(blood_final.view_of(), expected.view_of()) || !rows_equal(c_final.results[0u64].view_of(), expected.view_of()) {
+        return interop.CaseResult.divergence("alternating-blood-csqlite-blood", "final alternating ledger did not match expected 4-row handoff state", oracle_ref)
+    }
+    interop.CaseResult.pass("alternating-blood-csqlite-blood", "3-txn Blood -> C sqlite3 -> Blood handoff verified integrity=ok and expected ${blood_final.len()}-row ledger", oracle_ref)
+}
+
+priv fn case_corrupt_files_fail_closed(tmp_dir: str, valid_db: str, oracle_ref: str) -> interop.CaseResult
+    needs { std.sys.Fs }
+{
+    let raw = std.sys.Fs.read(valid_db) catch {
+        err => return interop.CaseResult.oracle_bug("corrupt-db-wal-fail-closed", "read valid db: ${err}", oracle_ref),
+    }
+    // 1. Truncated 50-byte file
+    let trunc_path = "${tmp_dir}/corrupt-trunc.db"
+    let trunc_len = if raw.len() > 50u64 { 50u64 } else { raw.len() }
+    if (try std.sys.Fs.write(trunc_path, raw.view_of()[0u64..trunc_len].to_vec())) is .Err(e) {
+        return interop.CaseResult.oracle_bug("corrupt-db-wal-fail-closed", "write trunc: ${e}", oracle_ref)
+    }
+    match try bsqlite.Database.open(trunc_path) {
+        .Ok(db) => {
+            bsqlite.Database.close(move db)
+            return interop.CaseResult.divergence("corrupt-db-wal-fail-closed", "bsqlite accepted 50-byte truncated DB", oracle_ref)
+        }
+        .Err(_) => (),
+    }
+    // 2. Corrupted magic header
+    let bad_hdr = raw.clone()
+    if bad_hdr.len() >= 16u64 {
+        bad_hdr[0u64] = 0x00u8
+        bad_hdr[1u64] = 0xffu8
+    }
+    let hdr_path = "${tmp_dir}/corrupt-hdr.db"
+    if (try std.sys.Fs.write(hdr_path, bad_hdr)) is .Err(e) {
+        return interop.CaseResult.oracle_bug("corrupt-db-wal-fail-closed", "write hdr: ${e}", oracle_ref)
+    }
+    match try bsqlite.Database.open(hdr_path) {
+        .Ok(db) => {
+            bsqlite.Database.close(move db)
+            return interop.CaseResult.divergence("corrupt-db-wal-fail-closed", "bsqlite accepted corrupted SQLite magic header", oracle_ref)
+        }
+        .Err(_) => (),
+    }
+    // 3. Corrupted page 2 (`parents` B-tree root) header bytes (must fail on open or scan)
+    if raw.len() >= 8192u64 {
+        let bad_p2 = raw.clone()
+        bad_p2[4096u64] = 0xffu8
+        bad_p2[4097u64] = 0xffu8
+        let p2_path = "${tmp_dir}/corrupt-page2.db"
+        if (try std.sys.Fs.write(p2_path, bad_p2)) is .Err(e) {
+            return interop.CaseResult.oracle_bug("corrupt-db-wal-fail-closed", "write p2: ${e}", oracle_ref)
+        }
+        match try bsqlite.Database.open(p2_path) {
+            .Ok(db) => {
+                let qres = try db.query("SELECT * FROM parents")
+                bsqlite.Database.close(move db)
+                if qres is .Ok(_) {
+                    return interop.CaseResult.divergence("corrupt-db-wal-fail-closed", "bsqlite read corrupted page 2 (parents) without error", oracle_ref)
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+    interop.CaseResult.pass("corrupt-db-wal-fail-closed", "truncated header, bad magic, and corrupted page 2 all rejected cleanly with typed bsqlite.Error", oracle_ref)
+}
+
+priv fn build_fuzz_script(mut tape: std.Tape) -> (str, str) {
+    let sql = std.bytes.Bytes.with_capacity(1024u64)
+    sql.push_str("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL);\nCREATE INDEX idx_t_g ON t(g);\n")
+    let n_ops: u64 = tape.uint_span(4u64, 15u64)
+    let in_tx = false
+    let has_sp = false
+    for step in 0u64..n_ops {
+        let op: u64 = tape.pick(7u64)
+        let id: u64 = tape.uint_span(1u64, 8u64)
+        let g: u64 = tape.pick(4u64)
+        let v: i64 = (tape.pick(200u64)).to_i64() - 100i64
+        if op == 0u64 || op == 1u64 {
+            sql.push_str("INSERT OR REPLACE INTO t(id, g, v) VALUES (${id}, ${g}, ${v});\n")
+        } else if op == 2u64 {
+            sql.push_str("UPDATE t SET v = v + ${v} WHERE id = ${id};\n")
+        } else if op == 3u64 {
+            sql.push_str("DELETE FROM t WHERE id = ${id};\n")
+        } else if op == 4u64 && !in_tx {
+            sql.push_str("BEGIN;\n")
+            in_tx = true
+        } else if op == 5u64 && in_tx && !has_sp {
+            sql.push_str("SAVEPOINT sp1;\n")
+            has_sp = true
+        } else if op == 6u64 && has_sp {
+            if (step & 1u64) == 0u64 {
+                sql.push_str("ROLLBACK TO sp1;\nRELEASE sp1;\n")
+            } else {
+                sql.push_str("RELEASE sp1;\n")
+            }
+            has_sp = false
+        } else if in_tx {
+            if (step & 1u64) == 0u64 {
+                sql.push_str("COMMIT;\n")
+            } else {
+                sql.push_str("ROLLBACK;\n")
+            }
+            in_tx = false
+            has_sp = false
+        }
+    }
+    if in_tx {
+        sql.push_str("COMMIT;\n")
+    }
+    let sql_str = sql.to_str() catch {
+        err => "SELECT '${err}';",
+    }
+    (sql_str, "SELECT g, COUNT(*), COALESCE(SUM(v), 0) FROM t GROUP BY g ORDER BY g")
+}
+
+priv fn eval_script_in_blood(sql: str, query: str) -> Result<Vec<Vec<str>>, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_memory_rw() catch {
+        err => return .Err("open_memory_rw: ${bsqlite.error_text(err)}"),
+    }
+    defer bsqlite.Database.close(move db)
+    if (try db.exec(sql)) is .Err(err) {
+        return .Err("exec: ${bsqlite.error_text(err)}")
+    }
+    let rs = db.query(query) catch {
+        err => return .Err("query: ${bsqlite.error_text(err)}"),
+    }
+    .Ok(format_rowset(rs))
+}
+
+priv fn eval_script_in_csqlite(mut child: std.sys.IoChild, sql: str, query: str) -> Result<EvalResp, str> {
+    let req_line = "${std.json.encode(EvalReq { sql: sql.clone(), query: query.clone() })}\n"
+    if (try child.write_all(std.bytes.of_str(req_line).view_of())) is .Err(e) {
+        return .Err("write_all to sqlite-rs eval failed: ${e}")
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let got_nl = false
+    while !got_nl {
+        chunk.clear()
+        let n_res = try child.read_stdout_within(mut chunk, 5_000_000_000u64)
+        let n = match n_res {
+            .Ok(cnt) => cnt,
+            .Err(err) => return .Err("read_stdout_within from sqlite-rs eval failed: ${err}"),
+        }
+        if n == 0u64 {
+            return .Err("sqlite-rs eval closed stdout unexpectedly (EOF)")
+        }
+        let nl = std.bytes.find_byte(chunk.view_of(), 0u64, chunk.len(), '\n')
+        if nl < chunk.len() {
+            if nl + 1u64 < chunk.len() {
+                return .Err("sqlite-rs eval emitted trailing bytes after NDJSON reply")
+            }
+            if nl > 0u64 {
+                buf.push_bytes(chunk.view_of()[0u64..nl])
+            }
+            got_nl = true
+        } else {
+            buf.push_bytes(chunk.view_of())
+            if buf.len() > MAX_EVAL_REPLY_BYTES {
+                return .Err("sqlite-rs eval reply exceeded ${MAX_EVAL_REPLY_BYTES} bytes")
+            }
+        }
+    }
+    let line = buf.to_str() catch {
+        err => return .Err("sqlite-rs eval non-UTF-8 reply: ${err}"),
+    }
+    let parsed = std.json.decode<EvalResp>(line) catch {
+        err => return .Err("decode EvalResp failed: ${err}"),
+    }
+    .Ok(move parsed)
+}
+
+priv enum FuzzCheck {
+    Match,
+    Divergence { detail: str },
+    OracleErr { detail: str },
+}
+
+priv fn check_one_fuzz_tape(
+    mut child: std.sys.IoChild,
+    mut tape: std.Tape,
+) -> FuzzCheck needs { std.sys.Fs } {
+    let (sql, query) = build_fuzz_script(mut tape)
+    let c_resp = match eval_script_in_csqlite(mut child, sql, query) {
+        .Ok(r) => r,
+        .Err(e) => return .OracleErr { detail: e },
+    }
+    let b_res = eval_script_in_blood(sql, query)
+    match move b_res {
+        .Ok(b_rows) => {
+            if !c_resp.ok {
+                return .Divergence { detail: "Blood accepted SQL script that C sqlite3 rejected (${c_resp.error})" }
+            }
+            if !rows_equal(b_rows.view_of(), c_resp.rows.view_of()) {
+                return .Divergence { detail: "Blood and C sqlite3 aggregate query results diverged" }
+            }
+            .Match
+        }
+        .Err(b_err) => {
+            if c_resp.ok {
+                return .Divergence { detail: "Blood rejected valid SQL script accepted by C sqlite3: ${b_err}" }
+            }
+            .Match
+        }
+    }
+}
+
+priv fn validate_strict_replay(t: std.Tape, expected_draws: u64) -> Option<str> {
+    if t.bad is .Some { .. } {
+        return .Some("strict replay drifted from recorded draws (at=${t.at} of ${expected_draws})")
+    }
+    if t.at != expected_draws {
+        return .Some("strict replay draw count mismatch (consumed=${t.at}, recorded=${expected_draws})")
+    }
+    .None
+}
+
+priv fn decode_bsqlite_replay(token: str) -> Result<std.tape.Replay, str> {
+    try {
+        .Ok(std.tape.decode_token(token)?)
+    } catch {
+        std.Malformed { at } => .Err("malformed replay token at byte ${at}"),
+        std.Overflow {} => .Err("replay token exceeds bounds"),
+    }
+}
+
+priv fn case_diff_fuzz_sql(
+    sqlite_bin: str,
+    seed: u64,
+    trials: u64,
+    replay_tok: str,
+    oracle_ref: str,
+) -> interop.CaseResult needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(sqlite_bin)
+    cmd.args.push("--eval-ndjson")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        err => return interop.CaseResult.oracle_bug("diff-fuzz-sql-vs-csqlite", "spawn sqlite-rs --eval-ndjson failed: ${err}", oracle_ref),
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    if replay_tok.len() > 0u64 {
+        let replay = match decode_bsqlite_replay(replay_tok) {
+            .Ok(r) => r,
+            .Err(err) => return interop.CaseResult.oracle_bug("diff-fuzz-sql-vs-csqlite", "invalid replay token '${replay_tok}': ${err}", oracle_ref),
+        }
+        if replay.suite != BSQLITE_FUZZ_SUITE {
+            return interop.CaseResult.oracle_bug("diff-fuzz-sql-vs-csqlite", "replay token suite mismatch: expected '${BSQLITE_FUZZ_SUITE}', got '${replay.suite}'", oracle_ref)
+        }
+        let recorded_len = replay.draws.len()
+        if recorded_len == 0u64 {
+            return interop.CaseResult.oracle_bug("diff-fuzz-sql-vs-csqlite", "replay token '${replay_tok}' decoded to 0 draws", oracle_ref)
+        }
+        let tape = std.Tape.replaying_strict(replay.draws)
+        let res = check_one_fuzz_tape(mut child, mut tape)
+        if validate_strict_replay(tape, recorded_len) is .Some(drift_err) {
+            return interop.CaseResult.oracle_bug("diff-fuzz-sql-vs-csqlite", "replay token '${replay_tok}' failed exact replay: ${drift_err}", oracle_ref)
+        }
+        return match res {
+            .Match => interop.CaseResult.pass("diff-fuzz-sql-vs-csqlite", "replay token ${replay_tok} (${recorded_len} draws) matched C sqlite3", oracle_ref),
+            .Divergence { detail } => interop.CaseResult.divergence("diff-fuzz-sql-vs-csqlite", "replay ${replay_tok} diverged: ${detail}", oracle_ref),
+            .OracleErr { detail } => interop.CaseResult.oracle_bug("diff-fuzz-sql-vs-csqlite", "replay ${replay_tok} oracle error: ${detail}", oracle_ref),
+        }
+    }
+
+    let n_trials = if trials == 0u64 { 25u64 } else { trials }
+    for i in 0u64..n_trials {
+        let trial_seed = seed.wrapping_add(i.wrapping_mul(7919u64))
+        let tape = std.tape.fresh_biased(trial_seed)
+        match check_one_fuzz_tape(mut child, mut tape) {
+            .Match => (),
+            .OracleErr { detail } => return interop.CaseResult.oracle_bug("diff-fuzz-sql-vs-csqlite", "trial ${i} (seed=${trial_seed}) oracle error: ${detail}", oracle_ref),
+            .Divergence { detail } => {
+                let tok = std.tape.replay_token(BSQLITE_FUZZ_SUITE, trial_seed, tape.used_draws())
+                return interop.CaseResult.divergence("diff-fuzz-sql-vs-csqlite", "trial ${i} (replay=${tok}): ${detail}", oracle_ref)
+            }
+        }
+    }
+    interop.CaseResult.pass("diff-fuzz-sql-vs-csqlite", "${n_trials} deterministic std.Tape SQL txn/savepoint/agg trials (seed=${seed}) matched C sqlite3", oracle_ref)
+}
+
+/// Runs the full 11-case bidirectional `pkg/bsqlite` vs bundled official C `libsqlite3` suite.
+pub fn run_bsqlite_suite(
+    sqlite_bin: str,
+    blood_version: str,
+    seed: u64,
+    trials: u64,
+    replay_tok: str,
+) -> Result<interop.SuiteReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "blood-interop-bsqlite") catch {
+        err => return .Err("failed to allocate exclusive temp dir: ${err}"),
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let tmp_dir = std.r#test.TempDir.path(tmp)
+
+    let cmd = std.sys.command(sqlite_bin)
+    cmd.args.push("--create-fixtures")
+    cmd.args.push(tmp_dir.clone())
+    cmd.timeout_ns = 15_000_000_000u64
+    let fix_out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Err("failed to run '${sqlite_bin} --create-fixtures'"),
+        std.sys.Nonzero { .. } => return .Err("'${sqlite_bin} --create-fixtures' exited nonzero"),
+    }
+    let sqlite_ver = fix_out.stdout.trim()
+    let oracle_ref = "${sqlite_ver} (bundled C libsqlite3)"
+    let meta = interop.SuiteMeta {
+        suite: "bsqlite-csqlite3",
+        blood_version: blood_version.clone(),
+        oracle_name: "sqlite-rs",
+        oracle_version: sqlite_ver,
+    }
+
+    if replay_tok.len() > 0u64 {
+        let cases: Vec<interop.CaseResult> = [
+            case_diff_fuzz_sql(sqlite_bin, seed, trials, replay_tok, oracle_ref),
+        ]
+        return .Ok(interop.SuiteReport.from_cases(meta, move cases))
+    }
+
+    let cases: Vec<interop.CaseResult> = [
+        case_blood_write_types_to_csqlite(sqlite_bin, tmp_dir, oracle_ref),
+        case_blood_wal_to_csqlite(sqlite_bin, tmp_dir, oracle_ref),
+        case_blood_memory_export_to_csqlite(sqlite_bin, tmp_dir, oracle_ref),
+        case_csqlite_fixture_to_blood(
+            "csqlite-btree-types-to-blood",
+            sqlite_bin,
+            "${tmp_dir}/btree_types.db",
+            [
+                "SELECT id, pid, ival, rval, tval, bval FROM items ORDER BY id",
+                "SELECT p.label, COUNT(i.id) FROM parents p LEFT JOIN items i ON i.pid = p.pid GROUP BY p.pid ORDER BY p.pid",
+            ],
+            tmp_dir,
+            oracle_ref,
+        ),
+        case_csqlite_fixture_to_blood(
+            "csqlite-wal-uncheckpointed-to-blood",
+            sqlite_bin,
+            "${tmp_dir}/wal_uncheckpointed.db",
+            ["SELECT seq, tag, val FROM log ORDER BY seq"],
+            tmp_dir,
+            oracle_ref,
+        ),
+        case_csqlite_fixture_to_blood(
+            "csqlite-fts5-to-blood",
+            sqlite_bin,
+            "${tmp_dir}/fts5.db",
+            [
+                "SELECT rowid, title FROM docs WHERE docs MATCH 'Blood' ORDER BY rowid",
+                "SELECT rowid, title FROM docs WHERE docs MATCH 'SQLite' ORDER BY rowid",
+            ],
+            tmp_dir,
+            oracle_ref,
+        ),
+        case_csqlite_fixture_to_blood(
+            "csqlite-freelist-to-blood",
+            sqlite_bin,
+            "${tmp_dir}/freelist.db",
+            ["SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM scratch"],
+            tmp_dir,
+            oracle_ref,
+        ),
+        case_csqlite_fixture_to_blood(
+            "csqlite-vacuumed-to-blood",
+            sqlite_bin,
+            "${tmp_dir}/vacuumed.db",
+            ["SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM scratch"],
+            tmp_dir,
+            oracle_ref,
+        ),
+        case_alternating_handoff(sqlite_bin, tmp_dir, oracle_ref),
+        case_corrupt_files_fail_closed(tmp_dir, "${tmp_dir}/btree_types.db", oracle_ref),
+        case_diff_fuzz_sql(sqlite_bin, seed, trials, "", oracle_ref),
+    ]
+    .Ok(interop.SuiteReport.from_cases(meta, move cases))
+}

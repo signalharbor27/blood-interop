@@ -262,6 +262,18 @@ pub fn run_all(args: Args) -> u8
                 timed_report(exec_parquet_or_arrow(args, true), "arrow-ipc", "arrow-rs", args.blood_version, t0)
             }
         }
+        let t_bsqlite: std.tasks.Task<Option<interop.SuiteReport>, std.tasks.NoError> = fork {
+            if !only_matches(only, "bsqlite") { no_report() } else {
+                let t0 = std.perf.now_ns()
+                timed_report(
+                    bsqlite_interop.run_bsqlite_suite(args.sqlite_bin, args.blood_version, args.seed, args.trials, args.replay),
+                    "bsqlite-libsqlite3",
+                    "sqlite-c",
+                    args.blood_version,
+                    t0,
+                )
+            }
+        }
         let spanner_rep: Option<interop.SuiteReport> = if !only_matches(only, "spanner") {
             .None
         } else if !has_spanner {
@@ -274,7 +286,7 @@ pub fn run_all(args: Args) -> u8
             timed_report(exec_spanner(args), "grpc-spanner-cpp", "cloud-spanner-emulator", args.blood_version, t0)
         }
         let out: Vec<interop.SuiteReport> = []
-        let joined: [Option<interop.SuiteReport>; 24] = [
+        let joined: [Option<interop.SuiteReport>; 25] = [
             std.tasks.Task.join_ok(move t_go),
             std.tasks.Task.join_ok(move t_tonic),
             std.tasks.Task.join_ok(move t_srv),
@@ -291,6 +303,7 @@ pub fn run_all(args: Args) -> u8
             std.tasks.Task.join_ok(move t_x509),
             std.tasks.Task.join_ok(move t_redis),
             move spanner_rep,
+            std.tasks.Task.join_ok(move t_bsqlite),
             std.tasks.Task.join_ok(move t_toml),
             std.tasks.Task.join_ok(move t_md),
             std.tasks.Task.join_ok(move t_yaml),

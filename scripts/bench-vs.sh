@@ -52,8 +52,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 BENCH_BUILD_STAMP="$ROOT/target/.bench-native-built"
+BENCH_STAMP_HEADER='# BLOOD_CPU=native GOAMD64=v3 RUSTFLAGS=-C target-cpu=native CFLAGS=-O3 -march=native'
 GO_BENCH_BINS="grpc-go-oracle commonmark-oracle toml-test-oracle json-suite-oracle yaml-test-oracle wpt-url-oracle http1-oracle tls-oracle"
-ALL_BENCH_BINS="target/blood-interop target/grpc-go-oracle target/commonmark-oracle target/toml-test-oracle target/json-suite-oracle target/yaml-test-oracle target/wpt-url-oracle target/http1-oracle target/tls-oracle target/compress-rs target/parquet-arrow-rs target/grpc-tonic-rs target/tls-rustls-rs"
+ALL_BENCH_BINS="target/blood-interop target/grpc-go-oracle target/commonmark-oracle target/toml-test-oracle target/json-suite-oracle target/yaml-test-oracle target/wpt-url-oracle target/http1-oracle target/tls-oracle target/compress-rs target/parquet-arrow-rs target/grpc-tonic-rs target/tls-rustls-rs target/sqlite-rs"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     BLOOD_CPU_EFF="${BLOOD_CPU:-native}"
@@ -72,9 +73,10 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd oracles/parquet-arrow-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/parquet-arrow-rs ../../target/parquet-arrow-rs)
     (cd oracles/grpc-tonic-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/grpc-tonic-rs ../../target/grpc-tonic-rs)
     (cd oracles/tls-rustls-rs && RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/tls-rustls-rs ../../target/tls-rustls-rs)
+    (cd oracles/sqlite-rs && CFLAGS="-O3 -march=native" RUSTFLAGS="-C target-cpu=native" cargo build --locked --release && cp target/release/sqlite-rs ../../target/sqlite-rs)
     if [ "$BLOOD_CPU_EFF" = "native" ]; then
         {
-            printf '# BLOOD_CPU=native GOAMD64=v3 RUSTFLAGS=-C target-cpu=native\n'
+            printf '%s\n' "$BENCH_STAMP_HEADER"
             sha256sum $ALL_BENCH_BINS
         } > "$BENCH_BUILD_STAMP"
     fi
@@ -85,6 +87,17 @@ else
     fi
     if [ "${BLOOD_CPU:-native}" != "native" ]; then
         echo "error: SKIP_BUILD=1 requires BLOOD_CPU=native (got '${BLOOD_CPU}')" >&2
+        exit 2
+    fi
+    STAMP_HDR=$(head -n 1 "$BENCH_BUILD_STAMP")
+    if [ "$STAMP_HDR" != "$BENCH_STAMP_HEADER" ]; then
+        echo "error: SKIP_BUILD=1 build stamp header mismatch (got '$STAMP_HDR', want '$BENCH_STAMP_HEADER'; rerun without SKIP_BUILD=1)" >&2
+        exit 2
+    fi
+    WANT_BINS=$(printf '%s\n' $ALL_BENCH_BINS | LC_ALL=C sort)
+    HAVE_BINS=$(grep -v '^#' "$BENCH_BUILD_STAMP" | awk '{print $2}' | LC_ALL=C sort)
+    if [ "$HAVE_BINS" != "$WANT_BINS" ]; then
+        echo "error: SKIP_BUILD=1 build stamp binary list does not match current benchmark targets (rerun without SKIP_BUILD=1)" >&2
         exit 2
     fi
     if ! grep -v '^#' "$BENCH_BUILD_STAMP" | sha256sum -c --status -; then
@@ -104,7 +117,7 @@ echo "==> Generating deterministic shared fixtures in $FIX_DIR"
 
 echo "==> Running Blood pure-native + awslc benchmarks (single-core)"
 BLOOD_SINGLE_ONLY=""
-for w in compress zstd lz4 gzip xz json toml yaml url md parquet arrow crypto; do
+for w in compress zstd lz4 gzip xz json toml yaml url md parquet arrow crypto bsqlite; do
     if want "$w"; then
         if [ -z "$BLOOD_SINGLE_ONLY" ]; then BLOOD_SINGLE_ONLY="$w"; else BLOOD_SINGLE_ONLY="$BLOOD_SINGLE_ONLY,$w"; fi
     fi
@@ -190,6 +203,11 @@ if want crypto; then
     echo "==> Running Go stdlib & Rust aws-lc-rs/argon2 crypto benchmarks (single-core pinned)"
     $PIN_CPU ./target/tls-oracle --bench-crypto --bench-dir "$FIX_DIR" > "$RAW_DIR/crypto-go.json"
     $PIN_CPU ./target/tls-rustls-rs --bench-crypto --bench-dir "$FIX_DIR" > "$RAW_DIR/crypto-rust.json"
+fi
+
+if want bsqlite; then
+    echo "==> Running C libsqlite3 benchmarks (single-core pinned)"
+    $PIN_CPU ./target/sqlite-rs --bench > "$RAW_DIR/sqlite-c.json"
 fi
 
 SRV_PORT=""

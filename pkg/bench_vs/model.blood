@@ -356,8 +356,16 @@ priv fn fmt_throughput(workload: str, input_bytes: u64, ns: u64) -> str {
         let rps: u64 = 4_000_000_000_000u64 / ns
         return "${rps} req/s"
     }
-    if workload == "parquet-64k-filter-sum" {
+    if workload == "parquet-64k-filter-sum" || workload == "bsqlite-range-agg-10k" {
         let qps: u64 = 1_000_000_000u64 / ns
+        return "${qps} q/s"
+    }
+    if workload == "bsqlite-insert-1000" {
+        let rows_per_sec: u64 = 1_000_000_000_000u64 / ns
+        return "${rows_per_sec} row/s"
+    }
+    if workload == "bsqlite-point-lookup-1000" {
+        let qps: u64 = 1_000_000_000_000u64 / ns
         return "${qps} q/s"
     }
     // MiB/s * 10 = (input_bytes * 10 * 1e9) / (ns * 1048576)
@@ -447,7 +455,7 @@ pub fn build_comparison_report_with_footprints(
     let md = std.bytes.Bytes.new()
     md.push_str("# Blood vs External Head-to-Head Benchmarks\n\n")
     md.push_str("- **Blood toolchain:** `blood ${blood_version}` (`BLOOD_CPU=native --release --opt 3`)\n")
-    md.push_str("- **External builds:** Rust/C `RUSTFLAGS=\"-C target-cpu=native\" cargo build --locked --release`; Go `GOAMD64=v3 go build`\n")
+    md.push_str("- **External builds:** Rust/C `RUSTFLAGS=\"-C target-cpu=native\" cargo build --locked --release` (bundled SQLite with `CFLAGS=\"-O3 -march=native\"`); Go `GOAMD64=v3 go build`\n")
     md.push_str("- **Host:** ${host_info}\n")
     md.push_str("- **Methodology:** Shared byte-exact fixtures, verified output checksum parity (FNV-1a 64 or structural DOM/row checksum), pinned single-core (`taskset`) and 8-core (`taskset`) affinity across all engines, 120 ms warmup, 9 × 180 ms samples, CV > 5.0% flagged `NOISY`, compressed sizes shown side-by-side.\n")
     let ck_status = if comparisons.len() == 0u64 {
@@ -478,6 +486,7 @@ pub fn build_comparison_report_with_footprints(
     md.push_str("- `yaml-4k-parse` allocates fresh docs per iteration on every engine (`ParseScratch`/`Doc` zero-copy scalar slices in Blood vs `yaml-rust2` DOM in Rust and `yaml.Node` in Go).\n")
     md.push_str("- `grpc-server-*`, `http1-keepalive-4000`, and `tls13-server-*` run clean echo-only servers with no inspection middleware and are timed from the client process (Peak RSS shown as `n/a`). Sequential single-process workloads share process `VmHWM`.\n")
     md.push_str("- `aes256-gcm-64k` and `ed25519-sign-verify` invoke Blood's stateless `crypto.Crypto` service (per-call AES context init / Ed25519 seed expansion), whereas Go and Rust prepare reusable cipher/keypair handles outside the timed loop.\n")
+    md.push_str("- `bsqlite-*` compares pure-Blood `pkg/bsqlite` directly against bundled official C `libsqlite3` (`sqlite-c-3.51.1`, `SQLITE_OPEN_NO_MUTEX`, zero-copy column reads) on identical `:memory:` tables, prepared statements, and FNV-1a row checksums.\n")
 
     if footprints.len() > 0u64 {
         md.push_str("\n## Footprint & Cold-Start (Native Binaries)\n\n")

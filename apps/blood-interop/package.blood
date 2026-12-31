@@ -25,7 +25,8 @@ Package {
         Dep { name: "parquet_interop", caps: [.Process, .Scheduler] }
         Dep { name: "redis_interop", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tls_interop", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "bench_vs", caps: [.Clock, .Fs, .Scheduler] }
+        Dep { name: "bsqlite_interop", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bench_vs", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood, caps: [] }

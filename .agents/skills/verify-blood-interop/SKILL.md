@@ -11,7 +11,7 @@ Run Blood's uncached `pkg/verify` state-space models, `ensures` postconditions, 
 
 ## When to Use
 
-- After editing any covered package (`pkg/interop`, `pkg/h2_interop`, `pkg/tls_interop`, `pkg/parquet_interop`, `pkg/redis_interop`, `pkg/compress_interop`, `pkg/yaml_interop`, `pkg/md_interop`, `pkg/bench_vs`, `pkg/grpc_interop`, `pkg/spanner_interop`, `pkg/{toml,json,url}_interop`, or `apps/blood-interop`)
+- After editing any covered package (`pkg/interop`, `pkg/h2_interop`, `pkg/tls_interop`, `pkg/bsqlite_interop`, `pkg/parquet_interop`, `pkg/redis_interop`, `pkg/compress_interop`, `pkg/yaml_interop`, `pkg/md_interop`, `pkg/bench_vs`, `pkg/grpc_interop`, `pkg/spanner_interop`, `pkg/{toml,json,url}_interop`, or `apps/blood-interop`)
 - When triaging a failing `pkg/verify` model, `conform.*` mismatch, or `ensures_violation`
 
 ## When Not to Use

@@ -1,0 +1,14 @@
+/// `bsqlite_interop`: bidirectional pure-Blood SQLite 3 (`pkg/bsqlite`) vs official C `libsqlite3`
+/// conformance suite, differential `std.Tape` fuzzer, and `pkg/verify` transaction/savepoint model.
+Package {
+    name: "bsqlite_interop"
+    src: "."
+    caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "interop", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

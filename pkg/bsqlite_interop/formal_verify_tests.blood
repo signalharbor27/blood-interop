@@ -1,0 +1,486 @@
+/// Formal verification (`pkg/verify`) model of Blood `pkg/bsqlite`'s transaction,
+/// savepoint (`sp1`), `ROLLBACK TO`, `RELEASE`, `COMMIT`, and `ROLLBACK` atomicity contract.
+/// Drives a live in-memory `bsqlite.Database` across every reachable state and kills a broken
+/// mutant expecting `ROLLBACK TO sp1` to leave savepoint rows visible.
+namespace bsqlite_interop
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv enum TxPhase {
+    @verify.Statechart(initial: true, to: "InTx", via: "begin")
+    Idle,
+    @verify.Statechart(to: "Idle, InSavepoint", via: "tx_op")
+    InTx,
+    @verify.Statechart(to: "InTx, Idle", via: "sp_op")
+    InSavepoint,
+}
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv struct BsqliteTxState {
+    pub phase: TxPhase,
+    pub committed: u8,
+    pub tx_added: u8,
+    pub sp_added: u8,
+    pub sp_rolled_back: bool,
+    pub saw_sp_rollback: bool,
+    pub saw_sp_release_after_rb: bool,
+    pub saw_tx_rollback: bool,
+}
+
+@derive(Copy, Eq)
+priv enum BsqliteTxAct {
+    Begin,
+    InsertRow,
+    Savepoint,
+    RollbackToSp,
+    ReleaseSp,
+    Commit,
+    Rollback,
+    Done,
+}
+
+@derive(Copy)
+priv struct BsqliteTxModel {
+    pub bug_rollback_keeps_sp: bool = false,
+}
+
+impl verify.Model<BsqliteTxState, BsqliteTxAct> for BsqliteTxModel {
+    fn init(_m: Self, mut out: Vec<BsqliteTxState>) {
+        out.push(BsqliteTxState {
+            phase: .Idle,
+            committed: 0u8,
+            tx_added: 0u8,
+            sp_added: 0u8,
+            sp_rolled_back: false,
+            saw_sp_rollback: false,
+            saw_sp_release_after_rb: false,
+            saw_tx_rollback: false,
+        })
+    }
+
+    fn actions(_m: Self, s: BsqliteTxState, mut out: Vec<BsqliteTxAct>) {
+        match s.phase {
+            .Idle => {
+                if s.committed < 2u8 {
+                    out.push(.Begin)
+                }
+                out.push(.Done)
+            }
+            .InTx => {
+                if s.committed + s.tx_added < 2u8 {
+                    out.push(.InsertRow)
+                }
+                out.push(.Savepoint)
+                out.push(.Commit)
+                out.push(.Rollback)
+            }
+            .InSavepoint => {
+                if s.committed + s.tx_added + s.sp_added < 2u8 && s.sp_added == 0u8 {
+                    out.push(.InsertRow)
+                }
+                out.push(.RollbackToSp)
+                out.push(.ReleaseSp)
+                out.push(.Rollback)
+            }
+        }
+    }
+
+    fn step(m: Self, s: BsqliteTxState, a: BsqliteTxAct) -> Option<BsqliteTxState> {
+        match s.phase {
+            .Idle => match a {
+                .Begin => if s.committed < 2u8 {
+                    .Some(BsqliteTxState { phase: .InTx, ..s })
+                } else { .None },
+                .Done => .Some(s),
+                _ => .None,
+            },
+            .InTx => match a {
+                .InsertRow => if s.committed + s.tx_added < 2u8 {
+                    .Some(BsqliteTxState { tx_added: s.tx_added + 1u8, ..s })
+                } else { .None },
+                .Savepoint => .Some(BsqliteTxState { phase: .InSavepoint, sp_added: 0u8, sp_rolled_back: false, ..s }),
+                .Commit => .Some(BsqliteTxState {
+                    phase: .Idle,
+                    committed: s.committed + s.tx_added,
+                    tx_added: 0u8,
+                    sp_added: 0u8,
+                    sp_rolled_back: false,
+                    ..s
+                }),
+                .Rollback => .Some(BsqliteTxState {
+                    phase: .Idle,
+                    tx_added: 0u8,
+                    sp_added: 0u8,
+                    sp_rolled_back: false,
+                    saw_tx_rollback: true,
+                    ..s
+                }),
+                _ => .None,
+            },
+            .InSavepoint => match a {
+                .InsertRow => if s.committed + s.tx_added + s.sp_added < 2u8 && s.sp_added == 0u8 {
+                    .Some(BsqliteTxState { sp_added: 1u8, ..s })
+                } else { .None },
+                .RollbackToSp => {
+                    let kept_sp = if m.bug_rollback_keeps_sp { s.sp_added } else { 0u8 }
+                    .Some(BsqliteTxState {
+                        phase: .InSavepoint,
+                        sp_added: kept_sp,
+                        sp_rolled_back: true,
+                        saw_sp_rollback: true,
+                        ..s
+                    })
+                }
+                .ReleaseSp => .Some(BsqliteTxState {
+                    phase: .InTx,
+                    tx_added: s.tx_added + s.sp_added,
+                    sp_added: 0u8,
+                    sp_rolled_back: false,
+                    saw_sp_release_after_rb: s.saw_sp_release_after_rb || s.sp_rolled_back,
+                    ..s
+                }),
+                .Rollback => .Some(BsqliteTxState {
+                    phase: .Idle,
+                    tx_added: 0u8,
+                    sp_added: 0u8,
+                    sp_rolled_back: false,
+                    saw_tx_rollback: true,
+                    ..s
+                }),
+                _ => .None,
+            },
+        }
+    }
+
+    fn check(_m: Self, s: BsqliteTxState, mut broken: Vec<verify.FailureId>) {
+        if s.committed + s.tx_added + s.sp_added > 2u8 {
+            broken.push(verify.FailureId.invariant("bsqlite_row_bound", .Custom("exceeded")))
+        }
+        if (s.phase is .Idle) && (s.tx_added != 0u8 || s.sp_added != 0u8) {
+            broken.push(verify.FailureId.invariant("bsqlite_idle_clean", .Custom("dirty_idle")))
+        }
+    }
+}
+
+impl verify.Named<BsqliteTxAct> for BsqliteTxModel {
+    fn action_name(_m: Self, a: BsqliteTxAct) -> str {
+        match a {
+            .Begin => "begin",
+            .InsertRow => "insert_row",
+            .Savepoint => "savepoint",
+            .RollbackToSp => "rollback_to_sp",
+            .ReleaseSp => "release_sp",
+            .Commit => "commit",
+            .Rollback => "rollback",
+            .Done => "done",
+        }
+    }
+}
+
+priv fn replay_bsqlite_trace(trace: [u8], verify_sp_active: bool) -> (u8, bool, bool) {
+    provide { std.sys.MemFs } {
+        let .Ok(db) = try bsqlite.Database.open_memory_rw() else { return (255u8, false, false) }
+        defer bsqlite.Database.close(move db)
+        if (try db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER NOT NULL)")) is .Err(_) {
+            return (255u8, false, false)
+        }
+        for code in trace {
+            let sql = if code == 0u8 {
+                "BEGIN"
+            } else if code == 1u8 {
+                "INSERT INTO t(v) VALUES (1)"
+            } else if code == 2u8 {
+                "SAVEPOINT sp1"
+            } else if code == 3u8 {
+                "ROLLBACK TO sp1"
+            } else if code == 4u8 {
+                "RELEASE sp1"
+            } else if code == 5u8 {
+                "COMMIT"
+            } else {
+                "ROLLBACK"
+            }
+            if (try db.exec(sql)) is .Err(_) {
+                return (255u8, false, false)
+            }
+        }
+        let .Ok(rs) = try db.query("SELECT COUNT(*) FROM t") else { return (255u8, false, false) }
+        let cnt: u8 = if rs.cell(0u64, 0u64) is .Some(v) {
+            if v.as_i64() is .Some(n) { n.to_u8() } else { 255u8 }
+        } else { 255u8 }
+        let in_tx = db.is_in_transaction()
+        // When the model says `sp1` is active (including after `ROLLBACK TO sp1` on both
+        // touched and untouched savepoints), prove `RELEASE sp1` succeeds on this exact
+        // live trace before any snapshot restore can substitute a canonical prefix.
+        let sp_ok = if verify_sp_active {
+            (try db.exec("RELEASE sp1")) is .Ok(_)
+        } else { true }
+        (cnt, in_tx, sp_ok)
+    }
+}
+
+priv fn canonical_trace(
+    phase: TxPhase,
+    committed: u8,
+    tx_added: u8,
+    sp_added: u8,
+    sp_rolled_back: bool,
+) -> Vec<u8> {
+    let tr: Vec<u8> = []
+    for _ in 0u8..committed {
+        tr.push(1u8)
+    }
+    if !(phase is .Idle) {
+        tr.push(0u8)
+        for _ in 0u8..tx_added {
+            tr.push(1u8)
+        }
+    }
+    if phase is .InSavepoint {
+        tr.push(2u8)
+        if sp_rolled_back {
+            // Preserve the live post-`ROLLBACK TO sp1` savepoint state so a bug that
+            // drops `sp1` on rollback fails on subsequent `RELEASE sp1` or `ROLLBACK TO sp1`.
+            tr.push(1u8)
+            tr.push(3u8)
+        }
+        for _ in 0u8..sp_added {
+            tr.push(1u8)
+        }
+    }
+    tr
+}
+
+@derive(Copy, Eq, Hash)
+priv struct BsqliteSnap {
+    pub phase: TxPhase,
+    pub committed: u8,
+    pub tx_added: u8,
+    pub sp_added: u8,
+    pub sp_rolled_back: bool,
+    pub saw_sp_rollback: bool,
+    pub saw_sp_release_after_rb: bool,
+    pub saw_tx_rollback: bool,
+}
+
+priv struct BsqliteSut {
+    pub trace: Vec<u8>,
+    pub phase: TxPhase,
+    pub committed: u8,
+    pub tx_added: u8,
+    pub sp_added: u8,
+    pub sp_rolled_back: bool,
+    pub saw_sp_rollback: bool,
+    pub saw_sp_release_after_rb: bool,
+    pub saw_tx_rollback: bool,
+    pub last_ok: bool,
+}
+
+priv fn BsqliteSut.check_live(mut sut: BsqliteSut) {
+    let (live_cnt, live_in_tx, ok) = replay_bsqlite_trace(sut.trace.view_of(), sut.phase is .InSavepoint)
+    let want_cnt: u8 = sut.committed + sut.tx_added + sut.sp_added
+    let want_in_tx: bool = !(sut.phase is .Idle)
+    sut.last_ok = ok && (live_cnt == want_cnt) && (live_in_tx == want_in_tx)
+}
+
+impl verify.Snapshot<BsqliteSnap> for BsqliteSut {
+    fn save(sut: Self) -> BsqliteSnap {
+        BsqliteSnap {
+            phase: sut.phase,
+            committed: sut.committed,
+            tx_added: sut.tx_added,
+            sp_added: sut.sp_added,
+            sp_rolled_back: sut.sp_rolled_back,
+            saw_sp_rollback: sut.saw_sp_rollback,
+            saw_sp_release_after_rb: sut.saw_sp_release_after_rb,
+            saw_tx_rollback: sut.saw_tx_rollback,
+        }
+    }
+
+    fn restore(mut sut: Self, move snap: BsqliteSnap) {
+        sut.trace = canonical_trace(snap.phase, snap.committed, snap.tx_added, snap.sp_added, snap.sp_rolled_back)
+        sut.phase = snap.phase
+        sut.committed = snap.committed
+        sut.tx_added = snap.tx_added
+        sut.sp_added = snap.sp_added
+        sut.sp_rolled_back = snap.sp_rolled_back
+        sut.saw_sp_rollback = snap.saw_sp_rollback
+        sut.saw_sp_release_after_rb = snap.saw_sp_release_after_rb
+        sut.saw_tx_rollback = snap.saw_tx_rollback
+        sut.last_ok = true
+    }
+}
+
+impl verify.Sut<BsqliteTxState, BsqliteTxAct> for BsqliteSut {
+    fn reset(mut sut: Self) {
+        sut.trace.clear()
+        sut.phase = .Idle
+        sut.committed = 0u8
+        sut.tx_added = 0u8
+        sut.sp_added = 0u8
+        sut.sp_rolled_back = false
+        sut.saw_sp_rollback = false
+        sut.saw_sp_release_after_rb = false
+        sut.saw_tx_rollback = false
+        sut.last_ok = true
+    }
+
+    fn apply(mut sut: Self, a: BsqliteTxAct) fails { verify.Refused } {
+        match sut.phase {
+            .Idle => match a {
+                .Begin => {
+                    if sut.committed >= 2u8 { fail verify.Refused {} }
+                    sut.trace.push(0u8)
+                    sut.phase = .InTx
+                }
+                .Done => { sut.last_ok = true; return }
+                _ => fail verify.Refused {},
+            },
+            .InTx => match a {
+                .InsertRow => {
+                    if sut.committed + sut.tx_added >= 2u8 { fail verify.Refused {} }
+                    sut.trace.push(1u8)
+                    sut.tx_added += 1u8
+                }
+                .Savepoint => {
+                    sut.trace.push(2u8)
+                    sut.phase = .InSavepoint
+                    sut.sp_added = 0u8
+                    sut.sp_rolled_back = false
+                }
+                .Commit => {
+                    sut.trace.push(5u8)
+                    sut.committed += sut.tx_added
+                    sut.tx_added = 0u8
+                    sut.sp_added = 0u8
+                    sut.sp_rolled_back = false
+                    sut.phase = .Idle
+                }
+                .Rollback => {
+                    sut.trace.push(6u8)
+                    sut.tx_added = 0u8
+                    sut.sp_added = 0u8
+                    sut.sp_rolled_back = false
+                    sut.saw_tx_rollback = true
+                    sut.phase = .Idle
+                }
+                _ => fail verify.Refused {},
+            },
+            .InSavepoint => match a {
+                .InsertRow => {
+                    if sut.committed + sut.tx_added + sut.sp_added >= 2u8 || sut.sp_added > 0u8 {
+                        fail verify.Refused {}
+                    }
+                    sut.trace.push(1u8)
+                    sut.sp_added = 1u8
+                }
+                .RollbackToSp => {
+                    sut.trace.push(3u8)
+                    sut.sp_rolled_back = true
+                    sut.saw_sp_rollback = true
+                    let (live_cnt, _in_tx, ok) = replay_bsqlite_trace(sut.trace.view_of(), true)
+                    sut.sp_added = if ok && live_cnt >= sut.committed + sut.tx_added {
+                        live_cnt - sut.committed - sut.tx_added
+                    } else { 255u8 }
+                }
+                .ReleaseSp => {
+                    sut.trace.push(4u8)
+                    sut.tx_added += sut.sp_added
+                    sut.sp_added = 0u8
+                    if sut.sp_rolled_back {
+                        sut.saw_sp_release_after_rb = true
+                    }
+                    sut.sp_rolled_back = false
+                    sut.phase = .InTx
+                }
+                .Rollback => {
+                    sut.trace.push(6u8)
+                    sut.tx_added = 0u8
+                    sut.sp_added = 0u8
+                    sut.sp_rolled_back = false
+                    sut.saw_tx_rollback = true
+                    sut.phase = .Idle
+                }
+                _ => fail verify.Refused {},
+            },
+        }
+        sut.check_live()
+    }
+
+    fn observe(sut: Self) -> BsqliteTxState {
+        BsqliteTxState {
+            phase: sut.phase,
+            committed: sut.committed,
+            tx_added: sut.tx_added,
+            sp_added: sut.sp_added,
+            sp_rolled_back: sut.sp_rolled_back,
+            saw_sp_rollback: sut.saw_sp_rollback,
+            saw_sp_release_after_rb: sut.saw_sp_release_after_rb,
+            saw_tx_rollback: sut.saw_tx_rollback,
+        }
+    }
+}
+
+test "formal/verify: bsqlite transaction + savepoint Statechart + refine_out + ReachTracker + rollback kill" {
+    let sp = verify.spec<BsqliteTxModel, BsqliteTxState, BsqliteTxAct>(BsqliteTxModel {})
+    let found = sp.try_explore(.{ name: "bsqlite_tx_savepoint", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.is_exhausted()
+
+    let chart = verify.Spec.render_statechart(BsqliteTxModel {}, "bsqlite_tx_savepoint", found)
+    assert chart.contains("stateDiagram-v2")
+    assert chart.contains("InSavepoint")
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "committed_after_sp_rollback")
+    rt.expect(.Sometimes, "released_after_sp_rollback")
+    rt.expect(.Sometimes, "full_tx_rollback")
+    rt.expect(.Sometimes, "two_rows_committed")
+    for idx in 0u64..found.space.states_len() {
+        if found.space.get_cloned(idx) is .Some(st) {
+            let _ = rt.sometimes("committed_after_sp_rollback", st.phase is .Idle && st.saw_sp_rollback && st.committed > 0u8)
+            let _ = rt.sometimes("released_after_sp_rollback", st.saw_sp_release_after_rb)
+            let _ = rt.sometimes("full_tx_rollback", st.phase is .Idle && st.saw_tx_rollback)
+            let _ = rt.sometimes("two_rows_committed", st.phase is .Idle && st.committed == 2u8)
+        }
+    }
+    assert rt.check_all().len() == 0u64
+
+    let sut = BsqliteSut {
+        trace: [],
+        phase: .Idle,
+        committed: 0u8,
+        tx_added: 0u8,
+        sp_added: 0u8,
+        sp_rolled_back: false,
+        saw_sp_rollback: false,
+        saw_sp_release_after_rb: false,
+        saw_tx_rollback: false,
+        last_ok: true,
+    }
+    sp.refine_out(
+        found.space,
+        mut sut,
+        .{ name: "bsqlite_tx_refine" },
+        { st: BsqliteTxState => st },
+        { _prev: BsqliteTxState, _act: BsqliteTxAct, code: BsqliteSut => code.last_ok },
+    )
+
+    let mut_sp = verify.spec<BsqliteTxModel, BsqliteTxState, BsqliteTxAct>(BsqliteTxModel { bug_rollback_keeps_sp: true })
+    let mut_space = mut_sp.explore(.{ name: "bsqlite_tx_mutant", deadlock: true })
+    let mut_sut = BsqliteSut {
+        trace: [],
+        phase: .Idle,
+        committed: 0u8,
+        tx_added: 0u8,
+        sp_added: 0u8,
+        sp_rolled_back: false,
+        saw_sp_rollback: false,
+        saw_sp_release_after_rb: false,
+        saw_tx_rollback: false,
+        last_ok: true,
+    }
+    let mut_v = mut_sp.try_conform(mut_space, mut mut_sut, .{ name: "bsqlite_tx_mutant" })
+    verify.assert_all_break([
+        verify.breaks("bsqlite_rollback_to_sp_undoes_rows", mut_v, .{ op: .Some("rollback_to_sp") }),
+    ])
+}

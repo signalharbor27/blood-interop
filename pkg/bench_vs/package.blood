@@ -3,8 +3,9 @@
 Package {
     name: "bench_vs"
     src: "."
-    caps: [.Clock, .Fs, .Scheduler]
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "crypto", source: .Blood, caps: [] }
         Dep { name: "md", source: .Blood, caps: [] }
         Dep { name: "md_interop", caps: [] }
