@@ -28,8 +28,17 @@ priv fn check_blood_reader_against_truth(bytes: [u8], truth: ParquetFlatTruth) -
     let u_st = parquet.stats_column_slice(bytes, meta, 2u64) catch {
         err => return .Some("stats_column_slice(u) failed: ${err}"),
     }
-    if u_st.has_uint != truth.u_has_bounds || (truth.u_has_bounds && (u_st.min_uint != truth.u_min || u_st.max_uint != truth.u_max)) {
-        return .Some("u stats mismatch: got ${u_st.min_uint}..${u_st.max_uint} want ${truth.u_min}..${truth.u_max}")
+    match u_st.uint_bounds {
+        .Some((u_min, u_max)) => {
+            if !truth.u_has_bounds || u_min != truth.u_min || u_max != truth.u_max {
+                return .Some("u stats mismatch: got ${u_min}..${u_max} want ${truth.u_min}..${truth.u_max}")
+            }
+        }
+        .None => {
+            if truth.u_has_bounds {
+                return .Some("u stats mismatch: got none want ${truth.u_min}..${truth.u_max}")
+            }
+        }
     }
     let d_st = parquet.stats_column_slice(bytes, meta, 3u64) catch {
         err => return .Some("stats_column_slice(d) failed: ${err}"),
@@ -37,14 +46,21 @@ priv fn check_blood_reader_against_truth(bytes: [u8], truth: ParquetFlatTruth) -
     if d_st.count != truth.d_count || d_st.nulls != truth.d_nulls {
         return .Some("d count/nulls mismatch")
     }
-    if d_st.has_float != truth.d_has_bounds {
-        return .Some("d has_float mismatch")
-    }
-    if truth.d_has_bounds {
-        let got_min = fmt_u64_hex16(d_st.min_float.to_bits())
-        let got_max = fmt_u64_hex16(d_st.max_float.to_bits())
-        if got_min != truth.d_min_bits || got_max != truth.d_max_bits {
-            return .Some("d bounds mismatch: got ${got_min}..${got_max} want ${truth.d_min_bits}..${truth.d_max_bits}")
+    match d_st.float_bounds {
+        .Some((d_min, d_max)) => {
+            if !truth.d_has_bounds {
+                return .Some("d float_bounds unexpected Some")
+            }
+            let got_min = fmt_u64_hex16(d_min.to_bits())
+            let got_max = fmt_u64_hex16(d_max.to_bits())
+            if got_min != truth.d_min_bits || got_max != truth.d_max_bits {
+                return .Some("d bounds mismatch: got ${got_min}..${got_max} want ${truth.d_min_bits}..${truth.d_max_bits}")
+            }
+        }
+        .None => {
+            if truth.d_has_bounds {
+                return .Some("d float_bounds unexpected None")
+            }
         }
     }
     let s_st = parquet.stats_column_slice(bytes, meta, 4u64) catch {
@@ -54,10 +70,15 @@ priv fn check_blood_reader_against_truth(bytes: [u8], truth: ParquetFlatTruth) -
         return .Some("s count/nulls mismatch")
     }
     if truth.s_count > 0u64 {
-        if !std.bytes.eq(s_st.min_bytes.view_of(), std.bytes.of_str(truth.s_min).view_of())
-            || !std.bytes.eq(s_st.max_bytes.view_of(), std.bytes.of_str(truth.s_max).view_of())
-        {
-            return .Some("s min/max mismatch: got ${s_st.min_bytes.len()}..${s_st.max_bytes.len()} want ${truth.s_min}..${truth.s_max}")
+        match s_st.bytes_bounds {
+            .Some((s_min, s_max)) => {
+                if !std.bytes.eq(s_min.view_of(), std.bytes.of_str(truth.s_min).view_of())
+                    || !std.bytes.eq(s_max.view_of(), std.bytes.of_str(truth.s_max).view_of())
+                {
+                    return .Some("s min/max mismatch: got ${s_min.len()}..${s_max.len()} want ${truth.s_min}..${truth.s_max}")
+                }
+            }
+            .None => return .Some("s bytes_bounds unexpected None"),
         }
     }
     let preds: Vec<parquet.Predicate> = [
@@ -67,8 +88,12 @@ priv fn check_blood_reader_against_truth(bytes: [u8], truth: ParquetFlatTruth) -
     let fs = parquet.filter_sum_slice(bytes, meta, preds, sum_cols) catch {
         err => return .Some("filter_sum_slice failed: ${err}"),
     }
-    if fs.count != truth.filter_matched || fs.has_val[0u64] != truth.filter_v_has_val || i128_to_decimal(fs.sums[0u64]) != truth.filter_v_sum {
-        return .Some("filter_sum mismatch: got count=${fs.count} has=${fs.has_val[0u64]} sum=${i128_to_decimal(fs.sums[0u64])} want ${truth.filter_matched}/${truth.filter_v_has_val}/${truth.filter_v_sum}")
+    let (got_has_val, got_sum_str) = match fs.sums[0u64] {
+        .Some(v) => (true, i128_to_decimal(v)),
+        .None => (false, "0"),
+    }
+    if fs.count != truth.filter_matched || got_has_val != truth.filter_v_has_val || got_sum_str != truth.filter_v_sum {
+        return .Some("filter_sum mismatch: got count=${fs.count} has=${got_has_val} sum=${got_sum_str} want ${truth.filter_matched}/${truth.filter_v_has_val}/${truth.filter_v_sum}")
     }
     .None
 }
@@ -141,7 +166,19 @@ priv fn check_filter_op(
     let res = parquet.filter_sum_slice(bytes, meta, preds, sum_cols) catch {
         err => return .Some("filter_sum_slice(${op}) failed: ${err}"),
     }
-    let got_sum = i128_to_decimal(res.sums[0u64])
+    if want_count == 0u64 {
+        if res.count != 0u64 {
+            return .Some("op=${op} target=${target}: got count=${res.count}, want count=0")
+        }
+        if res.sums[0u64] is .Some(v) {
+            return .Some("op=${op} target=${target}: got unexpected sum=${i128_to_decimal(v)} for 0 matching rows")
+        }
+        return .None
+    }
+    let .Some(v) = res.sums[0u64] else {
+        return .Some("op=${op} target=${target}: got count=${res.count} sum=None, want count=${want_count} sum=${want_sum}")
+    }
+    let got_sum = i128_to_decimal(v)
     let want_str = "${want_sum}"
     if res.count != want_count || got_sum != want_str {
         return .Some("op=${op} target=${target}: got count=${res.count} sum=${got_sum}, want count=${want_count} sum=${want_str}")

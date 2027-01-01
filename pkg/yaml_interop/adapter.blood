@@ -22,7 +22,7 @@ pub fn eval_yaml_events_into(
     mut doc: yaml.Doc,
     raw_bytes: [u8],
 ) -> Result<str, str> {
-    yaml.Doc.parse_all_view_into(raw_bytes, mut scratch, mut doc) catch {
+    yaml.Doc.parse_view_into(mut doc, raw_bytes, mut scratch, yaml.Options { documents: .Stream }) catch {
         err => return .Err("${err}"),
     }
     .Ok(doc.to_events_with(raw_bytes))

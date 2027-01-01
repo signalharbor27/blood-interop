@@ -28,7 +28,7 @@ pub fn bench_lz4_64k(data: [u8]) -> BenchRow
 {
     let csc = lz4.CompressScratch.new()
     let dsc = lz4.DecompressScratch.new()
-    let opts = lz4.FrameOptions.default()
+    let opts = lz4.FrameOptions {}
     let comp: Vec<u8> = Vec.with_capacity(data.len() + 1024u64)
     let dec: Vec<u8> = Vec.with_capacity(data.len() + 1024u64)
     let max_out: u64 = data.len() + 1024u64
@@ -36,7 +36,7 @@ pub fn bench_lz4_64k(data: [u8]) -> BenchRow
     while t.step() {
         comp.clear()
         dec.clear()
-        let _ = lz4.compress_frame_with_scratch_into(data, opts, mut csc, mut comp)
+        let _ = lz4.compress_frame_with_scratch_into(data, mut csc, mut comp, opts)
         if (try lz4.decompress_frame_with_scratch_into(comp.view_of(), max_out, mut dsc, mut dec)) is .Ok(_) {
             t.record(comp.len(), fnv1a64(dec.view_of()))
         } else {

@@ -103,6 +103,7 @@ test "tls.awslc.Live opens and closes client conn cleanly" {
             roots,
             [],
             [],
+            [],
             seed,
             now,
         )

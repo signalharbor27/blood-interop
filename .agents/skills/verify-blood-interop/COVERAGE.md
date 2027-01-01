@@ -1,6 +1,6 @@
 # Formal Verification Coverage Map
 
-Last confirmed true to the code against Blood `0.0.28` (`pkg/verify`, uncached native + `BLOOD_RT_SCRUB=1`).
+Last confirmed true to the code against Blood `0.0.29` (`pkg/verify`, uncached native + `BLOOD_RT_SCRUB=1`).
 
 ## Blood-package production models (9 models)
 

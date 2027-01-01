@@ -30,7 +30,7 @@ External-oracle conformance, formal verification (`pkg/verify`), `-O3` microbenc
 
 ## Invariants
 
-- Follow `anomalyco/blood` house style (`blood-lint.json` enforces `{"lexicon": true, "allow": []}` with `0` findings and `0` dead hand-written definitions via `blood lint --dead`). Keep hand-written `.blood` files <= 800 lines, `verify` in `test_deps`, explicit `pub`/`priv`, zero `unsafe`, zero `/* */`, and no trailing `;`.
+- Follow `anomalyco/blood` house style (`blood-lint.json` enforces `{"lexicon": true, "allow": ["bool_param_flag", "result_str_return"]}` — exempting only those two `0.0.29` public-library advice lints for internal harness runners — with `0` findings and `0` dead hand-written definitions via `blood lint --dead`). Keep hand-written `.blood` files <= 800 lines, `verify` in `test_deps`, explicit `pub`/`priv`, zero `unsafe`, zero `/* */`, and no trailing `;`.
 - Keep repo tooling Python-free (Blood, pinned Go/Rust oracles, POSIX `sh`).
 - Keep `pkg/{interop,toml_interop,md_interop,yaml_interop,json_interop,url_interop}` pure (`caps: []`) so tests and `pkg/verify` proofs run deterministically under `BLOOD_NO_VERDICT_CACHE=1`.
 - Never run raw fuzzers in public CI or commit `results/private/`. `SuiteReport.redact_for_public` exposes only `Pass` and `DocumentedNonGoal`; uncleared `Divergence`/`SpecAmbiguous`/`OracleBug` are stripped, and `Withheld` is always redacted. Clearances in `all` require `<suite>:<oracle>:<case_id>`.

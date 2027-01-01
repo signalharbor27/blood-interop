@@ -52,10 +52,10 @@ pub fn bench_arrow_ipc_stream_512_rows(mut b: std.perf.Bencher) -> u64 {
     let batch_res = try arrow.RecordBatch.new(schema.clone(), [ib.finish(), fb.finish()])
     let .Ok(batch) = move batch_res else { return 0u64 }
     let batches: Vec<arrow.RecordBatch> = [move batch]
-    let opts = arrow.IpcWriteOptions { alignment: 64u64, compression: .Lz4Frame }
+    let opts = arrow.IpcWriteOptions { alignment: .Align64, compression: .Lz4Frame }
     let acc: u64 = 0u64
     while b.step() {
-        if (try arrow.write_stream_with(schema, batches.view_of(), opts)) is .Ok(buf) {
+        if (try arrow.write_stream(schema, batches.view_of(), opts)) is .Ok(buf) {
             acc = acc.wrapping_add(buf.len())
         }
     }

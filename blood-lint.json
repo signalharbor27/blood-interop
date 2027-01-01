@@ -1,4 +1,4 @@
 {
   "lexicon": true,
-  "allow": []
+  "allow": ["bool_param_flag", "result_str_return"]
 }

@@ -72,7 +72,6 @@ priv fn serve_h2_connection(move peer: std.os.Fd, max_conn_ns: u64)
             http.FetchError.BadRedirect { .. } => false,
             http.FetchError.NoAddress { .. } => false,
             http.FetchError.BadAddress { .. } => false,
-            http.FetchError.UnsupportedAddress { .. } => false,
             http.FetchError.PrivateAddress { .. } => false,
             http.FetchError.Insecure { .. } => false,
             http.FetchError.TooLarge { .. } => false,

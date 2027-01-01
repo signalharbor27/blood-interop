@@ -62,7 +62,7 @@ test "formal/verify: zero-copy ParseScratch/Doc reuse matches fresh yaml.parse_a
         let bytes: [u8] = src
         let reused = eval_yaml_events_into(mut scratch, mut doc, bytes)
         let fresh: Result<str, str> = try {
-            let d = yaml.parse_all_bytes(bytes)?
+            let d = yaml.Doc.parse(bytes, yaml.Options { documents: .Stream })?
             .Ok(d.to_events())
         } catch {
             err => .Err("${err}"),
