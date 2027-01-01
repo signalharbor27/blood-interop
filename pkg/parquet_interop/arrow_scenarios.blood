@@ -109,7 +109,7 @@ priv fn make_flat_blood_batch() -> arrow.RecordBatch fails { arrow.Error } {
     let meta: Vec<arrow.MetadataEntry> = [
         arrow.MetadataEntry { key: "origin", value: "blood-arrow" },
     ]
-    let schema = arrow.Schema.with_metadata(move fields, move meta)
+    let schema = arrow.Schema.new(move fields, move meta)
 
     let bb = arrow.BooleanBuilder.with_capacity(5u64)
     bb.append(true)
@@ -236,7 +236,7 @@ priv fn make_nested_dict_blood_batch() -> arrow.RecordBatch fails { arrow.Error 
         arrow.Field.new("nums", .List { item: Box.new(list_item.clone()) }, true),
         arrow.Field.new("pair2", .FixedSizeList { item: Box.new(fsl_item.clone()), list_size: 2i32 }, false),
         arrow.Field.new("rec", .Struct { fields: struct_fields.clone() }, true),
-        arrow.Field.new_dict("cat", move dict_dt, true, 0i64),
+        arrow.Field.new("cat", move dict_dt, true, .Some(0i64)),
     ])
 
     // List of 3 rows: [10, null, 30], null, []
@@ -264,7 +264,7 @@ priv fn make_nested_dict_blood_batch() -> arrow.RecordBatch fails { arrow.Error 
     )?)
 
     // FixedSizeList(2) of 3 rows: [1,2], [3,4], [5,6]
-    let fsl_vals = arrow.Array.from_i64s([1i64, 2i64, 3i64, 4i64, 5i64, 6i64])
+    let fsl_vals = arrow.Array.from_slice<i64>([1i64, 2i64, 3i64, 4i64, 5i64, 6i64])
     let fsl_arr = arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(
         move fsl_item,
         2i32,
@@ -275,7 +275,7 @@ priv fn make_nested_dict_blood_batch() -> arrow.RecordBatch fails { arrow.Error 
     )?)
 
     // Struct of 3 rows with row 1 null
-    let sx = arrow.Array.from_i64s([10i64, 20i64, 30i64])
+    let sx = arrow.Array.from_slice<i64>([10i64, 20i64, 30i64])
     let stag = arrow.Array.from_str_options([.Some("a"), .None, .Some("c")])?
     let snb = arrow.NullBuilder.with_capacity(3u64)
     snb.append_valid()
@@ -340,15 +340,15 @@ priv fn case_blood_to_rs_stream_flat(mut worker: OracleWorker) -> interop.CaseRe
     let meta: Vec<KvPair> = [KvPair { key: "origin", value: "blood-arrow" }]
     let types = flat_expected_types()
     let expected_batches: Vec<ExpectedArrowBatch> = [move orig_expected, move sliced_expected]
-    let aligns: [u64; 2] = [8u64, 64u64]
+    let aligns: [arrow.IpcAlignment; 2] = [.Align8, .Align64]
     for ai in 0u64..aligns.len() {
         let align = aligns[ai]
         let opts = arrow.IpcWriteOptions { alignment: align, compression: .None }
         let batches: Vec<arrow.RecordBatch> = []
         batches.push(batch.slice(0u64, batch.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "clone slice failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
         batches.push(sliced.slice(0u64, sliced.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "clone slice2 failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
-        let bytes = arrow.write_stream_with(batch.schema().clone(), batches.view_of(), opts) catch {
-            err => return interop.CaseResult { id, outcome: .Divergence, detail: "write_stream_with(align=${align}) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+        let bytes = arrow.write_stream(batch.schema().clone(), batches.view_of(), opts) catch {
+            err => return interop.CaseResult { id, outcome: .Divergence, detail: "write_stream(align=${align}) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
         }
         if verify_expected_batches_vs_oracle(mut worker, "stream", meta.view_of(), types.view_of(), expected_batches.view_of(), bytes.view_of()) is .Some(m) {
             return interop.CaseResult { id, outcome: .Divergence, detail: "align=${align}: ${m.detail}", oracle_ref: ARROW_ORACLE_REF }
@@ -373,11 +373,11 @@ priv fn case_blood_to_rs_file_compressed(mut worker: OracleWorker) -> interop.Ca
     let codecs: [arrow.IpcCompression; 3] = [.None, .Lz4Frame, .Zstd]
     for ci in 0u64..codecs.len() {
         let comp = codecs[ci]
-        let opts = arrow.IpcWriteOptions { alignment: 64u64, compression: comp }
+        let opts = arrow.IpcWriteOptions { alignment: .Align64, compression: comp }
         let batches: Vec<arrow.RecordBatch> = []
         batches.push(batch.slice(0u64, batch.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "slice failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
-        let bytes = arrow.write_file_with(batch.schema().clone(), batches.view_of(), opts) catch {
-            err => return interop.CaseResult { id, outcome: .Divergence, detail: "write_file_with(${comp}) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
+        let bytes = arrow.write_file(batch.schema().clone(), batches.view_of(), opts) catch {
+            err => return interop.CaseResult { id, outcome: .Divergence, detail: "write_file(${comp}) failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
         }
         if verify_expected_batches_vs_oracle(mut worker, "file", meta.view_of(), types.view_of(), expected_batches.view_of(), bytes.view_of()) is .Some(m) {
             return interop.CaseResult { id, outcome: .Divergence, detail: "compression=${comp}: ${m.detail}", oracle_ref: ARROW_ORACLE_REF }
@@ -432,7 +432,7 @@ priv fn case_blood_to_rs_nested_dict(mut worker: OracleWorker) -> interop.CaseRe
     batches_stream.push(sliced.slice(0u64, sliced.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "sliced clone failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
     batches_stream.push(zero_copy_sliced.slice(0u64, zero_copy_sliced.num_rows()) catch { err => return interop.CaseResult { id, outcome: .Divergence, detail: "zcs clone failed: ${err}", oracle_ref: ARROW_ORACLE_REF } })
 
-    let sbytes = arrow.write_stream_with(batch.schema().clone(), batches_stream.view_of(), arrow.IpcWriteOptions { alignment: 8u64, compression: .Zstd }) catch {
+    let sbytes = arrow.write_stream(batch.schema().clone(), batches_stream.view_of(), arrow.IpcWriteOptions { alignment: .Align8, compression: .Zstd }) catch {
         err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested write_stream failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
     }
     if verify_expected_batches_vs_oracle(mut worker, "stream", no_meta.view_of(), nested_types.view_of(), expected_batches.view_of(), sbytes.view_of()) is .Some(m) {
@@ -446,7 +446,7 @@ priv fn case_blood_to_rs_nested_dict(mut worker: OracleWorker) -> interop.CaseRe
     batches_file.push(move sliced)
     batches_file.push(move zero_copy_sliced)
 
-    let fbytes = arrow.write_file_with(batch.schema().clone(), batches_file.view_of(), arrow.IpcWriteOptions { alignment: 64u64, compression: .Lz4Frame }) catch {
+    let fbytes = arrow.write_file(batch.schema().clone(), batches_file.view_of(), arrow.IpcWriteOptions { alignment: .Align64, compression: .Lz4Frame }) catch {
         err => return interop.CaseResult { id, outcome: .Divergence, detail: "nested write_file failed: ${err}", oracle_ref: ARROW_ORACLE_REF },
     }
     if verify_expected_batches_vs_oracle(mut worker, "file", no_meta.view_of(), nested_types.view_of(), expected_batches.view_of(), fbytes.view_of()) is .Some(m) {

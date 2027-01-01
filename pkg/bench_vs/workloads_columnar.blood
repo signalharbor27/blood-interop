@@ -54,7 +54,7 @@ pub fn bench_parquet_4096() -> BenchRow
     let t = BenchTimer.start("parquet-4096-zstd", "blood-pkg-parquet", raw_bytes, "4096 rows x 3 cols, Zstd+dict, write+3-col agg scan", 50_000u64)
     while t.step() {
         out.clear()
-        let step_res: Option<(u64, u64)> = try {
+        let step_res: Option<Option<(u64, u64)>> = try {
             let w = parquet.Writer.new(schema.view_of(), opts)?
             w.write_row_group(cols.view_of(), mut out)?
             w.finish(mut out)?
@@ -63,9 +63,13 @@ pub fn bench_parquet_4096() -> BenchRow
             let s0 = parquet.sum_column_slice(bytes, meta, 0u64)?
             let s1 = parquet.stats_column_slice(bytes, meta, 1u64)?
             let s2 = parquet.stats_column_slice(bytes, meta, 2u64)?
-            (bytes.len(), parquet_checksum(s0.sum.lo, s1.count, s1.min_float, s1.max_float, s2.count, s2.min_bytes.len(), s2.max_bytes.len()))
+            if s1.float_bounds is .Some((min_f, max_f)) && s2.bytes_bounds is .Some((lo, hi)) {
+                .Some((bytes.len(), parquet_checksum(s0.sum.lo, s1.count, min_f, max_f, s2.count, lo.len(), hi.len())))
+            } else {
+                .None
+            }
         }
-        if step_res is .Some((ol, ck)) {
+        if step_res is .Some(.Some((ol, ck))) {
             t.record(ol, ck)
         } else {
             t.fail()
@@ -89,13 +93,15 @@ pub fn bench_parquet_64k_filter_sum(raw: [u8]) -> BenchRow
         200_000u64,
     )
     while t.step() {
-        let res: Option<(u64, u64)> = try {
+        let res: Option<Option<(u64, u64)>> = try {
             let meta = parquet.read_metadata_slice(raw)?
             let fs = parquet.filter_sum_slice(raw, meta, preds, sum_cols)?
-            let ck: u64 = fs.count.wrapping_mul(31u64).wrapping_add(fs.sums[0u64].lo)
-            (fs.count, ck)
+            match fs.sums[0u64] {
+                .Some(v) => .Some((fs.count, fs.count.wrapping_mul(31u64).wrapping_add(v.lo))),
+                .None => .None,
+            }
         }
-        if res is .Some((cnt, ck)) {
+        if res is .Some(.Some((cnt, ck))) {
             t.record(cnt, ck)
         } else {
             t.fail()
@@ -143,12 +149,12 @@ pub fn bench_arrow_4096() -> BenchRow
         return BenchTimer.start("arrow-ipc-4096-lz4", "blood-pkg-arrow", 0u64, "batch build failed", 1u64).finish()
     }
     let batches: Vec<arrow.RecordBatch> = [move batch]
-    let opts = arrow.IpcWriteOptions { alignment: 64u64, compression: .Lz4Frame }
+    let opts = arrow.IpcWriteOptions { alignment: .Align64, compression: .Lz4Frame }
     let raw_bytes: u64 = n * 16u64
     let t = BenchTimer.start("arrow-ipc-4096-lz4", "blood-pkg-arrow", raw_bytes, "4096 rows x 2 cols, 64B align, LZ4Frame, write+read", 50_000u64)
     while t.step() {
         let step_res = try {
-            let wire = arrow.write_stream_with(schema, batches.view_of(), opts)?
+            let wire = arrow.write_stream(schema, batches.view_of(), opts)?
             let (_, dec_batches) = arrow.read_stream(wire.view_of())?
             (wire.len(), arrow_batches_checksum(dec_batches.view_of()))
         }

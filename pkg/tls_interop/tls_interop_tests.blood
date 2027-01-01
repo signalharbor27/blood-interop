@@ -14,6 +14,7 @@ test "tls.Unaudited opens client conn cleanly" {
             roots,
             [],
             [],
+            [],
             seed,
             now,
         )

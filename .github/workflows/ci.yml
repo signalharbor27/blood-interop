@@ -11,7 +11,7 @@ on:
       blood_version:
         description: "Blood release version (without leading v)"
         required: false
-        default: "0.0.28"
+        default: "0.0.29"
 
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     env:
-      BLOOD_VERSION: ${{ inputs.blood_version || '0.0.28' }}
+      BLOOD_VERSION: ${{ inputs.blood_version || '0.0.29' }}
       BLOOD_CC: clang-18
       NATIVE_REQUIRE_PROFILER: "1"
     steps:

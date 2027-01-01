@@ -5,18 +5,18 @@
 **External-oracle conformance suites, differential fuzzers, and head-to-head benchmarks for [`anomalyco/blood`](https://github.com/anomalyco/blood).**
 
 [![CI](https://github.com/signalharbor27/blood-interop/actions/workflows/ci.yml/badge.svg)](https://github.com/signalharbor27/blood-interop/actions/workflows/ci.yml)
-![Blood 0.0.28](https://img.shields.io/badge/blood-0.0.28-black)
+![Blood 0.0.29](https://img.shields.io/badge/blood-0.0.29-black)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [Get started](#get-started) · [Conformance](docs/CONFORMANCE.md) · [Benchmarks](benchmarks/BENCHMARK_REPORT.md) · [Verification](#verification) · [Disclosure](#disclosure)
 
 </div>
 
-`blood-interop` tests Blood `0.0.28` packages and release native-host artifacts against pinned Go, Rust, C, CPython, Node.js, and Bun reference implementations and official test suites (`4,123/4,139` passing across 26 suites in ~2.6 s, with 9 non-goals and 7 known spec ambiguities withheld by default). Parallel `std.Tape` fuzzers emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes. Raw outputs write to gitignored `results/private/`; public stdout fails closed until cases are cleared by `<suite>:<oracle>:<case_id>`. A daily [Release Canary](.github/workflows/canary.yml) workflow checks the latest `anomalyco/blood` release tag, surfaces newly resolved tracked upstream issues, and posts the scoreboard to the workflow summary without filing issues automatically.
+`blood-interop` tests Blood `0.0.29` packages and release native-host artifacts against pinned Go, Rust, C, CPython, Node.js, and Bun reference implementations and official test suites (`4,123/4,139` passing across 26 suites in ~2.3 s, with 9 non-goals and 7 known spec ambiguities withheld by default). Parallel `std.Tape` fuzzers emit deterministic `bt1_` replay tokens and cold-confirm shrunk failures in fresh oracle processes. Raw outputs write to gitignored `results/private/`; public stdout fails closed until cases are cleared by `<suite>:<oracle>:<case_id>`. A daily [Release Canary](.github/workflows/canary.yml) workflow checks the latest `anomalyco/blood` release tag, surfaces newly resolved tracked upstream issues, and posts the scoreboard to the workflow summary without filing issues automatically.
 
 ## Get started
 
-Requires Blood `0.0.28`, Clang 16+ (`BLOOD_CC`), Go 1.27.3+, Rust 1.89+, Python 3 with headers (`python3-dev`), Node.js 22+, and Bun 1.4+. `redis-server` 7.4+, the Linux Cloud Spanner Emulator, and `gperftools` (`libprofiler`) are optional locally and skipped as documented non-goals when absent (CI installs `libgoogle-perftools-dev` and sets `NATIVE_REQUIRE_PROFILER=1`).
+Requires Blood `0.0.29`, Clang 16+ (`BLOOD_CC`), Go 1.27.3+, Rust 1.89+, Python 3 with headers (`python3-dev`), Node.js 22+, and Bun 1.4+. `redis-server` 7.4+, the Linux Cloud Spanner Emulator, and `gperftools` (`libprofiler`) are optional locally and skipped as documented non-goals when absent (CI installs `libgoogle-perftools-dev` and sets `NATIVE_REQUIRE_PROFILER=1`).
 
 ```sh
 BLOOD_CC=clang-18 sh scripts/check.sh          # build, lint, dead-def check, self-test oracles, formal checks, prepare native kit

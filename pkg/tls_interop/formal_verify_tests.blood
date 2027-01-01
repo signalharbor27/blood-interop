@@ -144,6 +144,7 @@ pub fn replay_tls_trace(trace: [u8]) -> (u8, u8, u8, bool, bool) needs { tls.Tls
         roots,
         ["h2"],
         [],
+        [],
         [0x33u8; 32],
         now,
     ) else {

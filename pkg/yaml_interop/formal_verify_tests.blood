@@ -110,7 +110,7 @@ impl verify.Sut<YamlReuseState, YamlReuseAct> for YamlReuseSut {
                 let raw: [u8] = src
                 let got = eval_yaml_events_into(mut sut.scratch, mut sut.doc, raw)
                 let want: Result<str, str> = try {
-                    let d = yaml.parse_all_bytes(raw)?
+                    let d = yaml.Doc.parse(raw, yaml.Options { documents: .Stream })?
                     .Ok(d.to_events())
                 } catch {
                     err => .Err("${err}"),

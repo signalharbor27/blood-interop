@@ -60,9 +60,13 @@ test "shared fixtures parse cleanly under Blood JSON and TOML decoders" {
     let y_bytes = std.bytes.of_str(build_payload_4k_yaml())
     let y_sc = yaml.ParseScratch.new()
     let y_doc = yaml.Doc.new()
-    let y_ok = try yaml.Doc.parse_all_view_into(y_bytes.view_of(), mut y_sc, mut y_doc)
+    let y_ok = try yaml.Doc.parse_view_into(mut y_doc, y_bytes.view_of(), mut y_sc, yaml.Options { documents: .Stream })
     assert y_ok is .Ok(())
-    assert yaml_doc_checksum(y_doc, y_bytes.view_of()) > 0u64
+    let .Some(y_ck) = yaml_doc_checksum(y_doc, y_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert y_ck > 0u64
 
     let .Ok(pq) = build_analytics_64k_parquet() else {
         assert false
@@ -232,6 +236,19 @@ test "json_value_checksum matches independent signed and fractional vectors acro
         }
         assert json_value_checksum(v) == expected
     }
+}
+
+test "yaml_doc_checksum scores empty scalars as 13 and returns None on invalid spans" {
+    let raw = std.bytes.of_str("a: \"\"\nb: hi\n")
+    let sc = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    let parsed = try yaml.Doc.parse_view_into(mut doc, raw.view_of(), mut sc, yaml.Options { documents: .Stream })
+    assert parsed is .Ok(())
+    // Map(23) + "a"(1*31+13=44) + ""(0*31+13=13) + "b"(1*31+13=44) + "hi"(2*31+13=75) = 199
+    assert yaml_doc_checksum(doc, raw.view_of()) == .Some(199u64)
+
+    let truncated = std.bytes.of_str("a")
+    assert yaml_doc_checksum(doc, truncated.view_of()) is .None
 }
 
 test "BenchTimer rejects inconsistent checksums across iterations" {

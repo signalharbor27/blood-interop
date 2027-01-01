@@ -67,7 +67,7 @@ pub fn typed_json_checksum(config: BenchConfig) -> u64 {
 }
 
 @overflow(wrap)
-pub fn yaml_doc_checksum(doc: yaml.Doc, raw: [u8]) -> u64 {
+pub fn yaml_doc_checksum(doc: yaml.Doc, raw: [u8]) -> Option<u64> {
     let acc: u64 = 0u64
     let n: u64 = doc.node_count()
     for i in 0u64..n {
@@ -76,13 +76,15 @@ pub fn yaml_doc_checksum(doc: yaml.Doc, raw: [u8]) -> u64 {
             .Map => acc = acc + 23u64,
             .Seq => acc = acc + 17u64,
             .Scalar => {
-                let b = doc.as_bytes_with(raw, id)
+                let .Some(b) = doc.as_bytes_with(raw, id) else {
+                    return .None
+                }
                 acc = acc + b.len() * 31u64 + 13u64
             }
             .Doc | .Alias => {}
         }
     }
-    acc
+    .Some(acc)
 }
 
 @overflow(wrap)
@@ -192,8 +194,12 @@ pub fn bench_yaml_4k(raw: [u8]) -> BenchRow
     while t.step() {
         let scratch = yaml.ParseScratch.new()
         let doc = yaml.Doc.new()
-        if (try yaml.Doc.parse_all_view_into(raw, mut scratch, mut doc)) is .Ok(()) {
-            t.record(raw.len(), yaml_doc_checksum(doc, raw))
+        if (try yaml.Doc.parse_view_into(mut doc, raw, mut scratch, yaml.Options { documents: .Stream })) is .Ok(()) {
+            if yaml_doc_checksum(doc, raw) is .Some(ck) {
+                t.record(raw.len(), ck)
+            } else {
+                t.fail()
+            }
         } else {
             t.fail()
         }

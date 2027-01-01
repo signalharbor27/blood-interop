@@ -37,12 +37,12 @@ pub fn bench_lz4_frame_4k_roundtrip(mut b: std.perf.Bencher) -> u64 {
     let dsc = lz4.DecompressScratch.new()
     let comp: Vec<u8> = Vec.with_capacity(8192u64)
     let dec: Vec<u8> = Vec.with_capacity(8192u64)
-    let opts = lz4.FrameOptions.default()
+    let opts = lz4.FrameOptions {}
     let acc: u64 = 0u64
     while b.step() {
         comp.clear()
         dec.clear()
-        let _ = lz4.compress_frame_with_scratch_into(src.view_of(), opts, mut csc, mut comp)
+        let _ = lz4.compress_frame_with_scratch_into(src.view_of(), mut csc, mut comp, opts)
         if (try lz4.decompress_frame_with_scratch_into(comp.view_of(), 8192u64, mut dsc, mut dec)) is .Ok(n) {
             acc = acc.wrapping_add(n)
         }

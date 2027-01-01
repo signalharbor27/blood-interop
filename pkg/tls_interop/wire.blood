@@ -173,7 +173,7 @@ pub fn dial_tls(
         return .Err(.Transport { detail: "set_nonblocking failed: ${err}" })
     }
     let seed = random_seed32()
-    let conn_res: Result<tls.Conn, tls.Error> = try tls.Tls.open_client(server_name, roots, alpn, [], seed, now)
+    let conn_res: Result<tls.Conn, tls.Error> = try tls.Tls.open_client(server_name, roots, alpn, [], [], seed, now)
     let conn = match move conn_res {
         .Ok(c) => c,
         .Err(err) => {

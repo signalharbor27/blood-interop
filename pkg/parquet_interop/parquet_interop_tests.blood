@@ -78,7 +78,7 @@ test "shrink_cursor_minimizes_synthetic_failure" {
 
 test "format_arrow_cell_respects_fixed_size_list_offset" {
     let item = arrow.Field.new("item", .Int64, false)
-    let vals = arrow.Array.from_i64s([10i64, 20i64, 30i64, 40i64, 50i64, 60i64])
+    let vals = arrow.Array.from_slice<i64>([10i64, 20i64, 30i64, 40i64, 50i64, 60i64])
     let fsl = arrow.FixedSizeListArray.from_parts(
         move item,
         2i32,

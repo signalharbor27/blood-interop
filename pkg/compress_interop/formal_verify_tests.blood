@@ -312,7 +312,7 @@ impl verify.Sut<ScratchReuseState, ScratchReuseAct> for CompressReuseSut {
                 }
                 sut.comp.clear()
                 sut.dec.clear()
-                let _ = lz4.compress_frame_with_scratch_into(src.view_of(), lz4.FrameOptions.default(), mut sut.lcsc, mut sut.comp)
+                let _ = lz4.compress_frame_with_scratch_into(src.view_of(), mut sut.lcsc, mut sut.comp)
                 let l_ok = match try lz4.decompress_frame_with_scratch_into(sut.comp.view_of(), 8192u64, mut sut.ldsc, mut sut.dec) {
                     .Ok(n) => n == src.len() && std.bytes.eq(sut.dec.view_of(), src.view_of()),
                     .Err(_) => false,

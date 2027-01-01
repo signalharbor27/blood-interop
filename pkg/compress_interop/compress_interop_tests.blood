@@ -60,7 +60,7 @@ priv fn lz4_roundtrip_zero_alloc_hot(
 ) -> bool {
     comp.clear()
     dec.clear()
-    let _ = lz4.compress_frame_with_scratch_into(src, lz4.FrameOptions.default(), mut csc, mut comp)
+    let _ = lz4.compress_frame_with_scratch_into(src, mut csc, mut comp)
     match try lz4.decompress_frame_with_scratch_into(comp.view_of(), 8192u64, mut dsc, mut dec) {
         .Ok(n) => n == src.len && std.bytes.eq(dec.view_of(), src),
         .Err(_) => false,
@@ -88,7 +88,7 @@ test "budget(0): warmed zstd and lz4-frame 4 KiB roundtrips perform zero heap al
     let ldsc = lz4.DecompressScratch.new()
     let lcomp: Vec<u8> = Vec.with_capacity(8192u64)
     let ldec: Vec<u8> = Vec.with_capacity(8192u64)
-    let _ = lz4.compress_frame_with_scratch_into(src.view_of(), lz4.FrameOptions.default(), mut lcsc, mut lcomp)
+    let _ = lz4.compress_frame_with_scratch_into(src.view_of(), mut lcsc, mut lcomp)
     let _ = lz4.decompress_frame_with_scratch_into(lcomp.view_of(), 8192u64, mut ldsc, mut ldec)?
     assert lz4_roundtrip_zero_alloc_hot(src.view_of(), mut lcsc, mut ldsc, mut lcomp, mut ldec)
 }

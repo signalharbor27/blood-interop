@@ -9,7 +9,7 @@ priv fn run_arrow_tape_trial(mut worker: OracleWorker, mut t: std.Tape) -> FuzzO
         1u64 => arrow.IpcCompression.Lz4Frame,
         _ => arrow.IpcCompression.Zstd,
     }
-    let align = if t.bool() { 64u64 } else { 8u64 }
+    let align = if t.bool() { arrow.IpcAlignment.Align64 } else { arrow.IpcAlignment.Align8 }
     let num_cols = t.uint_span(1u64, 4u64)
     let raw_rows = t.uint_span(1u64, 24u64)
     let slice_off = t.uint_span(0u64, raw_rows - 1u64)
@@ -124,12 +124,12 @@ priv fn run_arrow_tape_trial(mut worker: OracleWorker, mut t: std.Tape) -> FuzzO
     let opts = arrow.IpcWriteOptions { alignment: align, compression: comp }
     let format = if is_file { "file" } else { "stream" }
     let bytes = if is_file {
-        arrow.write_file_with(schema, batches.view_of(), opts) catch {
-            err => return .Mismatch { kind: "blood-arrow-write", detail: "write_file_with failed: ${err}" },
+        arrow.write_file(schema, batches.view_of(), opts) catch {
+            err => return .Mismatch { kind: "blood-arrow-write", detail: "write_file failed: ${err}" },
         }
     } else {
-        arrow.write_stream_with(schema, batches.view_of(), opts) catch {
-            err => return .Mismatch { kind: "blood-arrow-write", detail: "write_stream_with failed: ${err}" },
+        arrow.write_stream(schema, batches.view_of(), opts) catch {
+            err => return .Mismatch { kind: "blood-arrow-write", detail: "write_stream failed: ${err}" },
         }
     }
     let expected_batches: Vec<ExpectedArrowBatch> = [move sliced_expected]
